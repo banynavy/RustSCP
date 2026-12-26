@@ -1,0 +1,128 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rscp-win-shell",
+    "crates/rscp-core",
+    "crates/rscp-storage",
+    "crates/rscp-proto-sftp",
+    "crates/rscp-proto-ftp",
+    "crates/rscp-proto-webdav",
+    "crates/rscp-proto-s3",
+    "crates/rscp-script",
+    "crates/rscp-cli",
+    "crates/rscp-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["RustSCP Contributors"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace.dependencies]
+# Internal crates
+rscp-win-shell = { path = "crates/rscp-win-shell" }
+rscp-core = { path = "crates/rscp-core" }
+rscp-storage = { path = "crates/rscp-storage" }
+rscp-proto-sftp = { path = "crates/rscp-proto-sftp" }
+rscp-proto-ftp = { path = "crates/rscp-proto-ftp" }
+rscp-proto-webdav = { path = "crates/rscp-proto-webdav" }
+rscp-proto-s3 = { path = "crates/rscp-proto-s3" }
+rscp-script = { path = "crates/rscp-script" }
+
+# Async & Core
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+async-trait = "0.1"
+futures = "0.3"
+bytes = "1"
+bitflags = { version = "2", features = ["serde"] }
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+# Hashing & Crypto
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+
+# File watcher & OS
+notify = "8"
+directories = "5"
+tempfile = "3"
+
+# Protocols
+russh = { version = "0.67", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0"
+suppaftp = { version = "13.1", features = ["tokio-async-native-tls", "deprecated"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+quick-xml = "0.37"
+
+# CLI & GUI
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.35", features = ["persistence"] }
+egui = "0.35"
+egui_extras = "0.35"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+raw-window-handle = "0.6"
+
+# Same version as in the GUI stack. Only for COM objects, which windows-sys cannot implement.
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_Marshal",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

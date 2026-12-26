@@ -1,0 +1,21 @@
+[package]
+name = "rscp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rscp"
+path = "src/main.rs"
+
+[dependencies]
+rscp-core.workspace = true
+rscp-storage.workspace = true
+rscp-script.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true

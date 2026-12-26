@@ -1,0 +1,21 @@
+[package]
+name = "rscp-proto-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rscp-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+bytes.workspace = true
+reqwest = { workspace = true, features = ["socks"] }
+quick-xml.workspace = true
+url.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "rscp-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rscp-core.workspace = true
+rscp-storage.workspace = true
+rscp-proto-sftp.workspace = true
+rscp-proto-ftp.workspace = true
+rscp-proto-webdav.workspace = true
+rscp-proto-s3.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+quick-xml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

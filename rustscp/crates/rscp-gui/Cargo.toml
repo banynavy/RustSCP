@@ -1,0 +1,38 @@
+[package]
+name = "rscp-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rscp_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rscp-gui"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+rscp-core.workspace = true
+rscp-storage.workspace = true
+rscp-script.workspace = true
+rscp-win-shell.workspace = true
+image.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+raw-window-handle.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

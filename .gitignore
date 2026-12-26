@@ -1,0 +1,4 @@
+# Kết quả build Rust, bản sao lưu cục bộ, gói phát hành
+/rustscp/target/
+/rustscp/.backup/
+/rustscp/dist/

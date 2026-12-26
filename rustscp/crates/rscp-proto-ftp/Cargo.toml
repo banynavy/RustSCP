@@ -1,0 +1,15 @@
+[package]
+name = "rscp-proto-ftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rscp-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+suppaftp.workspace = true
+chrono.workspace = true
+tracing.workspace = true

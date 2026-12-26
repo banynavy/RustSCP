@@ -1,0 +1,12 @@
+pub mod app;
+mod auth_dialog;
+mod backend;
+mod dialogs;
+mod drag_contents;
+mod editor_window;
+mod i18n;
+mod icons;
+mod messages;
+mod prefs_dialog;
+mod progress_dialog;
+pub mod theme;

@@ -1,0 +1,26 @@
+[package]
+name = "rscp-proto-sftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rscp-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+tracing.workspace = true
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rscp-storage.workspace = true
+rand.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true

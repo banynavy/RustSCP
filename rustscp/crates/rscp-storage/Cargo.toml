@@ -1,0 +1,29 @@
+[package]
+name = "rscp-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rscp-core.workspace = true
+rscp-win-shell.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+argon2.workspace = true
+aes-gcm.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+directories.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
