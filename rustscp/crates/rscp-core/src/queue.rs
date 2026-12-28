@@ -1,14 +1,16 @@
-use crate::error::CoreError;
+use crate::error::{CoreError, CoreResult};
 use crate::fs::RemoteFileSystem;
 use crate::transfer::{
-    FileTransferOutcome, OverwritePolicy, OverwritePromptFn, TransferDirection, TransferEngine,
-    TransferHooks, TransferOptions, TransferProgress, TransferStatus,
+    FileErrorPolicy, FileTransferOutcome, OverwritePolicy, OverwritePromptFn, TransferDirection,
+    TransferEngine, TransferHooks, TransferOptions, TransferProgress, TransferRest, TransferStatus,
 };
+use crate::transfer_sessions::TransferSessions;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -70,6 +72,56 @@ pub struct QueueItemSnapshot {
     pub paused: bool,
     #[serde(default)]
     pub speed_limit_bps: Option<u64>,
+    /// Why the connection was lost, while the item waits until it is restored to go on.
+    #[serde(default)]
+    pub reconnecting: Option<String>,
+}
+
+fn is_finished(status: TransferStatus) -> bool {
+    matches!(
+        status,
+        TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
+    )
+}
+
+/// An item that a queue has not completed, without its connection. It can go on in a queue with
+/// another connection to the same server.
+#[derive(Debug, Clone)]
+pub struct UnfinishedItem {
+    /// As it was shown last.
+    pub snapshot: QueueItemSnapshot,
+    pub task: QueueTaskKind,
+    pub options: TransferOptions,
+    /// What it has done already.
+    rest: TransferRest,
+}
+
+/// Transfers started by one action of the user. "Overwrite all" or "Skip all" answered for one of
+/// them holds for all of them, and for nothing else. Clones mean the same batch.
+#[derive(Debug, Clone, Default)]
+pub struct TransferBatch {
+    sticky_overwrite: Arc<Mutex<Option<OverwritePolicy>>>,
+    prompt_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl TransferBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Hooks for a transfer of this batch, also for one that does not go through a queue. A file
+    /// that fails does not stop the rest of its directory. The caller has to go on with the other
+    /// transfers of the batch, unless [`CoreError::ends_transfer`]. What the user has chosen is
+    /// skipped when the filters of the options exclude it.
+    pub fn hooks(&self) -> TransferHooks {
+        TransferHooks {
+            sticky_overwrite: Some(Arc::clone(&self.sticky_overwrite)),
+            prompt_turn: Some(Arc::clone(&self.prompt_turn)),
+            on_file_error: FileErrorPolicy::GoOn,
+            filters_source: true,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -77,7 +129,9 @@ struct PendingJob {
     fs: Arc<dyn RemoteFileSystem>,
     task: QueueTaskKind,
     options: TransferOptions,
-    sticky_overwrite: Arc<Mutex<Option<OverwritePolicy>>>,
+    batch: TransferBatch,
+    /// Common to all runs of the item, so that a retry goes on with what was not done.
+    rest: TransferRest,
 }
 
 struct QueueItemState {
@@ -87,6 +141,26 @@ struct QueueItemState {
     item_speed_limit_bps: Arc<AtomicU64>,
     pending_job: Option<PendingJob>,
     retry_job: Option<PendingJob>,
+    /// Set when the queue was closed before the item was completed.
+    unfinished: Option<UnfinishedItem>,
+    failed_files: Vec<(String, String)>,
+    files_transferred: Option<u64>,
+}
+
+impl QueueItemState {
+    fn as_unfinished(&self) -> Option<UnfinishedItem> {
+        if let Some(item) = &self.unfinished {
+            return Some(item.clone());
+        }
+        let job = self.retry_job.as_ref();
+        job.filter(|_| !is_finished(self.snapshot.status))
+            .map(|job| UnfinishedItem {
+                snapshot: self.snapshot.clone(),
+                task: job.task.clone(),
+                options: job.options.clone(),
+                rest: job.rest.clone(),
+            })
+    }
 }
 
 struct QueueShared {
@@ -96,10 +170,18 @@ struct QueueShared {
     index: Mutex<HashMap<Uuid, usize>>,
     paused: Arc<AtomicBool>,
     overwrite_prompt: Mutex<Option<OverwritePromptFn>>,
-    batch_sticky_overwrite: Mutex<Arc<Mutex<Option<OverwritePolicy>>>>,
     notify: Notify,
+    /// Nothing may start any more. Changed only with `items` locked.
+    closed: AtomicBool,
+    /// A job has ended.
+    job_done: Notify,
+    sessions: Arc<TransferSessions>,
     event_tx: Option<mpsc::UnboundedSender<QueueItemSnapshot>>,
 }
+
+/// Is told once when the server does not allow more connections, so that the items use the one that
+/// they were added with. Gets a whole sentence for the log.
+pub type SessionNoticeFn = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct TransferQueue {
     shared: Arc<QueueShared>,
@@ -121,6 +203,7 @@ impl Drop for TransferQueue {
                 }
             }
         }
+        self.shared.sessions.close();
         self.shared.notify.notify_waiters();
     }
 }
@@ -137,8 +220,10 @@ impl TransferQueue {
             index: Mutex::new(HashMap::new()),
             paused: Arc::new(AtomicBool::new(false)),
             overwrite_prompt: Mutex::new(None),
-            batch_sticky_overwrite: Mutex::new(Arc::new(Mutex::new(None))),
             notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            job_done: Notify::new(),
+            sessions: Arc::default(),
             event_tx,
         });
         let shutdown = CancellationToken::new();
@@ -169,6 +254,10 @@ impl TransferQueue {
             .overwrite_prompt
             .lock()
             .expect("overwrite_prompt lock") = prompt;
+    }
+
+    pub fn set_session_notice(&self, notice: Option<SessionNoticeFn>) {
+        self.shared.sessions.set_notice(notice);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -348,6 +437,7 @@ impl TransferQueue {
             let item_speed = Arc::clone(&st.item_speed_limit_bps);
             let snap = st.snapshot.clone();
             sync_pending_priorities(&mut items);
+            self.shared.active_count.fetch_add(1, Ordering::SeqCst);
             (cancel, item_paused, item_speed, job, snap)
         };
 
@@ -355,7 +445,6 @@ impl TransferQueue {
         if let Some(tx) = &self.shared.event_tx {
             let _ = tx.send(snap);
         }
-        self.shared.active_count.fetch_add(1, Ordering::SeqCst);
         let shared_worker = Arc::clone(&self.shared);
         tokio::spawn(async move {
             run_job(shared_worker, id, cancel, item_paused, item_speed, job, true).await;
@@ -390,6 +479,121 @@ impl TransferQueue {
         }
     }
 
+    /// Cancels everything, whether it waits, runs, is paused, or waits for an answer or for a
+    /// connection, and lets nothing start any more. Does not wait, see
+    /// [`close_and_wait`](Self::close_and_wait). The items give up their connection.
+    ///
+    /// To be called before the connection is closed. Partial files stay, so that the
+    /// [`unfinished_items`](Self::unfinished_items) can go on later.
+    pub fn close(&self) {
+        let cancelled = {
+            let mut items = self.shared.items.lock().expect("items lock");
+            self.shared.closed.store(true, Ordering::SeqCst);
+            let mut snaps = Vec::new();
+            for st in items.iter_mut() {
+                st.unfinished = st.as_unfinished();
+                st.pending_job = None;
+                st.retry_job = None;
+                if is_finished(st.snapshot.status) {
+                    continue;
+                }
+                st.cancel.cancel();
+                if st.snapshot.status == TransferStatus::Pending {
+                    st.snapshot.status = TransferStatus::Cancelled;
+                    snaps.push(st.snapshot.clone());
+                }
+            }
+            snaps
+        };
+        self.shared.sessions.close();
+        self.shutdown.cancel();
+        if let Some(tx) = &self.shared.event_tx {
+            for snap in cancelled {
+                let _ = tx.send(snap);
+            }
+        }
+    }
+
+    /// [`close`](Self::close), and waits until the running items have ended, but not longer than
+    /// `limit`. Then it closes the sessions that were opened only for the queue, which can take a
+    /// few seconds more. Returns what was not completed.
+    pub async fn close_and_wait(&self, limit: Duration) -> Vec<UnfinishedItem> {
+        self.close();
+        let _ = tokio::time::timeout(limit, async {
+            loop {
+                let done = self.shared.job_done.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                if self.shared.active_count.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                done.await;
+            }
+        })
+        .await;
+        self.shared.sessions.close_all().await;
+        self.unfinished_items()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    /// Number of items that wait, run or are paused.
+    pub fn unfinished_count(&self) -> usize {
+        let items = self.shared.items.lock().expect("items lock");
+        items
+            .iter()
+            .filter(|st| !is_finished(st.snapshot.status))
+            .count()
+    }
+
+    /// Items that wait, run or are paused. After [`close`](Self::close) those that it has stopped.
+    pub fn unfinished_items(&self) -> Vec<UnfinishedItem> {
+        let items = self.shared.items.lock().expect("items lock");
+        items
+            .iter()
+            .filter_map(QueueItemState::as_unfinished)
+            .collect()
+    }
+
+    /// All files that a directory transfer has not transferred when it failed, with the reasons. The
+    /// error of the item names only the first ones.
+    pub fn failed_files(&self, id: Uuid) -> Vec<(String, String)> {
+        let items = self.shared.items.lock().expect("items lock");
+        let index = self.shared.index.lock().expect("index lock").get(&id).copied();
+        index
+            .and_then(|i| items.get(i))
+            .map(|st| st.failed_files.clone())
+            .unwrap_or_default()
+    }
+
+    /// How many files the item has transferred since it was last started. A file that was skipped
+    /// does not count, and neither does a deletion. `None` as long as the item has not ended, and
+    /// when it is not known because of the error that it has ended with.
+    pub fn files_transferred(&self, id: Uuid) -> Option<u64> {
+        let items = self.shared.items.lock().expect("items lock");
+        let index = self.shared.index.lock().expect("index lock").get(&id).copied();
+        index.and_then(|i| items.get(i))?.files_transferred
+    }
+
+    /// Goes on with an item of a queue that was closed. `fs` has to be connected to the same server
+    /// as the same user.
+    pub fn enqueue_unfinished(
+        &self,
+        fs: Arc<dyn RemoteFileSystem>,
+        item: UnfinishedItem,
+        batch: &TransferBatch,
+    ) -> Uuid {
+        self.add(PendingJob {
+            fs,
+            task: item.task,
+            options: item.options,
+            batch: batch.clone(),
+            rest: item.rest,
+        })
+    }
+
     pub fn snapshot(&self) -> Vec<QueueItemSnapshot> {
         self.shared
             .items
@@ -421,6 +625,8 @@ impl TransferQueue {
         }
     }
 
+    /// Tries again what has failed or was cancelled. Of a directory only what was not transferred,
+    /// so that nothing is asked about files that are done.
     pub fn retry_item(&self, id: Uuid) -> bool {
         let snapshot = {
             let mut items = self.shared.items.lock().expect("items lock");
@@ -451,11 +657,14 @@ impl TransferQueue {
             st.snapshot.speed_bps = 0;
             st.snapshot.eta_secs = None;
             st.snapshot.error = None;
+            st.snapshot.reconnecting = None;
+            st.failed_files.clear();
+            st.files_transferred = None;
             st.snapshot.paused = false;
             st.item_paused.store(false, Ordering::SeqCst);
             st.cancel = CancellationToken::new();
             let mut job = job;
-            job.sticky_overwrite = Arc::new(Mutex::new(None));
+            job.batch = TransferBatch::new();
             st.pending_job = Some(job);
             sync_pending_priorities(&mut items);
             items[i].snapshot.clone()
@@ -539,14 +748,37 @@ impl TransferQueue {
         sync_pending_priorities(&mut items);
     }
 
+    /// Adds an item that stands alone, see [`enqueue_in_batch`](Self::enqueue_in_batch).
     pub fn enqueue(
         &self,
         fs: Arc<dyn RemoteFileSystem>,
         task: QueueTaskKind,
         options: TransferOptions,
     ) -> Uuid {
+        self.enqueue_in_batch(fs, task, options, &TransferBatch::new())
+    }
+
+    /// Adds one of more items that the user started at once. An item that is retried later leaves
+    /// the batch, so it asks again.
+    pub fn enqueue_in_batch(
+        &self,
+        fs: Arc<dyn RemoteFileSystem>,
+        task: QueueTaskKind,
+        options: TransferOptions,
+        batch: &TransferBatch,
+    ) -> Uuid {
+        self.add(PendingJob {
+            fs,
+            task,
+            options,
+            batch: batch.clone(),
+            rest: TransferRest::default(),
+        })
+    }
+
+    fn add(&self, job: PendingJob) -> Uuid {
         let id = Uuid::new_v4();
-        let (direction, source, destination, label) = match &task {
+        let (direction, source, destination, label) = match &job.task {
             QueueTaskKind::UploadFile { local, remote } => (
                 "Upload".to_string(),
                 local.to_string_lossy().into_owned(),
@@ -616,7 +848,7 @@ impl TransferQueue {
         };
 
         let cancel = CancellationToken::new();
-        let initial_speed = options.speed_limit_bps.filter(|&v| v > 0);
+        let initial_speed = job.options.speed_limit_bps.filter(|&v| v > 0);
         let snap = QueueItemSnapshot {
             id,
             label,
@@ -632,46 +864,40 @@ impl TransferQueue {
             priority: 0,
             paused: false,
             speed_limit_bps: initial_speed,
+            reconnecting: None,
         };
 
-        {
+        let refused = {
             let mut items = self.shared.items.lock().expect("items lock");
             let mut index = self.shared.index.lock().expect("index lock");
-            let has_live_items = self.shared.active_count.load(Ordering::SeqCst) > 0
-                || items.iter().any(|st| {
-                    matches!(
-                        st.snapshot.status,
-                        TransferStatus::Pending | TransferStatus::Running | TransferStatus::Paused
-                    )
-                });
-            let sticky_overwrite = {
-                let mut batch = self
-                    .shared
-                    .batch_sticky_overwrite
-                    .lock()
-                    .expect("batch_sticky_overwrite lock");
-                if !has_live_items {
-                    *batch = Arc::new(Mutex::new(None));
-                }
-                Arc::clone(&batch)
-            };
             let pos = items.len();
-            let job = PendingJob {
-                fs,
-                task,
-                options,
-                sticky_overwrite,
-            };
-            items.push(QueueItemState {
+            let mut st = QueueItemState {
                 snapshot: snap,
                 cancel,
                 item_paused: Arc::new(AtomicBool::new(false)),
                 item_speed_limit_bps: Arc::new(AtomicU64::new(initial_speed.unwrap_or(0))),
                 pending_job: Some(job.clone()),
                 retry_job: Some(job),
-            });
+                unfinished: None,
+                failed_files: Vec::new(),
+                files_transferred: None,
+            };
+            let closed = self.shared.closed.load(Ordering::SeqCst);
+            if closed {
+                st.unfinished = st.as_unfinished();
+                st.pending_job = None;
+                st.retry_job = None;
+                st.snapshot.status = TransferStatus::Cancelled;
+                st.snapshot.error = Some("the session was closed".into());
+            }
+            let refused = closed.then(|| st.snapshot.clone());
+            items.push(st);
             index.insert(id, pos);
             sync_pending_priorities(&mut items);
+            refused
+        };
+        if let (Some(tx), Some(snap)) = (&self.shared.event_tx, refused) {
+            let _ = tx.send(snap);
         }
 
         self.shared.notify.notify_one();
@@ -731,6 +957,8 @@ fn pick_next_pending(
     let item_speed = Arc::clone(&st.item_speed_limit_bps);
     let snap = st.snapshot.clone();
     sync_pending_priorities(&mut items);
+    // While still locked, so that `close_and_wait` does not miss it.
+    shared.active_count.fetch_add(1, Ordering::SeqCst);
     drop(items);
     if let Some(tx) = &shared.event_tx {
         let _ = tx.send(snap);
@@ -748,7 +976,6 @@ async fn scheduler_loop(shared: Arc<QueueShared>, shutdown: CancellationToken) {
             else {
                 break;
             };
-            shared.active_count.fetch_add(1, Ordering::SeqCst);
             let shared_worker = Arc::clone(&shared);
             tokio::spawn(async move {
                 run_job(
@@ -767,8 +994,19 @@ async fn scheduler_loop(shared: Arc<QueueShared>, shutdown: CancellationToken) {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = shared.notify.notified() => {}
+            _ = shared.sessions.close_unneeded() => {}
         }
     }
+}
+
+fn is_dir_task(task: &QueueTaskKind) -> bool {
+    matches!(
+        task,
+        QueueTaskKind::UploadDir { .. }
+            | QueueTaskKind::DownloadDir { .. }
+            | QueueTaskKind::MoveLocalToRemote { is_dir: true, .. }
+            | QueueTaskKind::MoveRemoteToLocal { is_dir: true, .. }
+    )
 }
 
 async fn run_job(
@@ -784,7 +1022,8 @@ async fn run_job(
         fs,
         task,
         options,
-        sticky_overwrite,
+        batch,
+        rest,
     } = job;
     let overwrite_prompt = shared
         .overwrite_prompt
@@ -800,15 +1039,10 @@ async fn run_job(
         secondary_pause: Some(Arc::clone(&item_paused)),
         speed_limit_override: Some(Arc::clone(&item_speed_limit_bps)),
         overwrite_prompt,
-        sticky_overwrite: Some(sticky_overwrite),
+        rest: Some(rest),
+        ..batch.hooks()
     };
-    let is_dir_task = matches!(
-        task,
-        QueueTaskKind::UploadDir { .. }
-            | QueueTaskKind::DownloadDir { .. }
-            | QueueTaskKind::MoveLocalToRemote { is_dir: true, .. }
-            | QueueTaskKind::MoveRemoteToLocal { is_dir: true, .. }
-    );
+    let is_dir_task = is_dir_task(&task);
 
     let (ptx, mut prx) = mpsc::unbounded_channel::<TransferProgress>();
     let shared_p = Arc::clone(&shared);
@@ -820,17 +1054,13 @@ async fn run_job(
 
         while let Some(p) = prx.recv().await {
             let (bytes_transferred, total_bytes) = if is_dir_task {
-                let prev_b = per_file_bytes.entry(p.item_id).or_insert(0);
-                if p.bytes_transferred > *prev_b {
-                    aggregate_bytes =
-                        aggregate_bytes.saturating_add(p.bytes_transferred - *prev_b);
-                    *prev_b = p.bytes_transferred;
-                }
-                let prev_t = per_file_totals.entry(p.item_id).or_insert(0);
-                if p.total_bytes > *prev_t {
-                    aggregate_total = aggregate_total.saturating_add(p.total_bytes - *prev_t);
-                    *prev_t = p.total_bytes;
-                }
+                // Both can become smaller when a file is started again.
+                let prev_b = per_file_bytes.insert(p.item_id, p.bytes_transferred);
+                aggregate_bytes =
+                    (aggregate_bytes - prev_b.unwrap_or(0)).saturating_add(p.bytes_transferred);
+                let prev_t = per_file_totals.insert(p.item_id, p.total_bytes);
+                aggregate_total =
+                    (aggregate_total - prev_t.unwrap_or(0)).saturating_add(p.total_bytes);
                 (aggregate_bytes, aggregate_total.max(aggregate_bytes))
             } else {
                 (p.bytes_transferred, p.total_bytes)
@@ -844,6 +1074,7 @@ async fn run_job(
                     st.snapshot.total_bytes = total_bytes;
                     st.snapshot.speed_bps = p.speed_bps;
                     st.snapshot.eta_secs = p.eta_secs;
+                    st.snapshot.reconnecting.clone_from(&p.reconnecting);
                     // Keep terminal status transitions owned by `run_job` so post-transfer steps
                     // (e.g. Move source deletion) finish before `Completed` is emitted once.
                     if matches!(p.status, TransferStatus::Running | TransferStatus::Paused) {
@@ -863,159 +1094,237 @@ async fn run_job(
         }
     });
 
-    let result: Result<(), CoreError> = match task {
-        QueueTaskKind::UploadFile { local, remote } => TransferEngine::upload_file_with_hooks(
-            fs.as_ref(),
-            &local,
-            &remote,
-            &options,
-            id,
-            Some(&ptx),
-            cancel.clone(),
-            hooks,
-        )
-        .await
-        .map(|_| ()),
-        QueueTaskKind::DownloadFile { remote, local } => TransferEngine::download_file_with_hooks(
-            fs.as_ref(),
-            &remote,
-            &local,
-            &options,
-            id,
-            Some(&ptx),
-            cancel.clone(),
-            hooks,
-        )
-        .await
-        .map(|_| ()),
+    let result = if cancel.is_cancelled() {
+        // Before it could start, so what was left before is left still.
+        Err(CoreError::Cancelled)
+    } else {
+        run_task(&shared.sessions, &fs, &task, &options, id, &ptx, &cancel, hooks).await
+    };
+    // The connection must not be kept by an item that has ended.
+    drop(fs);
+
+    drop(ptx);
+    let _ = progress_task.await;
+
+    {
+        let mut items = shared.items.lock().expect("items lock");
+        let idx = shared.index.lock().expect("index lock").get(&id).copied();
+        if let Some(st) = idx.and_then(|i| items.get_mut(i)) {
+            match &result {
+                Ok(files) => st.files_transferred = Some(*files),
+                Err(CoreError::SomeFilesFailed {
+                    transferred,
+                    failed,
+                }) => {
+                    st.files_transferred = Some(*transferred);
+                    st.failed_files.clone_from(failed);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    match result {
+        Ok(_) => update_status(&shared, id, TransferStatus::Completed, None),
+        Err(CoreError::Cancelled) => update_status(&shared, id, TransferStatus::Cancelled, None),
+        Err(e) => update_status(&shared, id, TransferStatus::Failed, Some(e.to_string())),
+    }
+
+    shared.active_count.fetch_sub(1, Ordering::SeqCst);
+    shared.job_done.notify_waiters();
+    shared.notify.notify_one();
+}
+
+/// Performs the task over a session of its own if `fs` can do only one thing at a time, so that
+/// `fs` can be used meanwhile. Returns the number of transferred files.
+#[allow(clippy::too_many_arguments)]
+async fn run_task(
+    sessions: &Arc<TransferSessions>,
+    fs: &Arc<dyn RemoteFileSystem>,
+    task: &QueueTaskKind,
+    options: &TransferOptions,
+    id: Uuid,
+    ptx: &mpsc::UnboundedSender<TransferProgress>,
+    cancel: &CancellationToken,
+    hooks: TransferHooks,
+) -> CoreResult<u64> {
+    // Boxed, because it is large and the stack of a thread may be small.
+    if let QueueTaskKind::DeleteLocal { .. } = task {
+        let work = perform_task(fs, task.clone(), options, id, ptx, cancel, hooks);
+        return Box::pin(work).await;
+    }
+    loop {
+        let mut lease = sessions.lease(fs, cancel).await?;
+        let hooks = hooks.clone();
+        let work = perform_task(lease.session(), task.clone(), options, id, ptx, cancel, hooks);
+        let result = Box::pin(work).await;
+        match result {
+            // The memory of the item lets it go on from where it was.
+            Err(error) if lease.give_up_if_lost(&error) => {}
+            result => return result,
+        }
+    }
+}
+
+async fn perform_task(
+    fs: &Arc<dyn RemoteFileSystem>,
+    task: QueueTaskKind,
+    options: &TransferOptions,
+    id: Uuid,
+    ptx: &mpsc::UnboundedSender<TransferProgress>,
+    cancel: &CancellationToken,
+    hooks: TransferHooks,
+) -> CoreResult<u64> {
+    let (tx, token) = (Some(ptx), cancel.clone());
+    let rest = hooks.rest.as_ref();
+    if let Some(remaining) = rest.and_then(TransferRest::take_remaining) {
+        let fs = Arc::clone(fs);
+        let summary =
+            TransferEngine::continue_transfer(fs, remaining, options, id, tx, token, hooks).await?;
+        // Of a file that was moved, perhaps only the source was left to be deleted.
+        let is_moved = !is_dir_task(&task) && summary.skipped == 0;
+        return Ok(summary.files_transferred.max(u64::from(is_moved)));
+    }
+    let count = |outcome| u64::from(outcome != FileTransferOutcome::Skipped);
+    let files = match task {
+        QueueTaskKind::UploadFile { local, remote } => {
+            TransferEngine::upload_file_with_hooks(
+                fs.as_ref(),
+                &local,
+                &remote,
+                options,
+                id,
+                tx,
+                token,
+                hooks,
+            )
+            .await
+            .map(count)?
+        }
+        QueueTaskKind::DownloadFile { remote, local } => {
+            TransferEngine::download_file_with_hooks(
+                fs.as_ref(),
+                &remote,
+                &local,
+                options,
+                id,
+                tx,
+                token,
+                hooks,
+            )
+            .await
+            .map(count)?
+        }
         QueueTaskKind::UploadDir { local, remote } => {
             TransferEngine::upload_dir_recursive_with_hooks(
                 fs.clone(),
                 &local,
                 &remote,
-                &options,
-                Some(&ptx),
-                cancel.clone(),
+                options,
+                tx,
+                token,
                 hooks,
             )
-            .await
-            .map(|_| ())
+            .await?
+            .files_transferred
         }
         QueueTaskKind::DownloadDir { remote, local } => {
             TransferEngine::download_dir_recursive_with_hooks(
                 fs.clone(),
                 &remote,
                 &local,
-                &options,
-                Some(&ptx),
-                cancel.clone(),
+                options,
+                tx,
+                token,
                 hooks,
             )
-            .await
-            .map(|_| ())
+            .await?
+            .files_transferred
         }
         QueueTaskKind::MoveLocalToRemote {
             local,
             remote,
-            is_dir,
+            is_dir: true,
         } => {
-            if is_dir {
-                TransferEngine::move_dir_local_to_remote_with_hooks(
-                    fs.clone(),
-                    &local,
-                    &remote,
-                    &options,
-                    Some(&ptx),
-                    cancel.clone(),
-                    hooks,
-                )
-                .await
-                .map(|_| ())
-            } else {
-                match TransferEngine::upload_file_with_hooks(
-                    fs.as_ref(),
-                    &local,
-                    &remote,
-                    &options,
-                    id,
-                    Some(&ptx),
-                    cancel.clone(),
-                    hooks,
-                )
-                .await
-                {
-                    Ok(FileTransferOutcome::Transferred(_)) => {
-                        tokio::fs::remove_file(&local).await.map_err(CoreError::Io)
-                    }
-                    Ok(FileTransferOutcome::Skipped) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
+            TransferEngine::move_dir_local_to_remote_with_hooks(
+                fs.clone(),
+                &local,
+                &remote,
+                options,
+                tx,
+                token,
+                hooks,
+            )
+            .await?
+            .files_transferred
+        }
+        QueueTaskKind::MoveLocalToRemote { local, remote, .. } => {
+            TransferEngine::move_file_local_to_remote_with_hooks(
+                fs.as_ref(),
+                &local,
+                &remote,
+                options,
+                id,
+                tx,
+                token,
+                hooks,
+            )
+            .await
+            .map(count)?
         }
         QueueTaskKind::MoveRemoteToLocal {
             remote,
             local,
-            is_dir,
+            is_dir: true,
         } => {
-            if is_dir {
-                TransferEngine::move_dir_remote_to_local_with_hooks(
-                    fs.clone(),
-                    &remote,
-                    &local,
-                    &options,
-                    Some(&ptx),
-                    cancel.clone(),
-                    hooks,
-                )
-                .await
-                .map(|_| ())
-            } else {
-                match TransferEngine::download_file_with_hooks(
-                    fs.as_ref(),
-                    &remote,
-                    &local,
-                    &options,
-                    id,
-                    Some(&ptx),
-                    cancel.clone(),
-                    hooks,
-                )
-                .await
-                {
-                    Ok(FileTransferOutcome::Transferred(_)) => fs.remove_file(&remote).await,
-                    Ok(FileTransferOutcome::Skipped) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
+            TransferEngine::move_dir_remote_to_local_with_hooks(
+                fs.clone(),
+                &remote,
+                &local,
+                options,
+                tx,
+                token,
+                hooks,
+            )
+            .await?
+            .files_transferred
+        }
+        QueueTaskKind::MoveRemoteToLocal { remote, local, .. } => {
+            TransferEngine::move_file_remote_to_local_with_hooks(
+                fs.as_ref(),
+                &remote,
+                &local,
+                options,
+                id,
+                tx,
+                token,
+                hooks,
+            )
+            .await
+            .map(count)?
         }
         QueueTaskKind::DeleteRemote { remote, is_dir } => {
-            if is_dir {
-                fs.remove_dir(&remote, true).await
+            let deletion = if is_dir {
+                fs.remove_dir(&remote, true)
             } else {
-                fs.remove_file(&remote).await
+                fs.remove_file(&remote)
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                result = deletion => result?,
             }
+            0
         }
         QueueTaskKind::DeleteLocal { local, is_dir } => {
-            let res = if is_dir {
-                tokio::fs::remove_dir_all(&local).await
+            if is_dir {
+                tokio::fs::remove_dir_all(&local).await?;
             } else {
-                tokio::fs::remove_file(&local).await
-            };
-            res.map_err(CoreError::Io)
+                tokio::fs::remove_file(&local).await?;
+            }
+            0
         }
     };
-
-    drop(ptx);
-    let _ = progress_task.await;
-
-    match result {
-        Ok(()) => update_status(&shared, id, TransferStatus::Completed, None),
-        Err(CoreError::Cancelled) => update_status(&shared, id, TransferStatus::Cancelled, None),
-        Err(e) => update_status(&shared, id, TransferStatus::Failed, Some(e.to_string())),
-    }
-
-    shared.active_count.fetch_sub(1, Ordering::SeqCst);
-    shared.notify.notify_one();
+    Ok(files)
 }
 
 fn update_status(
@@ -1030,8 +1339,10 @@ fn update_status(
         if let Some(st) = idx.and_then(|i| guard.get_mut(i)) {
             st.snapshot.status = status;
             st.snapshot.error = error;
+            st.snapshot.reconnecting = None;
             if status == TransferStatus::Completed {
                 st.retry_job = None;
+                st.unfinished = None;
             }
             Some(st.snapshot.clone())
         } else {
@@ -1265,6 +1576,147 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"existing-dst");
     }
 
+    /// Queue whose items all replace existing files, and which answers every question by `choice`
+    /// after a while.
+    struct Asking {
+        dir: tempfile::TempDir,
+        queue: TransferQueue,
+        asked: Arc<Mutex<Vec<String>>>,
+        fs: Arc<dyn RemoteFileSystem>,
+    }
+
+    impl Asking {
+        fn new(choice: crate::transfer::OverwriteChoice) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let queue = TransferQueue::new(3, None);
+            queue.set_paused(true);
+            let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+            let list = Arc::clone(&asked);
+            queue.set_overwrite_prompt(Some(Arc::new(move |query| {
+                list.lock().unwrap().push(query.source_path);
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    choice
+                })
+            })));
+            let fs = Arc::new(LocalFileSystem::new(dir.path()));
+            Self {
+                dir,
+                queue,
+                asked,
+                fs,
+            }
+        }
+
+        fn add(&self, name: &str, batch: Option<&TransferBatch>) -> Uuid {
+            let (local, remote) = (self.dir.path().join(name), self.target(name));
+            std::fs::write(&local, b"new").unwrap();
+            std::fs::write(&remote, b"old").unwrap();
+            let task = QueueTaskKind::UploadFile {
+                local,
+                remote: remote.to_string_lossy().into_owned(),
+            };
+            let options = TransferOptions {
+                overwrite: OverwritePolicy::Ask,
+                ..Default::default()
+            };
+            match batch {
+                Some(batch) => {
+                    self.queue
+                        .enqueue_in_batch(Arc::clone(&self.fs), task, options, batch)
+                }
+                None => self.queue.enqueue(Arc::clone(&self.fs), task, options),
+            }
+        }
+
+        fn target(&self, name: &str) -> PathBuf {
+            self.dir.path().join(format!("{name}.target"))
+        }
+
+        /// How many questions there were until everything is done.
+        async fn questions(&self) -> usize {
+            self.queue.set_paused(false);
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while self
+                    .queue
+                    .snapshot()
+                    .iter()
+                    .any(|item| item.status != TransferStatus::Completed)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            self.queue.set_paused(true);
+            std::mem::take(&mut *self.asked.lock().unwrap()).len()
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_for_all_holds_only_for_its_batch() {
+        use crate::transfer::OverwriteChoice;
+        for (choice, expected) in [
+            (OverwriteChoice::OverwriteAll, "new"),
+            (OverwriteChoice::SkipAll, "old"),
+        ] {
+            let queue = Asking::new(choice);
+            let (first, second) = (TransferBatch::new(), TransferBatch::new());
+            // They run at once, but only one of them asks.
+            for name in ["a", "b", "c", "d"] {
+                queue.add(name, Some(&first));
+            }
+            assert_eq!(queue.questions().await, 1);
+            for name in ["a", "b", "c", "d"] {
+                let target = std::fs::read(queue.target(name)).unwrap();
+                assert_eq!(target, expected.as_bytes());
+            }
+
+            // Everything else is asked about, although the queue is not empty.
+            queue.add("e", Some(&first));
+            queue.add("f", Some(&second));
+            queue.add("g", Some(&second));
+            queue.add("h", None);
+            queue.add("i", None);
+            assert_eq!(queue.questions().await, 3);
+        }
+
+        // Without "all", every item is asked about.
+        let queue = Asking::new(OverwriteChoice::Overwrite);
+        let batch = TransferBatch::new();
+        queue.add("a", Some(&batch));
+        queue.add("b", Some(&batch));
+        assert_eq!(queue.questions().await, 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_item_does_not_ask_when_its_turn_comes() {
+        use crate::transfer::OverwriteChoice;
+        let queue = Asking::new(OverwriteChoice::Overwrite);
+        let batch = TransferBatch::new();
+        let ids = [queue.add("a", Some(&batch)), queue.add("b", Some(&batch))];
+        queue.queue.set_paused(false);
+        let done = |item: &QueueItemSnapshot| {
+            matches!(item.status, TransferStatus::Completed | TransferStatus::Cancelled)
+        };
+        let waiting = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let wait = std::time::Duration::from_millis(5);
+            while queue.asked.lock().unwrap().is_empty() {
+                tokio::time::sleep(wait).await;
+            }
+            let waiting = usize::from(queue.asked.lock().unwrap()[0].ends_with('a'));
+            queue.queue.cancel_item(ids[waiting]);
+            while !queue.queue.snapshot().iter().all(done) {
+                tokio::time::sleep(wait).await;
+            }
+            waiting
+        })
+        .await
+        .unwrap();
+        assert_eq!(queue.queue.snapshot()[waiting].status, TransferStatus::Cancelled);
+        assert_eq!(queue.asked.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn queue_reorder_three_items_matches_visual_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1418,5 +1870,481 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read(dir.path().join("o1.txt")).unwrap(), b"one");
+    }
+
+    use crate::fs::mem::MemFs;
+    use crate::fs::RepeatPolicy;
+    use crate::transfer::hooked::HookedFs;
+    use crate::transfer::OverwriteChoice;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    async fn until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(LIMIT, async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the condition in time");
+    }
+
+    fn upload_dir(local: &std::path::Path, remote: &str) -> QueueTaskKind {
+        QueueTaskKind::UploadDir {
+            local: local.to_path_buf(),
+            remote: remote.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_takes_only_the_files_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let refuses = Arc::new(AtomicBool::new(true));
+        let r = Arc::clone(&refuses);
+        let fs = Arc::new(HookedFs::new(move |operation, path| {
+            let refused = r.load(Ordering::SeqCst) && (operation, path) == ("open_write", "/dst/b");
+            Box::pin(std::future::ready(if refused {
+                Err(CoreError::PermissionDenied("simulated".into()))
+            } else {
+                Ok(())
+            }))
+        }));
+        let queue = TransferQueue::new(1, None);
+        queue.set_overwrite_prompt(Some(Arc::new(|query| panic!("{query:?}"))));
+        let options = TransferOptions {
+            overwrite: OverwritePolicy::Ask,
+            ..Default::default()
+        };
+        let id = queue.enqueue(fs.clone(), upload_dir(dir.path(), "/dst"), options);
+        let status = || queue.snapshot()[0].status;
+        until(|| is_finished(status())).await;
+        assert_eq!(status(), TransferStatus::Failed);
+        let error = queue.snapshot()[0].error.clone().unwrap();
+        assert!(error.contains("1 item(s) failed, 2 file(s)") && error.contains("simulated"), "{error}");
+        assert_eq!(queue.unfinished_count(), 0);
+        let failed = queue.failed_files(id);
+        assert!(failed.len() == 1 && failed[0].0.ends_with('b'), "{failed:?}");
+
+        fs.fs.take_writes();
+        refuses.store(false, Ordering::SeqCst);
+        assert!(queue.retry_item(id));
+        until(|| is_finished(status())).await;
+        assert_eq!(status(), TransferStatus::Completed);
+        assert_eq!(fs.fs.take_writes(), [("/dst/b".to_string(), 0)]);
+        assert!(queue.snapshot()[0].error.is_none());
+    }
+
+    #[tokio::test]
+    async fn closed_queue_stops_everything_and_gives_up_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = vec![7u8; 400_000];
+        for name in ["asks", "waits", "paused"] {
+            std::fs::write(dir.path().join(name), &content).unwrap();
+        }
+        let mut fs = MemFs::new();
+        fs.repeat_policy = RepeatPolicy::Times(1000);
+        fs.file("/asks", b"theirs");
+        // The second transfer never gets its connection back.
+        fs.lose_connection_after(Some(150_000), None);
+        let fs = Arc::new(fs);
+        let queue = TransferQueue::new(2, None);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        queue.set_overwrite_prompt(Some(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        })));
+        let add = |name: &str| {
+            let task = QueueTaskKind::UploadFile {
+                local: dir.path().join(name),
+                remote: format!("/{name}"),
+            };
+            let options = TransferOptions {
+                overwrite: OverwritePolicy::Ask,
+                ..Default::default()
+            };
+            queue.enqueue(fs.clone(), task, options)
+        };
+        let ids = [add("asks"), add("waits"), add("paused")];
+        assert!(queue.set_item_paused(ids[2], true));
+        until(|| {
+            asked.load(Ordering::SeqCst) == 1 && queue.snapshot()[1].reconnecting.is_some()
+        })
+        .await;
+        assert_eq!(queue.unfinished_count(), 3);
+        assert_eq!(queue.unfinished_items().len(), 3);
+
+        let left = queue.close_and_wait(LIMIT).await;
+        assert!(queue.is_closed());
+        let names: Vec<_> = left.iter().map(|item| item.snapshot.destination.as_str()).collect();
+        assert_eq!(names, ["/asks", "/waits", "/paused"]);
+        let cancelled = |item: &QueueItemSnapshot| item.status == TransferStatus::Cancelled;
+        assert!(queue.snapshot().iter().all(cancelled));
+        assert_eq!(queue.unfinished_count(), 0);
+        // Nobody needs the connection any more.
+        assert_eq!(Arc::strong_count(&fs), 1);
+
+        // Nothing starts again, whatever is asked for.
+        fs.lose_connection_after(None, None);
+        fs.take_writes();
+        assert!(!queue.retry_item(ids[1]));
+        assert!(!queue.execute_item_now(ids[2]));
+        assert!(!queue.set_item_paused(ids[2], false));
+        add("waits");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(fs.take_writes().is_empty());
+        assert!(queue.snapshot().iter().all(cancelled));
+        assert_eq!(queue.unfinished_items().len(), 4);
+
+        // They go on over another connection from where they were.
+        let queue = TransferQueue::new(1, None);
+        queue.set_overwrite_prompt(Some(Arc::new(|_| {
+            Box::pin(std::future::ready(OverwriteChoice::Overwrite))
+        })));
+        let batch = TransferBatch::new();
+        for item in left {
+            queue.enqueue_unfinished(fs.clone(), item, &batch);
+        }
+        let done = |item: &QueueItemSnapshot| item.status == TransferStatus::Completed;
+        until(|| queue.snapshot().iter().all(done)).await;
+        let part = |name: &str, offset| (format!("/{name}.filepart"), offset);
+        assert_eq!(
+            fs.take_writes(),
+            [part("asks", 0), part("waits", 150_000), part("paused", 0)]
+        );
+        for name in ["/asks", "/waits", "/paused"] {
+            assert_eq!(fs.data(name).unwrap(), content);
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_directory_goes_on_with_what_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.path().join(name), vec![7u8; 200_000]).unwrap();
+        }
+        let mut fs = MemFs::new();
+        fs.repeat_policy = RepeatPolicy::Times(1000);
+        // In the middle of the second file.
+        fs.lose_connection_after(Some(300_000), None);
+        let fs = Arc::new(fs);
+        let queue = TransferQueue::new(1, None);
+        let options = TransferOptions::default();
+        queue.enqueue(fs.clone(), upload_dir(dir.path(), "/dst"), options);
+        until(|| queue.snapshot()[0].reconnecting.is_some()).await;
+        let left = queue.close_and_wait(LIMIT).await;
+        assert_eq!(left.len(), 1);
+
+        fs.lose_connection_after(None, None);
+        fs.take_writes();
+        let queue = TransferQueue::new(1, None);
+        for item in left {
+            queue.enqueue_unfinished(fs.clone(), item, &TransferBatch::new());
+        }
+        until(|| is_finished(queue.snapshot()[0].status)).await;
+        assert_eq!(queue.snapshot()[0].status, TransferStatus::Completed);
+        let part = |name: &str, offset| (format!("/dst/{name}.filepart"), offset);
+        assert_eq!(fs.take_writes(), [part("b", 100_000), part("c", 0)]);
+    }
+
+    use crate::masks::FileMask;
+    use crate::transfer_sessions::host::{ready, Host};
+
+    async fn sleep_until(condition: impl Fn() -> bool) -> CoreResult<()> {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    impl TransferQueue {
+        fn status(&self, id: Uuid) -> TransferStatus {
+            let items = self.snapshot();
+            items.iter().find(|item| item.id == id).unwrap().status
+        }
+
+        fn add_uploads(&self, host: &Host, dir: &std::path::Path, names: &[&str]) -> Vec<Uuid> {
+            let add = |name: &&str| {
+                std::fs::write(dir.join(name), name).unwrap();
+                let task = QueueTaskKind::UploadFile {
+                    local: dir.join(name),
+                    remote: format!("/{name}"),
+                };
+                self.enqueue(Arc::clone(&host.main), task, TransferOptions::default())
+            };
+            names.iter().map(add).collect()
+        }
+
+        async fn until_completed(&self) {
+            until(|| self.unfinished_count() == 0).await;
+            for item in self.snapshot() {
+                assert_eq!(item.status, TransferStatus::Completed, "{item:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transfers_use_sessions_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        // The panel is busy all the time.
+        let host = Host::new(|session, _, _| match session {
+            0 => Box::pin(std::future::pending()),
+            _ => ready(Ok(())),
+        });
+        host.server.file("/theirs", b"content");
+        let queue = TransferQueue::new(1, None);
+        queue.add_uploads(&host, dir.path(), &["a", "b"]);
+        let task = QueueTaskKind::DownloadFile {
+            remote: "/theirs".into(),
+            local: dir.path().join("mine"),
+        };
+        queue.enqueue(Arc::clone(&host.main), task, TransferOptions::default());
+        queue.until_completed().await;
+        assert_eq!(host.server.data("/b").unwrap(), b"b");
+        assert_eq!(std::fs::read(dir.path().join("mine")).unwrap(), b"content");
+        assert_eq!(host.logins(), 1);
+        assert!(!host.is_main_used());
+    }
+
+    #[tokio::test]
+    async fn refused_sessions_are_not_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Arc::new(AtomicBool::new(false));
+        let host = Host::new(move |session, operation, _| match (session, operation) {
+            (2, "login") => {
+                refused.store(true, Ordering::SeqCst);
+                ready(Err(CoreError::AuthFailed("too many connections".into())))
+            }
+            (1, "open_write") => {
+                let refused = Arc::clone(&refused);
+                Box::pin(sleep_until(move || refused.load(Ordering::SeqCst)))
+            }
+            _ => ready(Ok(())),
+        });
+        let queue = TransferQueue::new(2, None);
+        queue.add_uploads(&host, dir.path(), &["a", "b", "c", "d", "e"]);
+        queue.until_completed().await;
+        assert_eq!(host.logins(), 2);
+        assert!(!host.is_main_used());
+    }
+
+    #[tokio::test]
+    async fn server_with_one_connection_shares_it() {
+        let refusals: [fn(String) -> CoreError; 2] =
+            [CoreError::AuthFailed, CoreError::ConnectionLost];
+        for refusal in refusals {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Host::new(move |_, operation, _| {
+                ready(match operation {
+                    "login" => Err(refusal("only one per user".into())),
+                    _ => Ok(()),
+                })
+            });
+            let queue = TransferQueue::new(2, None);
+            let notices: Arc<Mutex<Vec<String>>> = Arc::default();
+            let list = Arc::clone(&notices);
+            queue.set_session_notice(Some(Arc::new(move |text| list.lock().unwrap().push(text))));
+            queue.add_uploads(&host, dir.path(), &["a", "b", "c", "d"]);
+            queue.until_completed().await;
+            assert_eq!(host.server.data("/d").unwrap(), b"d");
+            assert_eq!(host.logins(), 1);
+            assert!(host.is_main_used());
+            let notices = notices.lock().unwrap();
+            assert!(notices.len() == 1 && notices[0].contains("only one per user"), "{notices:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_a_session() {
+        // While another item has the only one, and during the login.
+        for is_hanging in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Host::new(move |session, operation, _| match (session, operation) {
+                (2, "login") if !is_hanging => {
+                    ready(Err(CoreError::AuthFailed("too many connections".into())))
+                }
+                (2, "login") | (1, "open_write") => Box::pin(std::future::pending()),
+                _ => ready(Ok(())),
+            });
+            let queue = TransferQueue::new(2, None);
+            let ids = queue.add_uploads(&host, dir.path(), &["a", "b"]);
+            until(|| host.logins() == 2 && !host.sessions_with("open_write").is_empty()).await;
+            let waiting = ids[usize::from(host.has_begun("open_write", "/a"))];
+            assert_eq!(queue.status(waiting), TransferStatus::Running);
+            queue.cancel_item(waiting);
+            until(|| queue.status(waiting) == TransferStatus::Cancelled).await;
+            assert_eq!(queue.unfinished_count(), 1);
+            assert_eq!(host.sessions_with("open_write"), [1]);
+
+            // The next one waits as well, or can have a session.
+            let next = queue.add_uploads(&host, dir.path(), &["c"])[0];
+            if is_hanging {
+                until(|| queue.status(next) == TransferStatus::Completed).await;
+                assert_eq!(host.sessions_with("open_write"), [1, 3]);
+            }
+            queue.close_and_wait(LIMIT).await;
+            assert!(!host.is_main_used());
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_closes_all_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let begun = Arc::new(AtomicUsize::new(0));
+        let host = Host::new(move |_, operation, path| {
+            if operation != "open_write" {
+                return ready(Ok(()));
+            }
+            begun.fetch_add(1, Ordering::SeqCst);
+            if path == "/stuck" {
+                return Box::pin(std::future::pending());
+            }
+            let begun = Arc::clone(&begun);
+            Box::pin(sleep_until(move || begun.load(Ordering::SeqCst) == 2))
+        });
+        let queue = TransferQueue::new(2, None);
+        let ids = queue.add_uploads(&host, dir.path(), &["a", "stuck", "b"]);
+        assert!(queue.set_item_paused(ids[2], true));
+        until(|| queue.status(ids[0]) == TransferStatus::Completed).await;
+        assert_eq!(host.sessions_with("close"), []);
+
+        let left = queue.close_and_wait(LIMIT).await;
+        assert_eq!(left.len(), 2);
+        assert_eq!(host.sessions_with("close"), [1, 2]);
+        assert!(!queue.set_item_paused(ids[2], false));
+        queue.add_uploads(&host, dir.path(), &["late"]);
+        assert_eq!(queue.unfinished_count(), 0);
+        assert_eq!(host.logins(), 2);
+        assert_eq!(Arc::strong_count(&host.main), 1);
+        assert!(!host.is_main_used());
+    }
+
+    #[tokio::test]
+    async fn item_goes_on_over_another_session_when_its_own_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let content: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+        let source = dir.path().join("big");
+        std::fs::write(&source, &content).unwrap();
+        // The second one is how FTP servers refuse it when they still count the lost sessions.
+        let refusals: [fn() -> CoreError; 2] = [
+            || CoreError::AuthFailed("too many connections".into()),
+            || CoreError::ConnectionLost("[421] Too many connections from this IP".into()),
+        ];
+        for refusal in refusals {
+            let host = Host::new(move |session, operation, _| {
+                ready(match (session, operation) {
+                    (2.., "login") => Err(refusal()),
+                    _ => Ok(()),
+                })
+            });
+            host.server.drop_connections(&[150_000], &[]);
+            let queue = TransferQueue::new(1, None);
+            let task = QueueTaskKind::UploadFile {
+                local: source.clone(),
+                remote: "/big".into(),
+            };
+            let id = queue.enqueue(Arc::clone(&host.main), task, TransferOptions::default());
+            queue.until_completed().await;
+            assert_eq!(host.server.data("/big").unwrap(), content);
+            assert_eq!(queue.files_transferred(id), Some(1));
+            assert_eq!(host.logins(), 2);
+            assert!(host.is_main_used());
+            let writes = host.server.take_writes();
+            let offsets: Vec<_> = writes.iter().map(|(_, offset)| *offset).collect();
+            assert_eq!(offsets, [0, 150_000]);
+        }
+    }
+
+    #[tokio::test]
+    async fn next_item_does_not_get_a_lost_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new(|session, operation, _| {
+            ready(match (session, operation) {
+                (2.., "login") => Err(CoreError::ConnectionLost("no route".into())),
+                _ => Ok(()),
+            })
+        });
+        host.server.drop_connections(&[1], &[]);
+        let queue = TransferQueue::new(1, None);
+        let ids = queue.add_uploads(&host, dir.path(), &["first", "second"]);
+        until(|| queue.unfinished_count() == 0).await;
+        assert_eq!(queue.status(ids[0]), TransferStatus::Failed);
+        assert_eq!(queue.status(ids[1]), TransferStatus::Completed);
+        assert_eq!(host.server.data("/second").unwrap(), b"second");
+        until(|| host.sessions_with("close") == [1]).await;
+    }
+
+    #[tokio::test]
+    async fn queue_applies_the_mask_to_chosen_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = |name: &str| dir.path().join(name);
+        for name in ["notes.txt", "moved.txt", "page.php"] {
+            std::fs::write(local(name), name).unwrap();
+        }
+        let fs = Arc::new(MemFs::new());
+        fs.file("/theirs.txt", b"theirs");
+        let queue = TransferQueue::new(1, None);
+        let options = TransferOptions {
+            mask: FileMask::parse("*.php"),
+            ..Default::default()
+        };
+        let add = |task| queue.enqueue(fs.clone(), task, options.clone());
+        let skipped = [
+            add(QueueTaskKind::UploadFile {
+                local: local("notes.txt"),
+                remote: "/notes.txt".into(),
+            }),
+            add(QueueTaskKind::DownloadFile {
+                remote: "/theirs.txt".into(),
+                local: local("theirs.txt"),
+            }),
+            add(QueueTaskKind::MoveLocalToRemote {
+                local: local("moved.txt"),
+                remote: "/moved.txt".into(),
+                is_dir: false,
+            }),
+        ];
+        let page = add(QueueTaskKind::UploadFile {
+            local: local("page.php"),
+            remote: "/page.php".into(),
+        });
+        queue.until_completed().await;
+        for id in skipped {
+            assert_eq!(queue.files_transferred(id), Some(0));
+        }
+        assert_eq!(queue.files_transferred(page), Some(1));
+        assert_eq!(fs.data("/page.php").unwrap(), b"page.php");
+        assert!(!fs.exists("/notes.txt") && !fs.exists("/moved.txt"));
+        assert!(local("moved.txt").exists() && !local("theirs.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_item_resumes_when_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![7u8; 400_000]).unwrap();
+        let mut fs = HookedFs::without_hooks();
+        fs.stalls_after = Some(150_000);
+        let fs = Arc::new(fs);
+        let queue = TransferQueue::new(1, None);
+        let task = QueueTaskKind::UploadFile {
+            local: dir.path().join("big"),
+            remote: "/big".into(),
+        };
+        let id = queue.enqueue(fs.clone(), task, TransferOptions::default());
+        let written = || fs.fs.data("/big.filepart").map_or(0, |data| data.len());
+        until(|| written() == 150_000).await;
+        assert_eq!(queue.files_transferred(id), None);
+        queue.cancel_item(id);
+        until(|| queue.status(id) == TransferStatus::Cancelled).await;
+
+        assert_eq!(fs.fs.take_writes(), [("/big.filepart".to_string(), 0)]);
+        assert!(queue.retry_item(id));
+        until(|| written() > 150_000).await;
+        let writes = fs.fs.take_writes();
+        assert!(writes.len() == 1 && writes[0].1 > 0, "{writes:?}");
+        queue.close_and_wait(LIMIT).await;
     }
 }

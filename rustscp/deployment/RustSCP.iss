@@ -2,7 +2,7 @@
 ; Build release binaries first: cargo build --release --workspace
 
 #define MyAppName "RustSCP"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.3"
 #define MyAppPublisher "RustSCP Contributors"
 #define MyAppURL "https://winscp.net/"
 #define MyAppExeName "rscp-gui.exe"

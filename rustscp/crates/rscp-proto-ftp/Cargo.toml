@@ -13,3 +13,10 @@ futures.workspace = true
 suppaftp.workspace = true
 chrono.workspace = true
 tracing.workspace = true
+socket2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+schannel.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

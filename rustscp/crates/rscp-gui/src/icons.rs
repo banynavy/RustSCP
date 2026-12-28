@@ -595,6 +595,16 @@ pub fn dialog_button(
             StrokeKind::Inside,
         );
 
+        if response.has_focus() {
+            // Enter presses this one, and not the default button.
+            ui.painter().rect_stroke(
+                rect.shrink(3.0),
+                CornerRadius::same(1),
+                Stroke::new(1.0, text_color),
+                StrokeKind::Inside,
+            );
+        }
+
         let galley = ui
             .painter()
             .layout_no_wrap(label.to_owned(), font_id, text_color);
@@ -1949,6 +1959,27 @@ fn draw_ellipse_meridian(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_with_the_focus_looks_different() {
+        for style in [DialogBtnStyle::Primary, DialogBtnStyle::Danger, DialogBtnStyle::Standard] {
+            let ctx = egui::Context::default();
+            let paint = |is_focused: bool| {
+                let mut shapes = 0;
+                for _ in 0..3 {
+                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let button = dialog_button(ui, None, "Skip", style, true);
+                        if is_focused {
+                            button.request_focus();
+                        }
+                    });
+                    shapes = output.shapes.len();
+                }
+                shapes
+            };
+            assert_eq!(paint(false) + 1, paint(true));
+        }
+    }
 
     fn make_entry(name: &str, kind: EntryKind) -> RemoteEntry {
         RemoteEntry {

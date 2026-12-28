@@ -1,24 +1,33 @@
+use crate::app::shown_name;
+use crate::dialog_keys::{dialog_keys, is_on_top, question_keys, start_typing_in};
 use crate::i18n::{Lang, UiText};
 use crate::icons::{self, DialogBtnStyle, IconKind};
-use crate::messages::{AppPreferences, HostKeyPrompt, UiCommand, ViewMode};
+use crate::messages::{
+    AppPreferences, HostKeyPrompt, ServerIdentity, SyncProgress, SyncRun, SyncScope, UiCommand,
+    ViewMode,
+};
+use crate::site_dialogs::{
+    self, join_names, open_vault, secrets_of, storage_error_text, ImportKind, VaultReason,
+};
 use crate::theme::UiTheme;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use egui::{Color32, RichText, ScrollArea, Sense, TextEdit};
+use rscp_core::sync::{ScannedDir, UndoneSyncItem};
 use rscp_core::{
-    expand_custom_command, format_size, parent_remote_path, AuthMethod, ChecksumAlg,
-    CustomCommand, CustomCommandPrompt, DirSizeSummary, FileMask, FilePermissions,
-    FilenameCaseMode, FindOptions, FsCapabilities, HostKeyDecision, OverwritePolicy, Protocol,
-    ProxyConfig, RemoteEntry, ResumeSupport, SessionConfig, SshTunnelConfig, SyncActionKind,
-    SyncChecklistItem, SyncCriterion, SyncDirection, SyncOptions, TransferMode, TransferOptions,
+    format_size, normalize_remote_path, parent_remote_path, AuthMethod,
+    ChecksumAlg, CustomCommand, CustomCommandError, CustomCommandPrompt, DirSizeSummary, FileMask, FilePermissions,
+    FilenameCaseMode, FindOptions, FsCapabilities, HostKeyDecision, IncompleteFile, IncompleteSide,
+    ModeChange, OverwritePolicy, Protocol, ProxyConfig, RemoteEntry, ResumeSupport, SessionConfig,
+    SshTunnelConfig, SyncActionKind, SyncChecklistItem, SyncComparison, SyncCriterion,
+    SyncDirection, SyncOptions, TransferMode, TransferOptions, TransferRest,
 };
 use rscp_script::{
     generate_code_snippet, generate_session_url, generate_session_url_with_options,
     parse_session_url, CodeGenFormat, UrlGenOptions,
 };
 use rscp_storage::{
-    import_filezilla_xml, import_putty_reg, import_putty_windows_registry, import_ssh_config,
-    import_winscp_ini, CustomCommandStore, EncryptedBlob, FullConfigBackup, LocationProfile,
-    LockedSecrets, SiteEntry, SiteStore, StorageError, Vault, WorkspaceEntry,
+    CustomCommandStore, EncryptedBlob, LocationProfile, LockedSecrets, SiteEntry, SiteStore,
+    StorageError, Vault, WorkspaceEntry,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -151,7 +160,7 @@ pub fn centered_window_pos(ctx: &egui::Context, width: f32, height: f32) -> egui
     )
 }
 
-fn side_window_pos(ctx: &egui::Context, width: f32, height: f32, dx: f32) -> egui::Pos2 {
+pub(crate) fn side_window_pos(ctx: &egui::Context, width: f32, height: f32, dx: f32) -> egui::Pos2 {
     let rect = ctx.content_rect();
     egui::pos2(
         (rect.center().x + dx - width * 0.5)
@@ -346,7 +355,12 @@ fn selectable_icon_row_ex(
     response
 }
 
-fn dialog_header(ui: &mut egui::Ui, icon: IconKind, title: &str, subtitle: Option<&str>) {
+pub(crate) fn dialog_header(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    title: &str,
+    subtitle: Option<&str>,
+) {
     ui.horizontal_top(|ui| {
         icons::draw_icon(ui, icon, 24.0);
         ui.add_space(4.0);
@@ -368,7 +382,7 @@ fn dialog_header(ui: &mut egui::Ui, icon: IconKind, title: &str, subtitle: Optio
     ui.add_space(6.0);
 }
 
-fn white_box<R>(
+pub(crate) fn white_box<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
@@ -385,7 +399,39 @@ fn white_box<R>(
         .show(ui, add_contents)
 }
 
-fn dialog_footer(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
+/// Height of the body of a window that can be resized and has something below the body. It is the
+/// height of the last frame that tells how much that takes: if the two together were too high by a
+/// single point, the window would grow with every frame.
+pub(crate) struct BodyHeight {
+    pub height: f32,
+    id: egui::Id,
+    top: f32,
+}
+
+impl BodyHeight {
+    /// `rest` is what the footer takes in the first frame.
+    pub fn new(ui: &egui::Ui, id: &str, rest: f32, min: f32) -> Self {
+        let id = egui::Id::new(id);
+        let rest = ui.data(|data| data.get_temp(id)).unwrap_or(rest);
+        Self {
+            height: (ui.available_height() - rest).max(min),
+            id,
+            top: ui.cursor().top(),
+        }
+    }
+
+    /// To be called below the footer.
+    pub fn finish(self, ui: &egui::Ui) {
+        let rest = ui.min_rect().bottom() - self.top - self.height;
+        // The largest one, because the footer can change, e.g. when a document is modified.
+        ui.data_mut(|data| {
+            let known: &mut f32 = data.get_temp_mut_or(self.id, rest);
+            *known = known.max(rest);
+        });
+    }
+}
+
+pub(crate) fn dialog_footer(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
@@ -452,21 +498,40 @@ fn sync_kind_meta(kind: SyncActionKind, txt: &UiText) -> (IconKind, &'static str
     }
 }
 
-fn transfer_summary_text(opts: &TransferOptions, txt: &UiText) -> String {
+/// Settings of a transfer in one line. Names everything that differs from the default, because
+/// e.g. a forgotten mask leaves files out without a word.
+pub(crate) fn transfer_summary_text(opts: &TransferOptions, txt: &UiText) -> String {
     let mode = match opts.mode {
         TransferMode::Binary => txt.mode_binary,
         TransferMode::Ascii => txt.mode_ascii,
         TransferMode::Automatic => txt.mode_automatic,
     };
     let resume = match opts.resume {
-        ResumeSupport::On => txt.xfer_resume_on,
-        ResumeSupport::Smart(_) => txt.xfer_resume_smart,
-        ResumeSupport::Off => txt.xfer_resume_off,
+        ResumeSupport::On => txt.xfer_resume_on.to_string(),
+        ResumeSupport::Smart(bytes) => {
+            let threshold = format!("{} KB", bytes / 1024);
+            txt.xfer_resume_smart.replace("100 KB", &threshold)
+        }
+        ResumeSupport::Off => txt.xfer_resume_off.to_string(),
     };
-    let mut parts = vec![mode, resume];
-    if opts.preserve_timestamp {
-        parts.push(txt.xfer_preserve_ts);
+    let quoted = |mask: &FileMask| {
+        const LONGEST: usize = 80;
+        let mut text: String = mask.raw.trim().chars().take(LONGEST).collect();
+        if text.len() < mask.raw.trim().len() {
+            text.push('\u{2026}');
+        }
+        format!("\"{text}\"")
+    };
+    let mut parts = vec![mode.to_string(), resume];
+    let text_mask_differs = opts.text_mask != FileMask::default_text_extensions();
+    if opts.mode == TransferMode::Automatic && text_mask_differs {
+        parts.push(format!("{} {}", txt.xfer_text_mask, quoted(&opts.text_mask)));
     }
+    parts.push(if opts.preserve_timestamp {
+        txt.xfer_preserve_ts.to_string()
+    } else {
+        txt.xfer_no_timestamp.to_string()
+    });
     if opts.overwrite != OverwritePolicy::Overwrite {
         let ow = match opts.overwrite {
             OverwritePolicy::Overwrite => txt.xfer_ow_overwrite,
@@ -476,9 +541,42 @@ fn transfer_summary_text(opts: &TransferOptions, txt: &UiText) -> String {
             OverwritePolicy::Rename => txt.xfer_ow_rename,
             OverwritePolicy::Ask => txt.xfer_ow_ask,
         };
-        parts.push(ow);
+        parts.push(format!("{} {ow}", txt.xfer_overwrite));
+    }
+    if opts.filename_case != FilenameCaseMode::Unchanged {
+        let case = filename_case_label(opts.filename_case, txt);
+        parts.push(format!("{} {case}", txt.xfer_case_label));
+    }
+    if let Some(mode) = opts.upload_chmod {
+        parts.push(format!("{} {mode:04o}", txt.xfer_upload_chmod));
+    }
+    for (is_on, label) in [
+        (opts.preserve_permissions, txt.xfer_preserve_perm),
+        (opts.exclude_hidden, txt.xfer_excl_hidden),
+        (opts.exclude_empty_dirs, txt.xfer_excl_empty),
+        (opts.remove_bom, txt.xfer_remove_bom),
+    ] {
+        if is_on {
+            parts.push(label.to_string());
+        }
+    }
+    if let Some(bps) = opts.speed_limit_bps {
+        parts.push(format!("{} {}", txt.fg_speed_limit, bps.div_ceil(1024)));
+    }
+    if !opts.mask.raw.trim().is_empty() {
+        parts.push(format!("{} {}", txt.xfer_file_mask, quoted(&opts.mask)));
     }
     parts.join(" | ")
+}
+
+fn filename_case_label(mode: FilenameCaseMode, txt: &UiText) -> &'static str {
+    match mode {
+        FilenameCaseMode::Unchanged => txt.xfer_case_unchanged,
+        FilenameCaseMode::Lower => txt.xfer_case_lower,
+        FilenameCaseMode::Upper => txt.xfer_case_upper,
+        FilenameCaseMode::FirstUpper => txt.xfer_case_first,
+        FilenameCaseMode::Lower83 => txt.xfer_case_83,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -531,6 +629,131 @@ pub enum LoginTreePrompt {
     },
 }
 
+/// What the user has asked for in the Login dialog. If the vault has to be opened for it, it is done
+/// once the Master Password was entered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginTask {
+    /// These are about the site in the form.
+    Connect,
+    OpenSsh,
+    GenerateUrl,
+    Save,
+    SaveAs(String),
+    SiteOpenSsh(Uuid),
+    SiteGenerateUrl(Uuid),
+    FolderConnect(String),
+    FolderOpenSsh(String),
+    OpenWorkspace(Uuid),
+    /// Writes changes that could not be saved before, and shows the message.
+    SaveSites(String),
+}
+
+/// Something in the Login dialog that gives the form another content, or closes the dialog.
+#[derive(Clone)]
+enum SiteStep {
+    Show(Uuid),
+    Login(Uuid),
+    Edit(Uuid),
+    Duplicate(Uuid),
+    /// A copy that is not stored yet.
+    CloneNew(Uuid),
+    NewSite {
+        folder: String,
+    },
+    /// Settings from elsewhere, and what the status line tells about them.
+    Fill(Box<SessionConfig>, Option<&'static str>),
+    /// Opens other sites, which closes the dialog.
+    Task(LoginTask),
+    Close,
+}
+
+/// A stored site as the form has got it, to tell what another window does with it.
+#[derive(Clone)]
+struct LoadedSite {
+    id: Uuid,
+    stored: serde_json::Value,
+}
+
+/// Settings that have a meaning only together: names in the form and names of the stored fields.
+const COUPLED_SETTINGS: [(&[&str], &[&str]); 3] = [
+    (
+        &["protocol", "host", "port", "username", "auth", "extra_password", "aws_profile"],
+        &[
+            "protocol",
+            "host",
+            "port",
+            "username",
+            "auth_kind",
+            "encrypted_password",
+            "private_key_path",
+            "encrypted_passphrase",
+            "use_agent",
+            "s3_access_key",
+            "encrypted_s3_secret",
+            "encrypted_s3_session_token",
+            "aws_profile",
+        ],
+    ),
+    (&["proxy"], &["proxy", "encrypted_proxy_password"]),
+    (&["ssh_tunnel"], &["ssh_tunnel", "encrypted_tunnel_secret"]),
+];
+
+fn to_json(value: &impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or_default()
+}
+
+fn find_site(store: &SiteStore, id: Uuid) -> Option<&SiteEntry> {
+    store.list().iter().find(|s| s.id == id)
+}
+
+/// `site` was built from the form that shows `now` and has shown `before` when it was filled. What
+/// the user has not touched becomes as it is in `stored`, where another window may have changed it.
+fn keep_untouched(
+    site: SiteEntry,
+    before: &serde_json::Value,
+    now: &serde_json::Value,
+    stored: &SiteEntry,
+) -> SiteEntry {
+    let changed = |field: &&str| before[*field] != now[*field];
+    let stored = to_json(stored);
+    let mut fields = to_json(&site);
+    for (field, value) in fields.as_object_mut().into_iter().flatten() {
+        let field = field.as_str();
+        let touched = match COUPLED_SETTINGS.iter().find(|(_, names)| names.contains(&field)) {
+            Some((shown, _)) => shown.iter().any(changed),
+            None => changed(&field),
+        };
+        if !touched {
+            *value = stored[field].clone();
+        }
+    }
+    serde_json::from_value(fields).unwrap_or(site)
+}
+
+fn is_ssh(protocol: Protocol) -> bool {
+    matches!(protocol, Protocol::Sftp | Protocol::Scp)
+}
+
+/// Whether the certificate of the server is checked.
+fn uses_tls(protocol: Protocol) -> bool {
+    matches!(
+        protocol,
+        Protocol::FtpsExplicit | Protocol::FtpsImplicit | Protocol::WebDavs | Protocol::S3
+    )
+}
+
+fn has_anonymous_login(protocol: Protocol) -> bool {
+    matches!(
+        protocol,
+        Protocol::Ftp
+            | Protocol::FtpsExplicit
+            | Protocol::FtpsImplicit
+            | Protocol::WebDav
+            | Protocol::WebDavs
+    )
+}
+
+#[derive(Clone)]
 pub struct LoginFormState {
     pub open: bool,
     pub advanced_open: bool,
@@ -593,6 +816,16 @@ pub struct LoginFormState {
     // Vault / Status
     /// Stored secrets of the loaded site that the vault cannot decrypt; saving keeps them.
     locked_secrets: LockedSecrets,
+    loaded: Option<LoadedSite>,
+    /// What the form showed when it was filled, see [`Self::shown_settings`]. The rest was typed.
+    shown: serde_json::Value,
+    /// Has to wait until the user has decided what becomes of the changes in the form.
+    leaving: Option<SiteStep>,
+    /// Needs the vault to be opened first. Taken by the program, which asks for the password.
+    pub vault_request: Option<(VaultReason, LoginTask)>,
+    /// The question for the Master Password or another dialog about the sites has to be answered
+    /// first.
+    pub blocked: bool,
     pub master_password_input: String,
     pub status_msg: Option<String>,
     pub status_is_error: bool,
@@ -603,6 +836,104 @@ pub struct LoginFormState {
     pub tree_prompt: LoginTreePrompt,
     pub tree_prompt_input: String,
     prompt_needs_focus: bool,
+    /// The form when the advanced settings were opened.
+    before_advanced: Option<Box<Self>>,
+}
+
+impl LoginFormState {
+    /// Whether the form has something that is lost when it gets another content.
+    pub fn has_unsaved_edit(&self) -> bool {
+        let is_editable = self.selected_site_id.is_none() || self.editing_saved_site;
+        is_editable && self.shown != self.shown_settings()
+    }
+
+    /// Whether the form has what a login needs at least.
+    fn can_connect(&self) -> bool {
+        self.protocol == Protocol::Local
+            || !self.host.trim().is_empty()
+            || (self.protocol == Protocol::S3
+                && (!self.s3_bucket.trim().is_empty() || self.use_aws_env))
+    }
+
+    /// Changes the form on behalf of the program: the user has not typed that.
+    fn fill_in(&mut self, change: impl FnOnce(&mut Self)) {
+        let before = self.shown_settings();
+        change(self);
+        let now = self.shown_settings();
+        for (field, value) in now.as_object().into_iter().flatten() {
+            if self.shown[field] == before[field] {
+                self.shown[field] = value.clone();
+            }
+        }
+    }
+
+    fn fill(&mut self, config: &SessionConfig, message: Option<&'static str>) {
+        self.load_from_session_config(config);
+        if let Some(message) = message {
+            self.set_status_ok(message);
+        }
+    }
+
+    /// Opens the dialog with a new site. If something in the form is not saved, the user is asked
+    /// about that first.
+    pub fn open_with(&mut self, config: SessionConfig, message: Option<&'static str>) {
+        self.open = true;
+        if self.has_unsaved_edit() {
+            self.leaving = Some(SiteStep::Fill(Box::new(config), message));
+        } else {
+            self.fill(&config, message);
+        }
+    }
+
+    /// Makes a new site of what is shown.
+    fn clone_to_new_site(&mut self) {
+        self.selected_site_id = None;
+        self.editing_saved_site = false;
+        if !self.name.is_empty() {
+            self.fill_in(|form| form.name = format!("{} (Copy)", form.name));
+        }
+    }
+
+    fn cancel_site_edit(&mut self, store: &SiteStore, vault: &Vault) {
+        let saved = store.list().iter().find(|site| Some(site.id) == self.selected_site_id);
+        match saved.cloned() {
+            Some(site) => self.load_site(&site, vault),
+            None => self.editing_saved_site = false,
+        }
+    }
+
+    /// Takes back what was changed in the advanced settings.
+    fn cancel_advanced(&mut self, before: Self) {
+        // The rest belongs to the Login dialog.
+        let now = std::mem::take(self);
+        *self = Self {
+            open: now.open,
+            advanced_open: now.advanced_open,
+            show_login_on_startup: now.show_login_on_startup,
+            name: now.name,
+            folder: now.folder,
+            protocol: now.protocol,
+            host: now.host,
+            port: now.port,
+            username: now.username,
+            password: now.password,
+            anonymous: now.anonymous,
+            vault_request: now.vault_request,
+            blocked: now.blocked,
+            master_password_input: now.master_password_input,
+            status_msg: now.status_msg,
+            status_is_error: now.status_is_error,
+            site_search: now.site_search,
+            focus_site_search: now.focus_site_search,
+            extra_folders: now.extra_folders,
+            tree_prompt: now.tree_prompt,
+            tree_prompt_input: now.tree_prompt_input,
+            prompt_needs_focus: now.prompt_needs_focus,
+            leaving: now.leaving,
+            before_advanced: None,
+            ..before
+        };
+    }
 }
 
 impl Default for LoginFormState {
@@ -662,6 +993,11 @@ impl Default for LoginFormState {
             tunnel_password: String::new(),
             tunnel_key_path: String::new(),
             locked_secrets: LockedSecrets::default(),
+            loaded: None,
+            shown: serde_json::Value::Null,
+            leaving: None,
+            vault_request: None,
+            blocked: false,
             master_password_input: String::new(),
             status_msg: None,
             status_is_error: false,
@@ -671,17 +1007,18 @@ impl Default for LoginFormState {
             tree_prompt: LoginTreePrompt::None,
             tree_prompt_input: String::new(),
             prompt_needs_focus: false,
+            before_advanced: None,
         }
     }
 }
 
 impl LoginFormState {
-    fn set_status_ok(&mut self, msg: impl Into<String>) {
+    pub fn set_status_ok(&mut self, msg: impl Into<String>) {
         self.status_msg = Some(msg.into());
         self.status_is_error = false;
     }
 
-    fn set_status_err(&mut self, msg: impl Into<String>) {
+    pub fn set_status_err(&mut self, msg: impl Into<String>) {
         self.status_msg = Some(msg.into());
         self.status_is_error = true;
     }
@@ -699,7 +1036,7 @@ impl LoginFormState {
     }
 
     pub fn new_open() -> Self {
-        Self {
+        let mut form = Self {
             open: true,
             show_login_on_startup: true,
             protocol: Protocol::Sftp,
@@ -711,11 +1048,14 @@ impl LoginFormState {
             proxy_port: "1080".to_string(),
             tunnel_port: "22".to_string(),
             ..Default::default()
-        }
+        };
+        form.shown = form.shown_settings();
+        form
     }
 
     pub fn reset_new_site(&mut self) {
         self.selected_site_id = None;
+        self.before_advanced = None;
         self.editing_saved_site = false;
         self.name.clear();
         self.folder.clear();
@@ -765,14 +1105,18 @@ impl LoginFormState {
         self.tunnel_password.clear();
         self.tunnel_key_path.clear();
         self.locked_secrets = LockedSecrets::default();
+        self.loaded = None;
         self.close_tree_prompt();
+        self.shown = self.shown_settings();
     }
 
-    fn reset_new_site_with_store(&mut self, site_store: &SiteStore) {
+    /// A new site with the default settings of the user.
+    pub fn reset_new_site_with_store(&mut self, site_store: &SiteStore) {
         self.reset_new_site();
         if let Some(tpl) = site_store.default_site_template() {
             self.load_from_session_config(tpl);
             self.name.clear();
+            self.shown = self.shown_settings();
         }
     }
 
@@ -859,7 +1203,7 @@ impl LoginFormState {
         }
     }
 
-    fn apply_auth_method(&mut self, auth: &AuthMethod) {
+    fn apply_login(&mut self, cfg: &SessionConfig) {
         self.anonymous = false;
         self.use_private_key = false;
         self.use_agent = false;
@@ -867,9 +1211,11 @@ impl LoginFormState {
         self.private_key_path.clear();
         self.passphrase.clear();
         self.s3_session_token.clear();
-        match auth {
+        let extra_password = || cfg.extra_password.clone().unwrap_or_default();
+        match &cfg.auth {
+            // Elsewhere it only means that the name and the password are not known.
             AuthMethod::Anonymous => {
-                self.anonymous = true;
+                self.anonymous = has_anonymous_login(self.protocol);
             }
             AuthMethod::Password(pw) => {
                 self.password = pw.clone();
@@ -878,9 +1224,11 @@ impl LoginFormState {
                 self.use_private_key = true;
                 self.private_key_path = path.to_string_lossy().into_owned();
                 self.passphrase = passphrase.clone().unwrap_or_default();
+                self.password = extra_password();
             }
             AuthMethod::Agent => {
                 self.use_agent = true;
+                self.password = extra_password();
             }
             AuthMethod::AwsCredentials {
                 access_key,
@@ -899,6 +1247,7 @@ impl LoginFormState {
 
     pub fn load_from_session_config(&mut self, cfg: &SessionConfig) {
         self.selected_site_id = None;
+        self.before_advanced = None;
         self.editing_saved_site = false;
         self.close_tree_prompt();
         self.name = cfg.name.clone();
@@ -935,12 +1284,16 @@ impl LoginFormState {
         self.apply_aws_profile_opt(cfg.aws_profile.as_deref());
         self.apply_proxy_config(&cfg.proxy);
         self.apply_tunnel_config(cfg.ssh_tunnel.as_ref());
-        self.apply_auth_method(&cfg.auth);
+        self.apply_login(cfg);
         self.locked_secrets = LockedSecrets::default();
+        self.loaded = None;
+        // It is not stored anywhere.
+        self.shown = serde_json::Value::Null;
     }
 
     pub fn load_site(&mut self, entry: &SiteEntry, vault: &Vault) {
         self.selected_site_id = Some(entry.id);
+        self.before_advanced = None;
         self.editing_saved_site = false;
         self.close_tree_prompt();
         self.name = entry.name.clone();
@@ -980,12 +1333,82 @@ impl LoginFormState {
         let (cfg, locked) = entry.to_session_config_partial(vault);
         self.apply_proxy_config(&cfg.proxy);
         self.apply_tunnel_config(cfg.ssh_tunnel.as_ref());
-        self.apply_auth_method(&cfg.auth);
+        self.apply_login(&cfg);
         self.locked_secrets = locked;
+        self.loaded = Some(LoadedSite {
+            id: entry.id,
+            stored: to_json(entry),
+        });
+        self.shown = self.shown_settings();
+    }
+
+    /// The settings in the form by name.
+    fn shown_settings(&self) -> serde_json::Value {
+        let mut shown = to_json(&self.build_config());
+        shown["folder"] = self.folder.trim().trim_matches('/').into();
+        shown
+    }
+
+    /// Shows the selected site as it is in the store by now, unless the user is editing it.
+    pub fn follow_store(&mut self, store: &SiteStore, vault: &Vault) {
+        let Some(id) = self.selected_site_id.filter(|_| !self.editing_saved_site) else {
+            return;
+        };
+        let Some(site) = find_site(store, id) else {
+            // Deleted in another window. The form has the settings still, as those of a new site.
+            self.selected_site_id = None;
+            return;
+        };
+        if self.loaded.as_ref().is_some_and(|l| l.id == id && l.stored == to_json(site)) {
+            return;
+        }
+        let prompt = (
+            std::mem::take(&mut self.tree_prompt),
+            std::mem::take(&mut self.tree_prompt_input),
+            self.prompt_needs_focus,
+        );
+        self.load_site(site, vault);
+        (self.tree_prompt, self.tree_prompt_input, self.prompt_needs_focus) = prompt;
+    }
+
+    /// Takes the locked secrets from the store again, as they may have got another key.
+    pub fn renew_locked_secrets(&mut self, store: &SiteStore) {
+        if self.locked_secrets.is_empty() {
+            return;
+        }
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let Some(site) = find_site(store, loaded.id) else {
+            return;
+        };
+        let now = to_json(site);
+        let same_login = ["protocol", "host", "port", "username", "auth_kind"]
+            .iter()
+            .all(|field| loaded.stored[*field] == now[*field]);
+        if !same_login {
+            return;
+        }
+        // A locked vault leaves every secret the way it is stored.
+        let (_, stored) = site.to_session_config_partial(&Vault::new_locked());
+        let renew = |locked: &mut Option<EncryptedBlob>, stored: Option<EncryptedBlob>| {
+            if locked.is_some() && stored.is_some() {
+                *locked = stored;
+            }
+        };
+        let locked = &mut self.locked_secrets;
+        renew(&mut locked.password, stored.password);
+        renew(&mut locked.passphrase, stored.passphrase);
+        renew(&mut locked.s3_session_token, stored.s3_session_token);
+        renew(&mut locked.proxy_password, stored.proxy_password);
+        renew(&mut locked.tunnel_secret, stored.tunnel_secret);
     }
 
     /// Fill in the locked secrets that `vault` can decrypt by now. Values typed meanwhile win.
-    fn open_locked_secrets(&mut self, vault: &Vault) {
+    pub fn open_locked_secrets(&mut self, vault: &Vault) {
+        if self.locked_secrets.is_empty() || !vault.is_unlocked() {
+            return;
+        }
         let open = |blob: &mut Option<EncryptedBlob>, field: &mut String| {
             if let Some(plain) = blob.as_ref().and_then(|b| vault.decrypt(b).ok()) {
                 if field.is_empty() {
@@ -994,40 +1417,69 @@ impl LoginFormState {
                 *blob = None;
             }
         };
-        let locked = &mut self.locked_secrets;
-        open(&mut locked.password, &mut self.password);
-        open(&mut locked.passphrase, &mut self.passphrase);
-        open(&mut locked.s3_session_token, &mut self.s3_session_token);
-        open(&mut locked.proxy_password, &mut self.proxy_pass);
-        open(&mut locked.tunnel_secret, &mut self.tunnel_password);
+        self.fill_in(|form| {
+            let locked = &mut form.locked_secrets;
+            open(&mut locked.password, &mut form.password);
+            open(&mut locked.passphrase, &mut form.passphrase);
+            open(&mut locked.s3_session_token, &mut form.s3_session_token);
+            open(&mut locked.proxy_password, &mut form.proxy_pass);
+            open(&mut locked.tunnel_secret, &mut form.tunnel_password);
+        });
     }
 
-    /// Tell the user that stored secrets need the vault to be unlocked; `sites` names the sites
-    /// left out, if there were several.
-    fn set_status_locked(&mut self, vault: &Vault, txt: &UiText, sites: &[String]) {
-        let mut msg = if vault.is_unlocked() {
-            format!("{} ({})", txt.vault_locked_hint, StorageError::DecryptionFailed)
-        } else {
-            txt.vault_locked_hint.to_string()
-        };
-        if !sites.is_empty() {
-            let shown = sites.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-            let more = if sites.len() > 5 { ", ..." } else { "" };
-            msg.push_str(&format!(" ({}: {shown}{more})", sites.len()));
-        }
-        self.set_status_err(msg);
+    /// Names the sites that were left out as a stored secret cannot be read.
+    fn set_status_unreadable(&mut self, txt: &UiText, sites: &[String]) {
+        self.set_status_err(format!("{} {}", txt.vault_unreadable_sites, join_names(sites)));
     }
 
-    /// Config to open a session with. While it needs a stored secret that cannot be decrypted, asks
-    /// the user to unlock the vault and returns `None`, so that no empty password is sent.
-    fn config_to_open(&mut self, vault: &Vault, txt: &UiText) -> Option<Box<SessionConfig>> {
-        self.open_locked_secrets(vault);
-        let cfg = self.build_config();
-        if !self.locked_secrets.missing_in(&cfg).is_empty() {
-            self.set_status_locked(vault, txt, &[]);
-            return None;
+    /// Config to open a session with. If a stored secret cannot be read, returns `None` and requests
+    /// the password for it, so that no empty password is sent.
+    fn config_to_open(
+        &mut self,
+        site_store: &mut SiteStore,
+        vault: &mut Vault,
+        task: &LoginTask,
+        txt: &UiText,
+    ) -> Option<Box<SessionConfig>> {
+        for vault_checked in [false, true] {
+            self.renew_locked_secrets(site_store);
+            self.open_locked_secrets(vault);
+            let cfg = self.build_config();
+            // The key or the agent may do without the password that nobody can read.
+            if self.locked_secrets.missing_in(&cfg).is_empty()
+                || (vault_checked && self.locked_secrets.only_extra_password(&cfg))
+            {
+                return Some(Box::new(cfg));
+            }
+            if !vault_checked && !vault_is_open(self, site_store, vault, task, txt) {
+                return None;
+            }
         }
-        Some(Box::new(cfg))
+        self.vault_request = Some((VaultReason::OtherKey, task.clone()));
+        None
+    }
+
+    /// Takes another protocol. As in the original, the port goes with it only while it is the
+    /// default one of the protocol before, so a port of the user stays.
+    fn choose_protocol(&mut self, protocol: Protocol) {
+        let port = self.port.trim();
+        if port.is_empty() || port.parse() == Ok(self.protocol.default_port()) {
+            self.port = protocol.default_port().to_string();
+        }
+        self.protocol = protocol;
+    }
+
+    fn is_anonymous(&self) -> bool {
+        self.anonymous && has_anonymous_login(self.protocol)
+    }
+
+    /// The settings as defaults of new sites. That there is no user name says nothing there.
+    fn template_config(&self) -> SessionConfig {
+        let mut config = self.build_config();
+        if !self.is_anonymous() && matches!(config.auth, AuthMethod::Anonymous) {
+            config.auth = AuthMethod::Password(String::new());
+        }
+        config
     }
 
     pub fn build_config(&self) -> SessionConfig {
@@ -1037,23 +1489,38 @@ impl LoginFormState {
             .parse::<u16>()
             .unwrap_or_else(|_| self.protocol.default_port());
 
-        let auth = if self.protocol == Protocol::S3 {
+        // Keys win over the environment, so those that were typed before are left out.
+        let uses_aws_env = self.protocol == Protocol::S3 && self.use_aws_env;
+        let username = if uses_aws_env || self.is_anonymous() {
+            String::new()
+        } else {
+            self.username.trim().to_string()
+        };
+        let is_ssh = is_ssh(self.protocol);
+        let auth = if uses_aws_env {
             AuthMethod::AwsCredentials {
-                access_key: self.username.trim().to_string(),
+                access_key: String::new(),
+                secret_key: String::new(),
+                session_token: None,
+            }
+        } else if self.protocol == Protocol::S3 {
+            AuthMethod::AwsCredentials {
+                access_key: username.clone(),
                 secret_key: self.password.clone(),
                 session_token: (!self.s3_session_token.trim().is_empty())
                     .then(|| self.s3_session_token.trim().to_string()),
             }
-        } else if self.anonymous {
+        } else if self.is_anonymous() {
             AuthMethod::Anonymous
-        } else if self.use_private_key && !self.private_key_path.trim().is_empty() {
+        } else if is_ssh && self.use_private_key && !self.private_key_path.trim().is_empty() {
             AuthMethod::PrivateKey {
                 path: PathBuf::from(self.private_key_path.trim()),
                 passphrase: (!self.passphrase.is_empty()).then(|| self.passphrase.clone()),
             }
-        } else if self.use_agent {
+        } else if is_ssh && self.use_agent {
             AuthMethod::Agent
-        } else if self.username.trim().is_empty()
+        } else if !is_ssh
+            && username.is_empty()
             && self.password.is_empty()
             && self.locked_secrets.password.is_none()
         {
@@ -1061,6 +1528,9 @@ impl LoginFormState {
         } else {
             AuthMethod::Password(self.password.clone())
         };
+        let has_extra_password =
+            matches!(auth, AuthMethod::PrivateKey { .. } | AuthMethod::Agent)
+                && !self.password.is_empty();
 
         let proxy_port = self.proxy_port.trim().parse::<u16>().unwrap_or(1080);
         let proxy_user =
@@ -1116,28 +1586,19 @@ impl LoginFormState {
             .map(ToString::to_string)
             .collect();
 
-        let aws_profile = {
-            let trimmed = self.aws_profile.trim();
-            if !trimmed.is_empty() {
-                Some(trimmed.to_string())
-            } else if self.use_aws_env {
-                Some("env".to_string())
-            } else {
-                None
-            }
-        };
+        let aws_profile = uses_aws_env.then(|| match self.aws_profile.trim() {
+            "" => "env".to_string(),
+            name => name.to_string(),
+        });
 
         SessionConfig {
             name: self.name.trim().to_string(),
             protocol: self.protocol,
             host: self.host.trim().to_string(),
             port,
-            username: if self.anonymous {
-                String::new()
-            } else {
-                self.username.trim().to_string()
-            },
+            username,
             auth,
+            extra_password: has_extra_password.then(|| self.password.clone()),
             initial_remote_dir: (!self.initial_remote_dir.trim().is_empty())
                 .then(|| self.initial_remote_dir.trim().to_string()),
             initial_local_dir: (!self.initial_local_dir.trim().is_empty())
@@ -1188,8 +1649,11 @@ pub enum LoginAction {
     OpenWorkspace(WorkspaceEntry),
     OpenAbout,
     OpenLoggingPreferences,
-    ExportFullBackup,
-    ImportFullBackup(FullConfigBackup),
+    Import(ImportKind),
+    /// `true` for everything that is configured, `false` for the sites only.
+    Export(bool),
+    /// Unlock the vault with this Master Password.
+    Unlock(String),
     SetShowLoginOnStartup(bool),
 }
 
@@ -1205,7 +1669,7 @@ enum SiteTreeCtxAction {
     SiteMoveFolder { id: Uuid, folder: String },
     SiteGenerateUrl(SiteEntry),
     SiteCopyUrl(SiteEntry),
-    SiteDesktopShortcut(String),
+    SiteDesktopShortcut(Uuid),
     // Menu B: Folder
     FolderLoginAll(String),
     FolderOpenSshAll(String),
@@ -1257,63 +1721,174 @@ fn rename_folder_in_extra(extra_folders: &mut Vec<String>, old_folder: &str, new
     extra_folders.retain(|f| seen.insert(f.clone()));
 }
 
+/// Saves the sites and shows `done`, or what is in the way. Returns whether they are saved.
+fn save_sites(
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+    done: &str,
+) -> bool {
+    match site_dialogs::save_sites(site_store, vault) {
+        Ok(()) => {
+            form.set_status_ok(done);
+            return true;
+        }
+        Err(StorageError::MasterPasswordChanged) => {
+            form.vault_request =
+                Some((VaultReason::Changed, LoginTask::SaveSites(done.to_string())));
+        }
+        Err(e) => {
+            let reason = storage_error_text(&e, txt);
+            form.set_status_err(format!("{} {reason}", txt.err_save_prefix));
+        }
+    }
+    false
+}
+
+/// Whether the vault is open. If it is not, requests the password, after which `task` is repeated.
+fn vault_is_open(
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    task: &LoginTask,
+    txt: &UiText,
+) -> bool {
+    match open_vault(site_store, vault) {
+        Ok(None) => return true,
+        Ok(Some(reason)) => form.vault_request = Some((reason, task.clone())),
+        Err(e) => form.set_status_err(storage_error_text(&e, txt)),
+    }
+    false
+}
+
+/// Puts the site of the form into the list and saves it. Returns whether the list has it. Until
+/// then nothing is changed, neither in the list nor in the form.
 fn save_form_site(
     form: &mut LoginFormState,
     site_store: &mut SiteStore,
-    vault: &Vault,
+    vault: &mut Vault,
+    task: &LoginTask,
     txt: &UiText,
-) {
+) -> bool {
+    // Another window may have changed the site or the Master Password. If the file cannot be read,
+    // saving tells about it.
+    let _ = site_store.reload();
     let cfg = form.build_config();
     let folder = form.folder.trim().trim_matches('/').to_string();
-    form.folder = folder.clone();
-    match SiteEntry::from_config_keeping(&cfg, &folder, vault, &form.locked_secrets) {
-        Ok(mut entry) => {
-            if let Some(id) = form.selected_site_id {
-                if let Some(prev) = site_store.list().iter().find(|s| s.id == id) {
-                    entry.bookmarks = prev.bookmarks.clone();
-                    entry.location_profiles = prev.location_profiles.clone();
-                }
-                entry.id = id;
-            }
-            let entry_id = entry.id;
-            let entry_name = entry.name.clone();
-            match site_store.upsert(entry) {
-                Ok(()) => {
-                    // A retyped secret has replaced its locked value for good.
-                    form.locked_secrets = form.locked_secrets.missing_in(&cfg);
-                    form.selected_site_id = Some(entry_id);
-                    form.editing_saved_site = false;
-                    form.name = entry_name;
-                    match site_store.save() {
-                        Ok(()) => form.set_status_ok(txt.login_msg_saved),
-                        Err(e) => form.set_status_err(format!("{} {e}", txt.err_save_prefix)),
+    let shown = form.shown_settings();
+    let mut vault_ready = vault.is_unlocked() && !site_store.vault_outdated();
+    let entry = loop {
+        form.renew_locked_secrets(site_store);
+        match SiteEntry::from_config_keeping(&cfg, &folder, vault, &form.locked_secrets) {
+            Ok(mut entry) => {
+                if let Some(id) = form.selected_site_id {
+                    entry.id = id;
+                    if let Some(prev) = find_site(site_store, id) {
+                        entry.bookmarks = prev.bookmarks.clone();
+                        entry.location_profiles = prev.location_profiles.clone();
+                        if form.loaded.as_ref().is_some_and(|l| l.id == id) {
+                            entry = keep_untouched(entry, &form.shown, &shown, prev);
+                        }
                     }
                 }
-                Err(e) => form.set_status_err(format!("{} {e}", txt.err_save_prefix)),
+                let stored = |secret| {
+                    site_store.list().iter().any(|s| secrets_of(s).any(|known| known == secret))
+                };
+                if vault_ready || secrets_of(&entry).all(stored) {
+                    break entry;
+                }
+            }
+            Err(StorageError::VaultLocked) if !vault_ready => {}
+            Err(e) => {
+                let reason = storage_error_text(&e, txt);
+                form.set_status_err(format!("{} {reason}", txt.err_save_prefix));
+                return false;
             }
         }
-        Err(e) => form.set_status_err(format!("{} {e}", txt.err_save_prefix)),
+        if !vault_is_open(form, site_store, vault, task, txt) {
+            return false;
+        }
+        vault_ready = true;
+    };
+
+    let id = entry.id;
+    let changed_elsewhere = match (find_site(site_store, id), &form.loaded) {
+        (Some(prev), Some(loaded)) => loaded.id == id && loaded.stored != to_json(prev),
+        _ => false,
+    };
+    if let Err(e) = site_store.upsert(entry.clone()) {
+        let reason = storage_error_text(&e, txt);
+        form.set_status_err(format!("{} {reason}", txt.err_save_prefix));
+        return false;
     }
+    form.folder = folder;
+    form.name = entry.name.clone();
+    // A retyped secret has replaced its locked value for good. The site can also have some that the
+    // form makes no use of.
+    form.locked_secrets = entry.to_session_config_partial(vault).1;
+    form.selected_site_id = Some(id);
+    form.editing_saved_site = false;
+    // Otherwise `follow_store` puts the changes of the other window into the form.
+    if !changed_elsewhere {
+        form.loaded = Some(LoadedSite {
+            id,
+            stored: to_json(&entry),
+        });
+        form.shown = form.shown_settings();
+    }
+    save_sites(form, site_store, vault, txt, txt.login_msg_saved);
+    true
 }
 
-/// Configs of the sites that can be opened. Sites with a secret that cannot be decrypted are left
-/// out and named in the status of the form.
+/// Configs of the sites that can be opened, and names of those with a secret that cannot be read.
 fn site_configs_to_open(
     sites: &[SiteEntry],
-    form: &mut LoginFormState,
     vault: &Vault,
-    txt: &UiText,
-) -> Vec<(Option<Uuid>, SessionConfig)> {
+) -> (Vec<(Option<Uuid>, SessionConfig)>, Vec<String>) {
     let mut ready = Vec::new();
-    let mut locked = Vec::new();
+    let mut unreadable = Vec::new();
     for site in sites {
         match site.to_session_config(vault) {
             Ok(cfg) => ready.push((Some(site.id), cfg)),
-            Err(_) => locked.push(site.name.clone()),
+            Err(_) => unreadable.push(site.name.clone()),
         }
     }
-    if !locked.is_empty() {
-        form.set_status_locked(vault, txt, &locked);
+    (ready, unreadable)
+}
+
+/// Configs of stored sites. While the vault is locked there are none, and `task` is repeated after
+/// the Master Password was entered. Sites with an unreadable secret are left out and named.
+fn stored_sites_to_open(
+    ids: &[Uuid],
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    task: &LoginTask,
+    txt: &UiText,
+) -> Vec<(Option<Uuid>, SessionConfig)> {
+    let sites = |store: &SiteStore| -> Vec<SiteEntry> {
+        ids.iter().filter_map(|id| find_site(store, *id)).cloned().collect()
+    };
+    if sites(site_store).is_empty() {
+        if !ids.is_empty() {
+            form.set_status_err(txt.err_site_gone);
+        }
+        return Vec::new();
+    }
+    let (mut ready, mut unreadable) = site_configs_to_open(&sites(site_store), vault);
+    if !unreadable.is_empty() {
+        if !vault_is_open(form, site_store, vault, task, txt) {
+            return Vec::new();
+        }
+        (ready, unreadable) = site_configs_to_open(&sites(site_store), vault);
+    }
+    if !unreadable.is_empty() {
+        if ids.len() == 1 {
+            form.vault_request = Some((VaultReason::OtherKey, task.clone()));
+        } else {
+            form.set_status_unreadable(txt, &unreadable);
+        }
     }
     ready
 }
@@ -1342,6 +1917,113 @@ fn take_locked_workspace_tabs(
     locked
 }
 
+/// Does `task`, or requests the password that it needs in `form.vault_request`.
+pub fn run_login_task(
+    task: LoginTask,
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+) -> LoginAction {
+    match &task {
+        LoginTask::Connect => {
+            if let Some(cfg) = form.config_to_open(site_store, vault, &task, txt) {
+                form.open = false;
+                if form.selected_site_id.is_none() {
+                    // The tab has the settings from now on, and can save them as a site.
+                    form.shown = form.shown_settings();
+                }
+                return LoginAction::Connect(cfg);
+            }
+        }
+        LoginTask::OpenSsh => {
+            if let Some(cfg) = form.config_to_open(site_store, vault, &task, txt) {
+                return LoginAction::OpenSshTerminal(cfg);
+            }
+        }
+        LoginTask::GenerateUrl => {
+            if let Some(cfg) = form.config_to_open(site_store, vault, &task, txt) {
+                return LoginAction::OpenGenerateUrl(cfg);
+            }
+        }
+        LoginTask::Save => {
+            save_form_site(form, site_store, vault, &task, txt);
+        }
+        LoginTask::SaveAs(name) => {
+            let before = (
+                std::mem::replace(&mut form.name, name.clone()),
+                form.selected_site_id.take(),
+            );
+            if save_form_site(form, site_store, vault, &task, txt) {
+                form.close_tree_prompt();
+            } else {
+                (form.name, form.selected_site_id) = before;
+            }
+        }
+        LoginTask::SiteOpenSsh(id) => {
+            let ready = stored_sites_to_open(&[*id], form, site_store, vault, &task, txt);
+            if let Some((_, cfg)) = ready.into_iter().next() {
+                return LoginAction::OpenSshTerminal(Box::new(cfg));
+            }
+        }
+        LoginTask::SiteGenerateUrl(id) => {
+            let ready = stored_sites_to_open(&[*id], form, site_store, vault, &task, txt);
+            if let Some((_, cfg)) = ready.into_iter().next() {
+                return LoginAction::OpenGenerateUrl(Box::new(cfg));
+            }
+        }
+        LoginTask::FolderConnect(folder) => {
+            let ids: Vec<Uuid> = site_store.sites_in_folder(folder).iter().map(|s| s.id).collect();
+            let batch = stored_sites_to_open(&ids, form, site_store, vault, &task, txt);
+            if !batch.is_empty() {
+                // Stay open to show which sites were left out.
+                form.open = batch.len() != ids.len();
+                return LoginAction::ConnectMultiple(batch);
+            }
+        }
+        LoginTask::FolderOpenSsh(folder) => {
+            let ids: Vec<Uuid> = site_store
+                .sites_in_folder(folder)
+                .iter()
+                .filter(|s| matches!(s.protocol, Protocol::Sftp | Protocol::Scp))
+                .map(|s| s.id)
+                .collect();
+            let batch = stored_sites_to_open(&ids, form, site_store, vault, &task, txt);
+            if !batch.is_empty() {
+                let cfgs = batch.into_iter().map(|(_, cfg)| cfg).collect();
+                return LoginAction::OpenSshTerminalMultiple(cfgs);
+            }
+        }
+        LoginTask::OpenWorkspace(id) => {
+            for vault_checked in [false, true] {
+                let Some(mut ws) = site_store.find_workspace_by_id(*id).cloned() else {
+                    form.set_status_err(txt.err_site_gone);
+                    break;
+                };
+                let locked = take_locked_workspace_tabs(&mut ws, site_store, vault);
+                if locked.is_empty() {
+                    form.open = false;
+                    return LoginAction::OpenWorkspace(ws);
+                }
+                if !vault_checked {
+                    if !vault_is_open(form, site_store, vault, &task, txt) {
+                        break;
+                    }
+                    continue;
+                }
+                form.set_status_unreadable(txt, &locked);
+                if !ws.tabs.is_empty() {
+                    return LoginAction::OpenWorkspace(ws);
+                }
+            }
+        }
+        LoginTask::SaveSites(done) => {
+            save_sites(form, site_store, vault, txt, done);
+        }
+    }
+    LoginAction::None
+}
+
 /// Placeholder that shows a secret is stored although the field is empty.
 fn locked_secret_hint(secret: &Option<EncryptedBlob>) -> &'static str {
     if secret.is_some() {
@@ -1351,19 +2033,39 @@ fn locked_secret_hint(secret: &Option<EncryptedBlob>) -> &'static str {
     }
 }
 
-fn create_site_desktop_shortcut(site_name: &str, form: &mut LoginFormState, txt: &UiText) {
+/// Name, arguments and description of a shortcut that opens `site`, one of `sites`.
+fn site_shortcut(site: &SiteEntry, sites: &[SiteEntry]) -> (String, String, String) {
+    let file_name =
+        |site: &SiteEntry| rscp_win_shell::sanitize_shortcut_name(&site.name).to_lowercase();
+    let full_name = site.full_name();
+    // The shortcut of another site would be replaced.
+    let is_taken =
+        sites.iter().any(|other| other.id != site.id && file_name(other) == file_name(site));
+    let name = if is_taken && !site.folder.is_empty() {
+        format!("{} ({})", site.name, site.folder)
+    } else {
+        site.name.clone()
+    };
+    let args = format!("--site {}", rscp_win_shell::quote_windows_cmdline_arg(&full_name));
+    (name, args, format!("RustSCP - {full_name}"))
+}
+
+fn create_site_desktop_shortcut(
+    id: Uuid,
+    form: &mut LoginFormState,
+    site_store: &SiteStore,
+    txt: &UiText,
+) {
+    let Some(site) = find_site(site_store, id) else {
+        form.set_status_err(txt.err_site_gone);
+        return;
+    };
+    let (name, args, desc) = site_shortcut(site, site_store.list());
     match std::env::current_exe() {
-        Ok(exe) => {
-            let args = format!(
-                "--site {}",
-                rscp_win_shell::quote_windows_cmdline_arg(site_name)
-            );
-            let desc = format!("RustSCP - {site_name}");
-            match rscp_win_shell::create_desktop_shortcut(site_name, &exe, &args, &desc) {
-                Ok(_) => form.set_status_ok(txt.site_msg_shortcut_created),
-                Err(e) => form.set_status_err(format!("{} {e}", txt.err_shortcut_prefix)),
-            }
-        }
+        Ok(exe) => match rscp_win_shell::create_desktop_shortcut(&name, &exe, &args, &desc) {
+            Ok(_) => form.set_status_ok(txt.site_msg_shortcut_created),
+            Err(e) => form.set_status_err(format!("{} {e}", txt.err_shortcut_prefix)),
+        },
         Err(e) => form.set_status_err(format!("{} {e}", txt.err_shortcut_prefix)),
     }
 }
@@ -1373,12 +2075,10 @@ fn trigger_paste_session_url(form: &mut LoginFormState, txt: &UiText) {
     let parsed = (!clip.trim().is_empty())
         .then(|| parse_session_url(&clip).ok())
         .flatten();
-    if let Some(cfg) = parsed {
-        form.load_from_session_config(&cfg);
-        form.set_status_ok(txt.site_msg_url_pasted);
-        return;
+    match parsed {
+        Some(cfg) => form.open_with(cfg, Some(txt.site_msg_url_pasted)),
+        None => form.open_tree_prompt(LoginTreePrompt::PasteSessionUrl, clip),
     }
-    form.open_tree_prompt(LoginTreePrompt::PasteSessionUrl, clip);
 }
 
 fn render_site_context_menu(
@@ -1450,7 +2150,7 @@ fn render_site_context_menu(
     )
     .clicked()
     {
-        act = Some(SiteTreeCtxAction::SiteDesktopShortcut(site.name.clone()));
+        act = Some(SiteTreeCtxAction::SiteDesktopShortcut(site.id));
     }
     if icons::menu_item(ui, IconKind::Find, txt.site_ctx_find_site, "Ctrl+F", true).clicked() {
         act = Some(SiteTreeCtxAction::FindSite);
@@ -1813,20 +2513,187 @@ fn render_folder_tree_node(
     }
 }
 
-fn import_sites_batch(
-    sites: Vec<SiteEntry>,
+fn duplicate_site(
     form: &mut LoginFormState,
     site_store: &mut SiteStore,
+    vault: &mut Vault,
+    id: Uuid,
     txt: &UiText,
 ) {
-    let n = sites.len();
-    for s in sites {
-        site_store.upsert_importing(s);
+    // The copy keeps the encrypted secrets, which another window may have given another key.
+    let _ = site_store.reload();
+    if let Some(copy) = site_store.duplicate_site(id) {
+        form.load_site(&copy, vault);
+        save_sites(form, site_store, vault, txt, txt.site_msg_duplicated);
     }
-    match site_store.save() {
-        Ok(()) => form.set_status_ok(format!("{} ({n})", txt.msg_imported_sites)),
-        Err(e) => form.set_status_err(format!("{} {e}", txt.err_save_prefix)),
+}
+
+/// Does `step`, for which the form gives up what it has.
+fn take_site_step(
+    step: SiteStep,
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+) -> Option<LoginTask> {
+    // Another window may have changed or deleted the site while the user was asked.
+    let load = |form: &mut LoginFormState, id: Uuid| match find_site(site_store, id) {
+        Some(site) => {
+            form.load_site(site, vault);
+            true
+        }
+        None => {
+            form.set_status_err(txt.err_site_gone);
+            false
+        }
+    };
+    match step {
+        SiteStep::Show(id) => {
+            load(form, id);
+        }
+        SiteStep::Login(id) => return load(form, id).then_some(LoginTask::Connect),
+        SiteStep::Edit(id) => {
+            if load(form, id) {
+                form.editing_saved_site = true;
+            }
+        }
+        SiteStep::Duplicate(id) => duplicate_site(form, site_store, vault, id, txt),
+        SiteStep::CloneNew(id) => {
+            if load(form, id) {
+                form.clone_to_new_site();
+            }
+        }
+        SiteStep::NewSite { folder } => {
+            form.reset_new_site_with_store(site_store);
+            form.fill_in(|form| form.folder = folder);
+        }
+        SiteStep::Fill(config, message) => form.fill(&config, message),
+        SiteStep::Task(task) => return Some(task),
+        SiteStep::Close => form.open = false,
     }
+    None
+}
+
+/// Does `step`, or lets [`show_leave_site_dialog`] ask first if changes would get lost.
+fn go_to(
+    step: SiteStep,
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+) -> Option<LoginTask> {
+    let is_kept = match &step {
+        // It is there already.
+        SiteStep::Show(id) | SiteStep::Edit(id) => {
+            if form.editing_saved_site && form.selected_site_id == Some(*id) {
+                return None;
+            }
+            false
+        }
+        // What was typed for a new site is still there when the dialog is opened again.
+        SiteStep::Task(_) | SiteStep::Close => !form.editing_saved_site,
+        _ => false,
+    };
+    if !is_kept && form.has_unsaved_edit() {
+        form.leaving = Some(step);
+        return None;
+    }
+    take_site_step(step, form, site_store, vault, txt)
+}
+
+/// Does the step that has been waiting for the decision about the changes in the form.
+fn leave_site(
+    save: bool,
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+) -> Option<LoginTask> {
+    let step = form.leaving.take()?;
+    if save {
+        let is_in_list = save_form_site(form, site_store, vault, &LoginTask::Save, txt);
+        // Otherwise the form still has the changes, or tells why they are not in the file.
+        if !is_in_list || form.status_is_error || form.vault_request.is_some() {
+            return None;
+        }
+    } else {
+        form.cancel_site_edit(site_store, vault);
+    }
+    take_site_step(step, form, site_store, vault, txt)
+}
+
+/// Asks what becomes of the changes in the form, and goes on with what has to wait for that.
+fn show_leave_site_dialog(
+    ctx: &egui::Context,
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+) -> Option<LoginTask> {
+    form.leaving.as_ref()?;
+    let waiting = ["winscp_login_dialog_v2", "winscp_advanced_site_dialog_v2"];
+    if waiting.into_iter().any(|window| is_on_top(ctx, window)) {
+        let window = egui::Id::new("winscp_leave_site_dialog_v1");
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window));
+    }
+
+    let mut open = true;
+    let mut cancel = false;
+    let mut save: Option<bool> = None;
+    // A new site without a server would only be in the way in the list.
+    let can_save = form.selected_site_id.is_some() || form.can_connect();
+    let keys = dialog_keys(ctx, "winscp_leave_site_dialog_v1");
+    egui::Window::new(txt.site_leave_title)
+        .id(egui::Id::new("winscp_leave_site_dialog_v1"))
+        .open(&mut open)
+        .default_pos(centered_window_pos(ctx, 420.0, 150.0))
+        .default_width(420.0)
+        .min_width(420.0)
+        .max_width(420.0)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            let name = match form.name.trim() {
+                "" => form.host.trim(),
+                name => name,
+            };
+            let name = (!name.is_empty()).then_some(name);
+            dialog_header(ui, IconKind::Warning, txt.site_leave_ask, name);
+            dialog_footer(ui, |ui| {
+                if icons::dialog_button(ui, None, txt.btn_cancel, DialogBtnStyle::Standard, true)
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                if icons::dialog_button(
+                    ui,
+                    None,
+                    txt.btn_dont_save,
+                    DialogBtnStyle::Standard,
+                    true,
+                )
+                .clicked()
+                {
+                    save = Some(false);
+                }
+                let button = icons::dialog_button(
+                    ui,
+                    Some(IconKind::Save),
+                    txt.btn_save,
+                    DialogBtnStyle::Primary,
+                    can_save,
+                );
+                if button.clicked() || (can_save && keys.enter) {
+                    save = Some(true);
+                }
+            });
+        });
+
+    if cancel || !open || keys.escape {
+        form.leaving = None;
+        return None;
+    }
+    leave_site(save?, form, site_store, vault, txt)
 }
 
 pub fn show_login_dialog(
@@ -1837,30 +2704,41 @@ pub fn show_login_dialog(
     txt: &UiText,
 ) -> LoginAction {
     if !form.open {
+        form.leaving = None;
         return LoginAction::None;
     }
 
     let mut action = LoginAction::None;
+    let mut task: Option<LoginTask> = None;
+    let mut step: Option<SiteStep> = None;
     let mut open = form.open;
+    let mut always_open = true;
     let mut close_requested = false;
+    // It also comes up by itself, with the message about a connection that has failed.
+    let keys = question_keys(ctx, "winscp_login_dialog_v2", &form.status_msg);
+    let is_on_top = is_on_top(ctx, "winscp_login_dialog_v2");
+    // The advanced settings are a part of this dialog, and have to be closed first.
+    let blocked = form.blocked || form.advanced_open || form.leaving.is_some();
 
     egui::Window::new(txt.login_title)
         .id(egui::Id::new("winscp_login_dialog_v2"))
-        .open(&mut open)
+        .open(if blocked { &mut always_open } else { &mut open })
         .default_pos(centered_window_pos(ctx, 810.0, 565.0))
         .default_size([810.0, 565.0])
         .min_size([760.0, 515.0])
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
-            let is_top_window = ctx.top_layer_id() == Some(ui.layer_id());
-            let can_connect_now = form.protocol == Protocol::Local
-                || !form.host.trim().is_empty()
-                || (form.protocol == Protocol::S3
-                    && (!form.s3_bucket.trim().is_empty() || form.use_aws_env));
-            let can_ssh_now = matches!(form.protocol, Protocol::Sftp | Protocol::Scp)
-                && !form.host.trim().is_empty();
+            if blocked {
+                ui.disable();
+            }
+            let is_top_window = !blocked && is_on_top;
+            let can_ssh_now = is_ssh(form.protocol) && !form.host.trim().is_empty();
             let is_form_editable = form.selected_site_id.is_none() || form.editing_saved_site;
+            // The default button is the one that ends the editing first.
+            let is_editing_site = form.selected_site_id.is_some() && form.editing_saved_site;
+            // As in the original, not before the changes are saved or cancelled.
+            let can_connect_now = form.can_connect() && !is_editing_site;
 
             // Keyboard shortcuts inside Login Dialog when no text box or inline prompt is active
             if is_top_window
@@ -1874,16 +2752,13 @@ pub fn show_login_dialog(
                     trigger_paste_session_url(form, txt);
                 } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
                     if can_ssh_now {
-                        if let Some(cfg) = form.config_to_open(vault, txt) {
-                            action = LoginAction::OpenSshTerminal(cfg);
-                        }
+                        task = Some(LoginTask::OpenSsh);
                     }
-                } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if can_connect_now {
-                        if let Some(cfg) = form.config_to_open(vault, txt) {
-                            action = LoginAction::Connect(cfg);
-                            close_requested = true;
-                        }
+                } else if keys.enter {
+                    if is_editing_site {
+                        task = Some(LoginTask::Save);
+                    } else if can_connect_now {
+                        task = Some(LoginTask::Connect);
                     }
                 } else if let Some(id) = form.selected_site_id {
                     if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
@@ -1897,6 +2772,17 @@ pub fn show_login_dialog(
                         form.tree_prompt_input.clear();
                         form.prompt_needs_focus = false;
                     }
+                }
+            }
+
+            // As in the original, Escape takes back one thing after the other.
+            if keys.escape && !blocked && form.tree_prompt == LoginTreePrompt::None {
+                if !form.site_search.is_empty() {
+                    form.site_search.clear();
+                } else if is_editing_site {
+                    form.cancel_site_edit(site_store, vault);
+                } else {
+                    close_requested = true;
                 }
             }
 
@@ -1966,7 +2852,8 @@ pub fn show_login_dialog(
                                     220.0,
                                 );
                                 if new_site_resp.clicked() {
-                                    form.reset_new_site_with_store(site_store);
+                                    let folder = String::new();
+                                    step = Some(SiteStep::NewSite { folder });
                                 }
                                 new_site_resp.context_menu(|ui| {
                                     ui.set_min_width(240.0);
@@ -2137,51 +3024,30 @@ pub fn show_login_dialog(
                     // Execute drag-and-drop site move into folder/root
                     if let Some((site_id, target_folder)) = dnd_move_site {
                         if site_store.move_site_to_folder(site_id, target_folder.clone()) {
-                            match site_store.save() {
-                                Ok(()) => {
-                                    if form.selected_site_id == Some(site_id) {
-                                        form.folder = target_folder;
-                                    }
-                                    form.set_status_ok(txt.site_msg_moved);
-                                }
-                                Err(e) => {
-                                    form.set_status_err(format!("{} {e}", txt.err_save_prefix))
-                                }
+                            if form.selected_site_id == Some(site_id) {
+                                form.fill_in(|form| form.folder = target_folder);
                             }
+                            save_sites(form, site_store, vault, txt, txt.site_msg_moved);
                         }
                     }
 
                     // Execute deferred site tree interactions & context menu actions
                     if let Some(s) = double_clicked_site {
-                        form.load_site(&s, vault);
-                        if let Some(cfg) = form.config_to_open(vault, txt) {
-                            action = LoginAction::Connect(cfg);
-                            close_requested = true;
-                        }
+                        step = Some(SiteStep::Login(s.id));
                     } else if let Some(s) = clicked_site {
-                        form.load_site(&s, vault);
+                        step = Some(SiteStep::Show(s.id));
                     }
 
                     if let Some(ctx_act) = ctx_action {
                         match ctx_act {
                             SiteTreeCtxAction::SiteLogin(site) => {
-                                form.load_site(&site, vault);
-                                if let Some(cfg) = form.config_to_open(vault, txt) {
-                                    action = LoginAction::Connect(cfg);
-                                    close_requested = true;
-                                }
+                                step = Some(SiteStep::Login(site.id));
                             }
                             SiteTreeCtxAction::SiteOpenSsh(site) => {
-                                match site.to_session_config(vault) {
-                                    Ok(cfg) => {
-                                        action = LoginAction::OpenSshTerminal(Box::new(cfg));
-                                    }
-                                    Err(e) => form.set_status_err(format!("{e}")),
-                                }
+                                task = Some(LoginTask::SiteOpenSsh(site.id));
                             }
                             SiteTreeCtxAction::SiteEdit(site) => {
-                                form.load_site(&site, vault);
-                                form.editing_saved_site = true;
+                                step = Some(SiteStep::Edit(site.id));
                             }
                             SiteTreeCtxAction::SiteDelete { id, name } => {
                                 form.tree_prompt =
@@ -2193,23 +3059,10 @@ pub fn show_login_dialog(
                                 form.open_tree_prompt(LoginTreePrompt::RenameSite(id), name);
                             }
                             SiteTreeCtxAction::SiteDuplicate(id) => {
-                                if let Some(copy) = site_store.duplicate_site(id) {
-                                    match site_store.save() {
-                                        Ok(()) => {
-                                            form.load_site(&copy, vault);
-                                            form.set_status_ok(txt.site_msg_duplicated);
-                                        }
-                                        Err(e) => form
-                                            .set_status_err(format!("{} {e}", txt.err_save_prefix)),
-                                    }
-                                }
+                                step = Some(SiteStep::Duplicate(id));
                             }
                             SiteTreeCtxAction::SiteCloneNew(site) => {
-                                form.load_site(&site, vault);
-                                form.selected_site_id = None;
-                                if !form.name.is_empty() {
-                                    form.name = format!("{} (Copy)", form.name);
-                                }
+                                step = Some(SiteStep::CloneNew(site.id));
                             }
                             SiteTreeCtxAction::SiteMoveFolder { id, folder } => {
                                 form.open_tree_prompt(
@@ -2218,51 +3071,26 @@ pub fn show_login_dialog(
                                 );
                             }
                             SiteTreeCtxAction::SiteGenerateUrl(site) => {
-                                match site.to_session_config(vault) {
-                                    Ok(cfg) => {
-                                        action = LoginAction::OpenGenerateUrl(Box::new(cfg));
-                                    }
-                                    Err(e) => form.set_status_err(format!("{e}")),
-                                }
+                                task = Some(LoginTask::SiteGenerateUrl(site.id));
                             }
                             SiteTreeCtxAction::SiteCopyUrl(site) => {
-                                match site.to_session_config(vault) {
-                                    Ok(cfg) => {
-                                        ctx.copy_text(generate_session_url(&cfg, false));
-                                        form.set_status_ok(txt.site_msg_url_copied);
-                                    }
-                                    Err(e) => form.set_status_err(format!("{e}")),
-                                }
+                                // The URL has no password, so the vault may stay locked.
+                                let (cfg, _) = site.to_session_config_partial(vault);
+                                ctx.copy_text(generate_session_url(&cfg, false));
+                                form.set_status_ok(txt.site_msg_url_copied);
                             }
-                            SiteTreeCtxAction::SiteDesktopShortcut(name) => {
-                                create_site_desktop_shortcut(&name, form, txt);
+                            SiteTreeCtxAction::SiteDesktopShortcut(id) => {
+                                create_site_desktop_shortcut(id, form, site_store, txt);
                             }
                             SiteTreeCtxAction::FolderLoginAll(folder) => {
-                                let sites = site_store.sites_in_folder(&folder);
-                                let batch = site_configs_to_open(&sites, form, vault, txt);
-                                if !batch.is_empty() {
-                                    // Stay open to show which sites were left out.
-                                    close_requested = batch.len() == sites.len();
-                                    action = LoginAction::ConnectMultiple(batch);
-                                }
+                                let connect = LoginTask::FolderConnect(folder);
+                                step = Some(SiteStep::Task(connect));
                             }
                             SiteTreeCtxAction::FolderOpenSshAll(folder) => {
-                                let mut sites = site_store.sites_in_folder(&folder);
-                                sites.retain(|s| {
-                                    matches!(s.protocol, Protocol::Sftp | Protocol::Scp)
-                                });
-                                let ssh_cfgs: Vec<SessionConfig> =
-                                    site_configs_to_open(&sites, form, vault, txt)
-                                        .into_iter()
-                                        .map(|(_, cfg)| cfg)
-                                        .collect();
-                                if !ssh_cfgs.is_empty() {
-                                    action = LoginAction::OpenSshTerminalMultiple(ssh_cfgs);
-                                }
+                                task = Some(LoginTask::FolderOpenSsh(folder));
                             }
                             SiteTreeCtxAction::FolderNewSite(folder) => {
-                                form.reset_new_site_with_store(site_store);
-                                form.folder = folder;
+                                step = Some(SiteStep::NewSite { folder });
                             }
                             SiteTreeCtxAction::FolderRename(folder) => {
                                 form.open_tree_prompt(
@@ -2284,42 +3112,30 @@ pub fn show_login_dialog(
                             }
                             SiteTreeCtxAction::NewSiteLogin => {
                                 if can_connect_now {
-                                    if let Some(cfg) = form.config_to_open(vault, txt) {
-                                        action = LoginAction::Connect(cfg);
-                                        close_requested = true;
-                                    }
+                                    task = Some(LoginTask::Connect);
                                 }
                             }
                             SiteTreeCtxAction::NewSiteOpenSsh => {
                                 if can_ssh_now {
-                                    if let Some(cfg) = form.config_to_open(vault, txt) {
-                                        action = LoginAction::OpenSshTerminal(cfg);
-                                    }
+                                    task = Some(LoginTask::OpenSsh);
                                 }
                             }
                             SiteTreeCtxAction::NewSiteSave => {
-                                save_form_site(form, site_store, vault, txt);
+                                task = Some(LoginTask::Save);
                             }
                             SiteTreeCtxAction::NewSiteReset => {
-                                form.reset_new_site_with_store(site_store);
+                                let folder = String::new();
+                                step = Some(SiteStep::NewSite { folder });
                             }
                             SiteTreeCtxAction::NewSitePasteUrl => {
                                 trigger_paste_session_url(form, txt);
                             }
                             SiteTreeCtxAction::NewSiteGenerateUrl => {
-                                if let Some(cfg) = form.config_to_open(vault, txt) {
-                                    action = LoginAction::OpenGenerateUrl(cfg);
-                                }
+                                task = Some(LoginTask::GenerateUrl);
                             }
-                            SiteTreeCtxAction::WorkspaceOpen(mut ws) => {
-                                let locked = take_locked_workspace_tabs(&mut ws, site_store, vault);
-                                if !locked.is_empty() {
-                                    form.set_status_locked(vault, txt, &locked);
-                                }
-                                if locked.is_empty() || !ws.tabs.is_empty() {
-                                    action = LoginAction::OpenWorkspace(ws);
-                                    close_requested = locked.is_empty();
-                                }
+                            SiteTreeCtxAction::WorkspaceOpen(ws) => {
+                                let open = LoginTask::OpenWorkspace(ws.id);
+                                step = Some(SiteStep::Task(open));
                             }
                             SiteTreeCtxAction::WorkspaceRename { id, name } => {
                                 form.open_tree_prompt(LoginTreePrompt::RenameWorkspace(id), name);
@@ -2345,7 +3161,7 @@ pub fn show_login_dialog(
                         let prompt_snapshot = form.tree_prompt.clone();
                         white_box(ui, |ui| {
                             ui.set_min_width(248.0);
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            if !blocked && keys.escape {
                                 form.close_tree_prompt();
                                 return;
                             }
@@ -2385,18 +3201,11 @@ pub fn show_login_dialog(
                                             let new_name =
                                                 form.tree_prompt_input.trim().to_string();
                                             if site_store.rename_site(id, new_name.clone()) {
-                                                match site_store.save() {
-                                                    Ok(()) => {
-                                                        if form.selected_site_id == Some(id) {
-                                                            form.name = new_name;
-                                                        }
-                                                        form.set_status_ok(txt.login_msg_saved);
-                                                    }
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
+                                                if form.selected_site_id == Some(id) {
+                                                    form.fill_in(|form| form.name = new_name);
                                                 }
+                                                let done = txt.login_msg_saved;
+                                                save_sites(form, site_store, vault, txt, done);
                                             }
                                             form.close_tree_prompt();
                                         }
@@ -2460,21 +3269,17 @@ pub fn show_login_dialog(
                                                 &new_clean,
                                             );
                                             let old_prefix = format!("{old_folder}/");
-                                            if form.folder == old_folder {
-                                                form.folder = new_clean.clone();
-                                            } else if let Some(rest) =
-                                                form.folder.strip_prefix(&old_prefix)
-                                            {
-                                                form.folder = format!("{new_clean}/{rest}");
+                                            let folder = if form.folder == old_folder {
+                                                Some(new_clean.clone())
+                                            } else {
+                                                let rest = form.folder.strip_prefix(&old_prefix);
+                                                rest.map(|rest| format!("{new_clean}/{rest}"))
+                                            };
+                                            if let Some(folder) = folder {
+                                                form.fill_in(|form| form.folder = folder);
                                             }
-                                            match site_store.save() {
-                                                Ok(()) => form
-                                                    .set_status_ok(txt.site_msg_folder_renamed),
-                                                Err(e) => form.set_status_err(format!(
-                                                    "{} {e}",
-                                                    txt.err_save_prefix
-                                                )),
-                                            }
+                                            let done = txt.site_msg_folder_renamed;
+                                            save_sites(form, site_store, vault, txt, done);
                                             form.close_tree_prompt();
                                         }
                                         if icons::dialog_button(
@@ -2549,18 +3354,11 @@ pub fn show_login_dialog(
                                                 .trim_matches('/')
                                                 .to_string();
                                             if site_store.move_site_to_folder(id, dest.clone()) {
-                                                match site_store.save() {
-                                                    Ok(()) => {
-                                                        if form.selected_site_id == Some(id) {
-                                                            form.folder = dest;
-                                                        }
-                                                        form.set_status_ok(txt.site_msg_moved);
-                                                    }
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
+                                                if form.selected_site_id == Some(id) {
+                                                    form.fill_in(|form| form.folder = dest);
                                                 }
+                                                let done = txt.site_msg_moved;
+                                                save_sites(form, site_store, vault, txt, done);
                                             }
                                             form.close_tree_prompt();
                                         }
@@ -2624,7 +3422,7 @@ pub fn show_login_dialog(
                                                 form.extra_folders.push(folder_clean.clone());
                                             }
                                             if form.selected_site_id.is_none() {
-                                                form.folder = folder_clean;
+                                                form.fill_in(|form| form.folder = folder_clean);
                                             }
                                             form.set_status_ok(txt.site_msg_folder_created);
                                             form.close_tree_prompt();
@@ -2670,21 +3468,14 @@ pub fn show_login_dialog(
                                             true,
                                         )
                                         .clicked()
+                                            || (!blocked && keys.enter)
                                         {
                                             if site_store.remove_by_id(id) {
-                                                match site_store.save() {
-                                                    Ok(()) => {
-                                                        if form.selected_site_id == Some(id) {
-                                                            form.reset_new_site_with_store(
-                                                                site_store,
-                                                            );
-                                                        }
-                                                        form.set_status_ok(txt.login_msg_deleted);
-                                                    }
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
+                                                let done = txt.login_msg_deleted;
+                                                if save_sites(form, site_store, vault, txt, done)
+                                                    && form.selected_site_id == Some(id)
+                                                {
+                                                    form.reset_new_site_with_store(site_store);
                                                 }
                                             }
                                             form.close_tree_prompt();
@@ -2702,7 +3493,9 @@ pub fn show_login_dialog(
                                         }
                                     });
                                 }
-                                LoginTreePrompt::DeleteFolderConfirm { folder, count } => {
+                                LoginTreePrompt::DeleteFolderConfirm { folder, .. } => {
+                                    // Another window may have added sites to it meanwhile.
+                                    let count = site_store.sites_in_folder(&folder).len();
                                     let dark = ui.visuals().dark_mode;
                                     ui.horizontal_top(|ui| {
                                         icons::draw_icon(ui, IconKind::Warning, 16.0);
@@ -2742,17 +3535,10 @@ pub fn show_login_dialog(
                                             &folder,
                                         );
                                         if folder_matches(&form.folder, &folder) {
-                                            form.folder.clear();
+                                            form.fill_in(|form| form.folder.clear());
                                         }
-                                        match site_store.save() {
-                                            Ok(()) => {
-                                                form.set_status_ok(txt.site_msg_folder_deleted)
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_save_prefix
-                                            )),
-                                        }
+                                        let done = txt.site_msg_folder_deleted;
+                                        save_sites(form, site_store, vault, txt, done);
                                         form.close_tree_prompt();
                                     }
                                     ui.add_space(3.0);
@@ -2799,17 +3585,10 @@ pub fn show_login_dialog(
                                         if selected_in_folder {
                                             form.reset_new_site_with_store(site_store);
                                         } else if folder_matches(&form.folder, &folder) {
-                                            form.folder.clear();
+                                            form.fill_in(|form| form.folder.clear());
                                         }
-                                        match site_store.save() {
-                                            Ok(()) => {
-                                                form.set_status_ok(txt.site_msg_folder_deleted)
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_save_prefix
-                                            )),
-                                        }
+                                        let done = txt.site_msg_folder_deleted;
+                                        save_sites(form, site_store, vault, txt, done);
                                         form.close_tree_prompt();
                                     }
                                     ui.add_space(3.0);
@@ -2860,10 +3639,10 @@ pub fn show_login_dialog(
                                             || (enter && can_apply)
                                         {
                                             match parse_session_url(&form.tree_prompt_input) {
+                                                // This prompt stays until the form gets them.
                                                 Ok(cfg) => {
-                                                    form.load_from_session_config(&cfg);
-                                                    form.set_status_ok(txt.site_msg_url_pasted);
-                                                    form.close_tree_prompt();
+                                                    let message = Some(txt.site_msg_url_pasted);
+                                                    form.open_with(cfg, message);
                                                 }
                                                 Err(e) => {
                                                     form.set_status_err(format!("{e}"));
@@ -2915,10 +3694,8 @@ pub fn show_login_dialog(
                                         .clicked()
                                             || (enter && can_apply)
                                         {
-                                            form.name = form.tree_prompt_input.trim().to_string();
-                                            form.selected_site_id = None;
-                                            save_form_site(form, site_store, vault, txt);
-                                            form.close_tree_prompt();
+                                            let name = form.tree_prompt_input.trim().to_string();
+                                            task = Some(LoginTask::SaveAs(name));
                                         }
                                         if icons::dialog_button(
                                             ui,
@@ -2965,18 +3742,14 @@ pub fn show_login_dialog(
                                             let new_name =
                                                 form.tree_prompt_input.trim().to_string();
                                             match site_store.rename_workspace(id, &new_name) {
-                                                Ok(()) => match site_store.save() {
-                                                    Ok(()) => {
-                                                        form.set_status_ok(txt.login_msg_saved);
-                                                    }
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
-                                                },
+                                                Ok(()) => {
+                                                    let done = txt.login_msg_saved;
+                                                    save_sites(form, site_store, vault, txt, done);
+                                                }
                                                 Err(e) => form.set_status_err(format!(
-                                                    "{} {e}",
-                                                    txt.err_save_prefix
+                                                    "{} {}",
+                                                    txt.err_save_prefix,
+                                                    storage_error_text(&e, txt)
                                                 )),
                                             }
                                             form.close_tree_prompt();
@@ -3022,17 +3795,11 @@ pub fn show_login_dialog(
                                             true,
                                         )
                                         .clicked()
+                                            || (!blocked && keys.enter)
                                         {
                                             if site_store.remove_workspace(id) {
-                                                match site_store.save() {
-                                                    Ok(()) => {
-                                                        form.set_status_ok(txt.login_msg_deleted);
-                                                    }
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
-                                                }
+                                                let done = txt.login_msg_deleted;
+                                                save_sites(form, site_store, vault, txt, done);
                                             }
                                             form.close_tree_prompt();
                                         }
@@ -3087,18 +3854,7 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                if let Some(copy) =
-                                    selected_id.and_then(|id| site_store.duplicate_site(id))
-                                {
-                                    match site_store.save() {
-                                        Ok(()) => {
-                                            form.load_site(&copy, vault);
-                                            form.set_status_ok(txt.site_msg_duplicated);
-                                        }
-                                        Err(e) => form
-                                            .set_status_err(format!("{} {e}", txt.err_save_prefix)),
-                                    }
-                                }
+                                step = selected_id.map(SiteStep::Duplicate);
                                 ui.close();
                             }
                             if icons::menu_item(
@@ -3110,10 +3866,7 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                form.selected_site_id = None;
-                                if !form.name.is_empty() {
-                                    form.name = format!("{} (Copy)", form.name);
-                                }
+                                form.clone_to_new_site();
                                 ui.close();
                             }
                             if icons::menu_item(
@@ -3187,9 +3940,7 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                if let Some(cfg) = form.config_to_open(vault, txt) {
-                                    action = LoginAction::OpenGenerateUrl(cfg);
-                                }
+                                task = Some(LoginTask::GenerateUrl);
                                 ui.close();
                             }
                             if icons::menu_item(
@@ -3201,8 +3952,9 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                let site_name = form.name.clone();
-                                create_site_desktop_shortcut(&site_name, form, txt);
+                                if let Some(id) = selected_id {
+                                    create_site_desktop_shortcut(id, form, site_store, txt);
+                                }
                                 ui.close();
                             }
                             ui.separator();
@@ -3215,40 +3967,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::WinScpIni);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("WinSCP INI", &["ini"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match import_winscp_ini(&text, vault) {
-                                            Ok(sites) => {
-                                                let n = sites.len();
-                                                for s in sites {
-                                                    site_store.upsert_importing(s);
-                                                }
-                                                match site_store.save() {
-                                                    Ok(()) => form.set_status_ok(format!(
-                                                        "{} ({n})",
-                                                        txt.msg_imported_sites
-                                                    )),
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
-                                                }
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             if icons::menu_item(
                                 ui,
@@ -3259,37 +3979,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::SshConfig);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match import_ssh_config(&text, vault) {
-                                            Ok(sites) => {
-                                                let n = sites.len();
-                                                for s in sites {
-                                                    site_store.upsert_importing(s);
-                                                }
-                                                match site_store.save() {
-                                                    Ok(()) => form.set_status_ok(format!(
-                                                        "{} ({n})",
-                                                        txt.msg_imported_sites
-                                                    )),
-                                                    Err(e) => form.set_status_err(format!(
-                                                        "{} {e}",
-                                                        txt.err_save_prefix
-                                                    )),
-                                                }
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             ui.separator();
                             if icons::menu_item(
@@ -3301,32 +3992,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Export(false);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("JSON", &["json"])
-                                    .set_file_name("rustscp_sites.json")
-                                    .save_file()
-                                {
-                                    match site_store.export_json() {
-                                        Ok(json) => match std::fs::write(&path, json) {
-                                            Ok(()) => {
-                                                form.set_status_ok(format!(
-                                                    "{} ({})",
-                                                    txt.msg_exported_sites,
-                                                    site_store.list().len()
-                                                ));
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_export_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_export_prefix
-                                        )),
-                                    }
-                                }
                             }
                             if icons::menu_item(
                                 ui,
@@ -3337,34 +4004,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::SitesJson);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("JSON", &["json"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match site_store.import_json(&text) {
-                                            Ok(n) => match site_store.save() {
-                                                Ok(()) => form.set_status_ok(format!(
-                                                    "{} ({n})",
-                                                    txt.msg_imported_sites
-                                                )),
-                                                Err(e) => form.set_status_err(format!(
-                                                    "{} {e}",
-                                                    txt.err_save_prefix
-                                                )),
-                                            },
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                         });
 
@@ -3378,27 +4019,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::WinScpIni);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("WinSCP INI", &["ini"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match import_winscp_ini(&text, vault) {
-                                            Ok(sites) => {
-                                                import_sites_batch(sites, form, site_store, txt);
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             if icons::menu_item(
                                 ui,
@@ -3409,24 +4031,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::SshConfig);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match import_ssh_config(&text, vault) {
-                                            Ok(sites) => {
-                                                import_sites_batch(sites, form, site_store, txt);
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             if icons::menu_item(
                                 ui,
@@ -3437,27 +4043,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::FileZillaXml);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("FileZilla XML", &["xml"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match import_filezilla_xml(&text, vault) {
-                                            Ok(sites) => {
-                                                import_sites_batch(sites, form, site_store, txt);
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             if icons::menu_item(
                                 ui,
@@ -3468,27 +4055,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::PuttyReg);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Registry", &["reg"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match import_putty_reg(&text, vault) {
-                                            Ok(sites) => {
-                                                import_sites_batch(sites, form, site_store, txt);
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             if icons::menu_item(
                                 ui,
@@ -3499,16 +4067,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::PuttyRegistry);
                                 ui.close();
-                                match import_putty_windows_registry(vault) {
-                                    Ok(sites) => {
-                                        import_sites_batch(sites, form, site_store, txt);
-                                    }
-                                    Err(e) => form.set_status_err(format!(
-                                        "{} {e}",
-                                        txt.err_import_prefix
-                                    )),
-                                }
                             }
                             ui.separator();
                             if icons::menu_item(
@@ -3520,7 +4080,7 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                action = LoginAction::ExportFullBackup;
+                                action = LoginAction::Export(true);
                                 ui.close();
                             }
                             if icons::menu_item(
@@ -3532,32 +4092,8 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
+                                action = LoginAction::Import(ImportKind::Backup);
                                 ui.close();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("JSON", &["json"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path) {
-                                        Ok(text) => match SiteStore::parse_full_backup_json(&text) {
-                                            Ok(backup) => {
-                                                form.set_status_ok(format!(
-                                                    "{} ({})",
-                                                    txt.msg_imported_sites,
-                                                    backup.sites.len()
-                                                ));
-                                                action = LoginAction::ImportFullBackup(backup);
-                                            }
-                                            Err(e) => form.set_status_err(format!(
-                                                "{} {e}",
-                                                txt.err_import_prefix
-                                            )),
-                                        },
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_import_prefix
-                                        )),
-                                    }
-                                }
                             }
                             ui.separator();
                             if icons::menu_item(
@@ -3606,36 +4142,36 @@ pub fn show_login_dialog(
                         });
                     });
 
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        icons::draw_icon(ui, IconKind::Lock, 14.0);
-                        ui.add(
-                            TextEdit::singleline(&mut form.master_password_input)
-                                .password(true)
-                                .hint_text(txt.login_master_password)
-                                .desired_width(135.0),
-                        );
-                        if icons::dialog_button(
-                            ui,
-                            Some(IconKind::Key),
-                            txt.login_unlock_vault,
-                            DialogBtnStyle::Standard,
-                            true,
-                        )
-                        .clicked()
-                            && !form.master_password_input.is_empty()
-                        {
-                            if site_store.has_master_password()
-                                && !site_store.verify_master_password(&form.master_password_input)
-                            {
-                                form.set_status_err(txt.prefs_mp_mismatch);
-                            } else {
-                                vault.unlock(form.master_password_input.clone());
-                                form.open_locked_secrets(vault);
-                                form.set_status_ok(txt.login_msg_vault_updated);
+                    if site_store.has_master_password() {
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            icons::draw_icon(ui, IconKind::Lock, 14.0);
+                            if vault.is_unlocked() && !site_store.vault_outdated() {
+                                ui.label(RichText::new(txt.vault_unlocked).small().weak());
+                                return;
                             }
-                        }
-                    });
+                            let input = &mut form.master_password_input;
+                            let resp = ui.add(
+                                TextEdit::singleline(input)
+                                    .password(true)
+                                    .hint_text(txt.login_master_password)
+                                    .desired_width(135.0),
+                            );
+                            let enter = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let clicked = icons::dialog_button(
+                                ui,
+                                Some(IconKind::Key),
+                                txt.login_unlock_vault,
+                                DialogBtnStyle::Standard,
+                                !input.is_empty(),
+                            )
+                            .clicked();
+                            if (clicked || enter) && !input.is_empty() {
+                                action = LoginAction::Unlock(input.clone());
+                            }
+                        });
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -3657,15 +4193,12 @@ pub fn show_login_dialog(
                                         .selected_text(form.protocol.display_name())
                                         .show_ui(ui, |ui| {
                                             for &p in Protocol::all() {
+                                                let is_chosen = form.protocol == p;
                                                 if ui
-                                                    .selectable_value(
-                                                        &mut form.protocol,
-                                                        p,
-                                                        p.display_name(),
-                                                    )
-                                                    .changed()
+                                                    .selectable_label(is_chosen, p.display_name())
+                                                    .clicked()
                                                 {
-                                                    form.port = p.default_port().to_string();
+                                                    form.choose_protocol(p);
                                                 }
                                             }
                                         });
@@ -3701,7 +4234,7 @@ pub fn show_login_dialog(
                                         let creds_enabled = if form.protocol == Protocol::S3 {
                                             !form.use_aws_env
                                         } else {
-                                            !form.anonymous
+                                            !form.is_anonymous()
                                         };
                                         ui.label(if form.protocol == Protocol::S3 {
                                             txt.login_access_key
@@ -3753,14 +4286,7 @@ pub fn show_login_dialog(
                                         ui.end_row();
                                     }
 
-                                    if matches!(
-                                        form.protocol,
-                                        Protocol::Ftp
-                                            | Protocol::FtpsExplicit
-                                            | Protocol::FtpsImplicit
-                                            | Protocol::WebDav
-                                            | Protocol::WebDavs
-                                    ) {
+                                    if has_anonymous_login(form.protocol) {
                                         ui.label("");
                                         ui.checkbox(&mut form.anonymous, txt.login_anonymous);
                                         ui.end_row();
@@ -3839,7 +4365,10 @@ pub fn show_login_dialog(
                                     }
                                 });
                             });
-                            if form.use_private_key && !form.private_key_path.is_empty() {
+                            if is_ssh(form.protocol)
+                                && form.use_private_key
+                                && !form.private_key_path.is_empty()
+                            {
                                 badge_pill(ui, IconKind::Key, txt.badge_key);
                             }
                             if !matches!(form.proxy_kind, ProxyKind::None) {
@@ -3894,15 +4423,20 @@ pub fn show_login_dialog(
                 && is_top_window
                 && !form.advanced_open
                 && form.tree_prompt == LoginTreePrompt::None
-                && can_connect_now
             {
-                if let Some(cfg) = form.config_to_open(vault, txt) {
-                    action = LoginAction::Connect(cfg);
-                    close_requested = true;
+                if is_editing_site {
+                    task = Some(LoginTask::Save);
+                } else if can_connect_now {
+                    task = Some(LoginTask::Connect);
                 }
             }
 
             let can_connect = can_connect_now;
+            let (login_style, save_style) = if is_editing_site {
+                (DialogBtnStyle::Standard, DialogBtnStyle::Primary)
+            } else {
+                (DialogBtnStyle::Primary, DialogBtnStyle::Standard)
+            };
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(4.0);
@@ -3936,15 +4470,12 @@ pub fn show_login_dialog(
                             ui,
                             Some(IconKind::Connect),
                             txt.login_btn_login,
-                            DialogBtnStyle::Primary,
+                            login_style,
                             can_connect,
                         )
                         .clicked()
                         {
-                            if let Some(cfg) = form.config_to_open(vault, txt) {
-                                action = LoginAction::Connect(cfg);
-                                close_requested = true;
-                            }
+                            task = Some(LoginTask::Connect);
                         }
                         ui.menu_button("▼", |ui| {
                             if icons::menu_item(
@@ -3956,10 +4487,7 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                if let Some(cfg) = form.config_to_open(vault, txt) {
-                                    action = LoginAction::Connect(cfg);
-                                    close_requested = true;
-                                }
+                                task = Some(LoginTask::Connect);
                                 ui.close();
                             }
                             if icons::menu_item(
@@ -3971,16 +4499,15 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                             {
-                                if let Some(cfg) = form.config_to_open(vault, txt) {
-                                    action = LoginAction::OpenSshTerminal(cfg);
-                                }
+                                task = Some(LoginTask::OpenSsh);
                                 ui.close();
                             }
                         });
                     });
 
                     // Read-only lock: Edit vs Save split button + Cancel Edit
-                    if form.selected_site_id.is_some() && !form.editing_saved_site {
+                    let shown_site = form.selected_site_id.filter(|_| !form.editing_saved_site);
+                    if let Some(id) = shown_site {
                         if icons::dialog_button(
                             ui,
                             Some(IconKind::Edit),
@@ -3990,7 +4517,7 @@ pub fn show_login_dialog(
                         )
                         .clicked()
                         {
-                            form.editing_saved_site = true;
+                            step = Some(SiteStep::Edit(id));
                         }
                     } else {
                         if form.selected_site_id.is_some()
@@ -4004,15 +4531,7 @@ pub fn show_login_dialog(
                             )
                             .clicked()
                         {
-                            if let Some(id) = form.selected_site_id {
-                                if let Some(orig) =
-                                    site_store.list().iter().find(|s| s.id == id).cloned()
-                                {
-                                    form.load_site(&orig, vault);
-                                } else {
-                                    form.editing_saved_site = false;
-                                }
-                            }
+                            form.cancel_site_edit(site_store, vault);
                         }
 
                         // Save split button
@@ -4022,18 +4541,18 @@ pub fn show_login_dialog(
                                 ui,
                                 Some(IconKind::Save),
                                 txt.btn_save,
-                                DialogBtnStyle::Standard,
+                                save_style,
                                 true,
                             )
                             .clicked()
                             {
-                                save_form_site(form, site_store, vault, txt);
+                                task = Some(LoginTask::Save);
                             }
                             ui.menu_button("▼", |ui| {
                                 if icons::menu_item(ui, IconKind::Save, txt.btn_save, "", true)
                                     .clicked()
                                 {
-                                    save_form_site(form, site_store, vault, txt);
+                                    task = Some(LoginTask::Save);
                                     ui.close();
                                 }
                                 if icons::menu_item(
@@ -4074,14 +4593,9 @@ pub fn show_login_dialog(
                                 )
                                 .clicked()
                                 {
-                                    site_store.set_default_site_template(Some(form.build_config()));
-                                    match site_store.save() {
-                                        Ok(()) => form.set_status_ok(txt.login_msg_saved),
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_save_prefix
-                                        )),
-                                    }
+                                    let defaults = form.template_config();
+                                    site_store.set_default_site_template(Some(defaults));
+                                    save_sites(form, site_store, vault, txt, txt.login_msg_saved);
                                     ui.close();
                                 }
                                 if icons::menu_item(
@@ -4094,13 +4608,7 @@ pub fn show_login_dialog(
                                 .clicked()
                                 {
                                     site_store.set_default_site_template(None);
-                                    match site_store.save() {
-                                        Ok(()) => form.set_status_ok(txt.login_msg_saved),
-                                        Err(e) => form.set_status_err(format!(
-                                            "{} {e}",
-                                            txt.err_save_prefix
-                                        )),
-                                    }
+                                    save_sites(form, site_store, vault, txt, txt.login_msg_saved);
                                     ui.close();
                                 }
                             });
@@ -4110,18 +4618,49 @@ pub fn show_login_dialog(
             });
         });
 
-    form.open = open && !close_requested;
+    if !open || close_requested {
+        step = Some(SiteStep::Close);
+    }
+    if let Some(step) = step {
+        task = go_to(step, form, site_store, vault, txt);
+    }
+    if let Some(next) = show_leave_site_dialog(ctx, form, site_store, vault, txt) {
+        task = Some(next);
+    }
+    if let Some(task) = task {
+        action = run_login_task(task, form, site_store, vault, txt);
+    }
+    form.follow_store(site_store, vault);
     action
 }
 
 pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState, txt: &UiText) {
     if !form.advanced_open {
+        form.before_advanced = None;
         return;
     }
 
+    // Another site may be chosen meanwhile.
+    let is_same_site = |before: &LoginFormState| {
+        before.selected_site_id == form.selected_site_id
+            && before.editing_saved_site == form.editing_saved_site
+    };
+    if !form.before_advanced.as_deref().is_some_and(is_same_site) {
+        form.before_advanced = None;
+        form.before_advanced = Some(Box::new(form.clone()));
+    }
+    if is_on_top(ctx, "winscp_login_dialog_v2") {
+        // That one can only be used again when this one is closed.
+        let window = egui::Id::new("winscp_advanced_site_dialog_v2");
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window));
+    }
     let mut open = form.advanced_open;
+    let mut cancel = false;
     let mut close_requested = false;
-    let editable = form.selected_site_id.is_none() || form.editing_saved_site;
+    let keys = dialog_keys(ctx, "winscp_advanced_site_dialog_v2");
+    let editable = !form.blocked
+        && form.leaving.is_none()
+        && (form.selected_site_id.is_none() || form.editing_saved_site);
 
     egui::Window::new(txt.adv_title)
         .id(egui::Id::new("winscp_advanced_site_dialog_v2"))
@@ -4318,12 +4857,14 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
                                         );
                                         ui.end_row();
 
-                                        ui.label(txt.adv_expected_hostkey);
-                                        ui.add(
-                                            TextEdit::singleline(&mut form.expected_hostkey)
-                                                .desired_width(240.0),
-                                        );
-                                        ui.end_row();
+                                        if is_ssh(form.protocol) {
+                                            ui.label(txt.adv_expected_hostkey);
+                                            ui.add(
+                                                TextEdit::singleline(&mut form.expected_hostkey)
+                                                    .desired_width(240.0),
+                                            );
+                                            ui.end_row();
+                                        }
                                     });
                             }
                             AdvancedCategory::Sftp => {
@@ -4418,6 +4959,8 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
                                     &mut form.ssh_agent_forwarding,
                                     txt.adv_ssh_agent_fwd,
                                 );
+                                ui.add_space(10.0);
+                                info_callout(ui, txt.adv_auth_password_note);
                             }
                             AdvancedCategory::Proxy => {
                                 dialog_header(ui, IconKind::Proxy, txt.adv_cat_proxy, None);
@@ -4591,6 +5134,15 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
                                     &mut form.accept_invalid_certs,
                                     txt.adv_accept_invalid_certs,
                                 );
+                                if uses_tls(form.protocol) {
+                                    ui.add_space(6.0);
+                                    ui.label(txt.adv_expected_certificate);
+                                    ui.add_enabled(
+                                        !form.accept_invalid_certs,
+                                        TextEdit::singleline(&mut form.expected_hostkey)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
                                 ui.add_space(10.0);
                                 info_callout(ui, txt.adv_tls_note);
                             }
@@ -4647,7 +5199,8 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
                                         ui.end_row();
 
                                         ui.label(txt.adv_s3_token);
-                                        ui.add(
+                                        ui.add_enabled(
+                                            !form.use_aws_env,
                                             TextEdit::singleline(&mut form.s3_session_token)
                                                 .password(true)
                                                 .hint_text(locked_secret_hint(
@@ -4681,6 +5234,11 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
             });
 
             dialog_footer(ui, |ui| {
+                if icons::dialog_button(ui, None, txt.btn_cancel, DialogBtnStyle::Standard, true)
+                    .clicked()
+                {
+                    cancel = true;
+                }
                 if icons::dialog_button(ui, None, txt.btn_ok, DialogBtnStyle::Primary, true)
                     .clicked()
                 {
@@ -4689,7 +5247,16 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
             });
         });
 
-    form.advanced_open = open && !close_requested;
+    // In a text of several lines, the field keeps the focus.
+    close_requested |= keys.confirms(ctx);
+    cancel |= !open || keys.escape;
+    if close_requested || cancel {
+        let before = form.before_advanced.take();
+        if let Some(before) = before.filter(|_| !close_requested) {
+            form.cancel_advanced(*before);
+        }
+        form.advanced_open = false;
+    }
 }
 
 #[derive(Default)]
@@ -4701,6 +5268,10 @@ pub struct CopyConfirmState {
     pub target: String,
     pub background: bool,
     pub open_transfer_settings: bool,
+    /// The settings of this transfer become the default.
+    pub save_settings: bool,
+    /// Puts the cursor into the target.
+    pub just_opened: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4710,6 +5281,7 @@ pub enum CopyConfirmAction {
         target: String,
         background: bool,
         delete_source: bool,
+        save_settings: bool,
     },
 }
 
@@ -4726,6 +5298,7 @@ pub fn show_copy_confirm_dialog(
     let mut action = CopyConfirmAction::None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_copy_confirm_dialog_v2");
     let title = match (state.is_move, state.is_upload) {
         (true, true) => txt.copy_move_upload_title,
         (true, false) => txt.copy_move_download_title,
@@ -4757,14 +5330,18 @@ pub fn show_copy_confirm_dialog(
                 ui.add_space(4.0);
             }
 
-            let mut enter = false;
+            let mut enter = keys.enter;
+            let just_opened = std::mem::take(&mut state.just_opened);
             if !state.is_upload {
                 ui.horizontal(|ui| {
                     let input_w = (ui.available_width() - 96.0).max(200.0);
                     let resp = ui.add(
                         TextEdit::singleline(&mut state.target).desired_width(input_w),
                     );
-                    enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    enter |= resp.lost_focus() && keys.enter_in_text;
+                    if just_opened {
+                        start_typing_in(ui, &resp, &state.target);
+                    }
                     if icons::dialog_button(
                         ui,
                         Some(IconKind::FolderOpen),
@@ -4783,7 +5360,10 @@ pub fn show_copy_confirm_dialog(
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.target).desired_width(f32::INFINITY),
                 );
-                enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                enter |= resp.lost_focus() && keys.enter_in_text;
+                if just_opened {
+                    start_typing_in(ui, &resp, &state.target);
+                }
             }
 
             ui.add_space(6.0);
@@ -4791,7 +5371,16 @@ pub fn show_copy_confirm_dialog(
             white_box(ui, |ui| {
                 ui.set_min_width(468.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&summary).small());
+                    // The button keeps its place however long the summary is.
+                    let text_w = (ui.available_width() - 180.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.add(egui::Label::new(RichText::new(&summary).small()).wrap());
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::dialog_button(
                             ui,
@@ -4807,6 +5396,8 @@ pub fn show_copy_confirm_dialog(
                     });
                 });
             });
+
+            ui.checkbox(&mut state.save_settings, txt.copy_save_settings);
 
             ui.add_space(5.0);
             ui.checkbox(&mut state.background, txt.copy_background);
@@ -4832,12 +5423,14 @@ pub fn show_copy_confirm_dialog(
                         target: state.target.trim().to_string(),
                         background: state.background,
                         delete_source: state.is_move,
+                        save_settings: state.save_settings,
                     };
                     close_requested = true;
                 }
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
     action
 }
@@ -4847,13 +5440,15 @@ pub fn show_copy_confirm_dialog(
 pub struct DeleteConfirmState {
     pub open: bool,
     pub is_remote: bool,
+    /// What is really going to happen to local files, not what the preferences say: Shift+F8 does
+    /// the opposite. On the server there is no Recycle Bin.
+    pub use_trash: bool,
     pub item_names: Vec<String>,
 }
 
 pub fn show_delete_confirm_dialog(
     ctx: &egui::Context,
     state: &mut DeleteConfirmState,
-    use_recycle_bin: bool,
     txt: &UiText,
 ) -> Option<bool> {
     if !state.open {
@@ -4863,6 +5458,7 @@ pub fn show_delete_confirm_dialog(
     let mut result: Option<bool> = None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_delete_confirm_dialog_v2");
 
     egui::Window::new(txt.delete_title)
         .id(egui::Id::new("winscp_delete_confirm_dialog_v2"))
@@ -4877,7 +5473,7 @@ pub fn show_delete_confirm_dialog(
             let header_title = format!("{} ({})", txt.delete_prompt, state.item_names.len());
             let subtitle = if state.is_remote {
                 txt.delete_warn_remote
-            } else if use_recycle_bin {
+            } else if state.use_trash {
                 txt.delete_warn_recycle
             } else {
                 txt.delete_warn_local
@@ -4907,7 +5503,7 @@ pub fn show_delete_confirm_dialog(
                                     ui.horizontal(|ui| {
                                         icons::draw_icon(ui, IconKind::FileGeneric, 14.0);
                                         ui.label(
-                                            RichText::new(name).monospace().color(text_color),
+                                            RichText::new(shown_name(name)).monospace().color(text_color),
                                         );
                                     });
                                 });
@@ -4930,6 +5526,7 @@ pub fn show_delete_confirm_dialog(
                     true,
                 )
                 .clicked()
+                    || keys.enter
                 {
                     result = Some(true);
                     close_requested = true;
@@ -4937,8 +5534,9 @@ pub fn show_delete_confirm_dialog(
             });
         });
 
-    if !open && result.is_none() {
+    if (!open || keys.escape) && result.is_none() {
         result = Some(false);
+        close_requested = true;
     }
     state.open = open && !close_requested;
     result
@@ -4947,15 +5545,38 @@ pub fn show_delete_confirm_dialog(
 #[derive(Debug, Clone)]
 pub enum FindDialogAction {
     None,
-    GoTo(String),
+    GoTo {
+        dir: String,
+        /// Name of the file there.
+        file: Option<String>,
+    },
     Download(Vec<RemoteEntry>),
     Edit(RemoteEntry),
     Delete(Vec<RemoteEntry>),
 }
 
+impl FindDialogAction {
+    fn go_to(entry: &RemoteEntry) -> Self {
+        if entry.is_dir() {
+            Self::GoTo {
+                dir: entry.full_path.clone(),
+                file: None,
+            }
+        } else {
+            Self::GoTo {
+                dir: parent_remote_path(&entry.full_path),
+                file: Some(entry.name.clone()),
+            }
+        }
+    }
+}
+
 pub struct FindDialogState {
     pub open: bool,
+    pub just_opened: bool,
     pub owner_tab_id: Option<Uuid>,
+    /// Where `results` were found.
+    pub server: Option<ServerIdentity>,
     pub mask: String,
     pub search_path: String,
     pub min_size_kb: String,
@@ -4973,7 +5594,9 @@ impl Default for FindDialogState {
     fn default() -> Self {
         Self {
             open: false,
+            just_opened: false,
             owner_tab_id: None,
+            server: None,
             mask: "*".to_string(),
             search_path: "/".to_string(),
             min_size_kb: String::new(),
@@ -4993,6 +5616,7 @@ pub fn show_find_dialog(
     ctx: &egui::Context,
     state: &mut FindDialogState,
     tab_id: Uuid,
+    server: Option<ServerIdentity>,
     cmd_tx: &mpsc::UnboundedSender<UiCommand>,
     txt: &UiText,
 ) -> FindDialogAction {
@@ -5003,6 +5627,7 @@ pub fn show_find_dialog(
     let mut action = FindDialogAction::None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_find_dialog_v2");
     let target_tab = state.owner_tab_id.unwrap_or(tab_id);
 
     egui::Window::new(txt.find_title)
@@ -5023,8 +5648,8 @@ pub fn show_find_dialog(
                 .show(ui, |ui| {
                     ui.label(txt.find_file_mask);
                     let r = ui.add(TextEdit::singleline(&mut state.mask).desired_width(380.0));
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        trigger_search = true;
+                    if std::mem::take(&mut state.just_opened) {
+                        start_typing_in(ui, &r, &state.mask);
                     }
                     ui.end_row();
 
@@ -5034,12 +5659,7 @@ pub fn show_find_dialog(
 
                     ui.label(txt.find_text_inside);
                     ui.horizontal(|ui| {
-                        let r = ui.add(
-                            TextEdit::singleline(&mut state.text_query).desired_width(245.0),
-                        );
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            trigger_search = true;
-                        }
+                        ui.add(TextEdit::singleline(&mut state.text_query).desired_width(245.0));
                         ui.checkbox(&mut state.case_sensitive, txt.find_case_sensitive);
                     });
                     ui.end_row();
@@ -5061,6 +5681,11 @@ pub fn show_find_dialog(
                     });
                     ui.end_row();
                 });
+
+            // With a result selected, the default button is the one that goes there.
+            let has_result = state.selected_idx.is_some() || !state.selected_indices.is_empty();
+            let goes_there = keys.enter && has_result;
+            trigger_search |= keys.confirms(ctx) && !goes_there && !state.searching;
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -5121,12 +5746,14 @@ pub fn show_find_dialog(
                     case_sensitive: state.case_sensitive,
                 };
                 state.owner_tab_id = Some(target_tab);
+                state.server.clone_from(&server);
                 state.searching = true;
                 state.results.clear();
                 state.selected_idx = None;
                 state.selected_indices.clear();
                 let _ = cmd_tx.send(UiCommand::FindFiles {
                     tab_id: target_tab,
+                    server: server.clone(),
                     root: state.search_path.trim().to_string(),
                     options,
                 });
@@ -5161,7 +5788,7 @@ pub fn show_find_dialog(
                             let resp = selectable_icon_row(
                                 ui,
                                 icons::icon_for_entry(entry),
-                                &entry.full_path,
+                                &shown_name(&entry.full_path),
                                 Some(&size_label),
                                 selected,
                                 idx % 2 == 1,
@@ -5201,11 +5828,7 @@ pub fn show_find_dialog(
                                 state.selected_idx = Some(idx);
                             }
                             if resp.double_clicked() {
-                                action = FindDialogAction::GoTo(if entry.is_dir() {
-                                    entry.full_path.clone()
-                                } else {
-                                    parent_remote_path(&entry.full_path)
-                                });
+                                action = FindDialogAction::go_to(entry);
                                 close_requested = true;
                             }
                             resp.context_menu(|ui| {
@@ -5230,11 +5853,7 @@ pub fn show_find_dialog(
                                 )
                                 .clicked()
                                 {
-                                    ctx_action = Some(FindDialogAction::GoTo(if entry.is_dir() {
-                                        entry.full_path.clone()
-                                    } else {
-                                        parent_remote_path(&entry.full_path)
-                                    }));
+                                    ctx_action = Some(FindDialogAction::go_to(entry));
                                     close_requested = true;
                                     ui.close();
                                 }
@@ -5331,13 +5950,10 @@ pub fn show_find_dialog(
                     first_selected.is_some(),
                 )
                 .clicked()
+                    || goes_there
                 {
                     if let Some(entry) = first_selected {
-                        action = FindDialogAction::GoTo(if entry.is_dir() {
-                            entry.full_path
-                        } else {
-                            parent_remote_path(&entry.full_path)
-                        });
+                        action = FindDialogAction::go_to(&entry);
                         close_requested = true;
                     }
                 }
@@ -5403,7 +6019,15 @@ pub fn show_find_dialog(
             });
         });
 
+    if keys.escape && !state.searching {
+        close_requested = true;
+    }
     state.open = open && !close_requested;
+    if state.searching && (keys.escape || !state.open) {
+        // As in the original, Escape stops the search first, and it does not go on unseen.
+        let _ = cmd_tx.send(UiCommand::CancelFind { tab_id: target_tab });
+        state.searching = false;
+    }
     action
 }
 
@@ -5419,8 +6043,11 @@ pub struct BookmarksDialogState {
     pub open: bool,
     pub show_profiles_tab: bool,
     pub use_shared: bool,
-    pub selected_idx: Option<usize>,
-    pub selected_profile_idx: Option<usize>,
+    /// By value, as another window may change the list.
+    pub selected: Option<String>,
+    pub selected_profile: Option<String>,
+    /// The sites have to be saved.
+    pub changed: bool,
     pub manual_path: String,
     pub profile_name_input: String,
 }
@@ -5441,6 +6068,9 @@ pub fn show_bookmarks_dialog(
     let mut action = BookmarkAction::None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_bookmarks_dialog_v2");
+    // Another window may have deleted the site.
+    let site_id = site_id.filter(|id| find_site(site_store, *id).is_some());
     let showing_shared = state.use_shared || site_id.is_none();
 
     egui::Window::new(txt.bm_title)
@@ -5486,8 +6116,8 @@ pub fn show_bookmarks_dialog(
                 );
                 if shared_resp.changed() {
                     state.use_shared = shared_flag;
-                    state.selected_idx = None;
-                    state.selected_profile_idx = None;
+                    state.selected = None;
+                    state.selected_profile = None;
                 }
             });
             ui.add_space(6.0);
@@ -5510,7 +6140,7 @@ pub fn show_bookmarks_dialog(
                     )
                     .clicked();
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (open_clicked || enter) && has_path {
+                    if (open_clicked || enter || keys.enter) && has_path {
                         action = BookmarkAction::NavigateRemote(
                             state.manual_path.trim().to_string(),
                         );
@@ -5531,11 +6161,10 @@ pub fn show_bookmarks_dialog(
                     {
                         if showing_shared {
                             site_store.add_shared_bookmark(current_remote_dir.to_string());
-                            let _ = site_store.save();
+                            state.changed = true;
                         } else if let Some(id) = site_id {
-                            if site_store.add_bookmark(id, current_remote_dir.to_string()) {
-                                let _ = site_store.save();
-                            }
+                            state.changed |=
+                                site_store.add_bookmark(id, current_remote_dir.to_string());
                         }
                     }
                     if icons::dialog_button(
@@ -5543,29 +6172,18 @@ pub fn show_bookmarks_dialog(
                         Some(IconKind::Delete),
                         txt.bm_remove,
                         DialogBtnStyle::Danger,
-                        state.selected_idx.is_some(),
+                        state.selected.is_some(),
                     )
                     .clicked()
                     {
-                        if let Some(idx) = state.selected_idx {
+                        if let Some(path) = state.selected.take() {
                             if showing_shared {
-                                if site_store.remove_shared_bookmark(idx) {
-                                    let _ = site_store.save();
-                                    state.selected_idx = None;
-                                }
+                                let shared = site_store.shared_bookmarks();
+                                let idx = shared.iter().position(|b| *b == path);
+                                state.changed |=
+                                    idx.is_some_and(|i| site_store.remove_shared_bookmark(i));
                             } else if let Some(id) = site_id {
-                                let target = site_store
-                                    .list()
-                                    .iter()
-                                    .find(|s| s.id == id)
-                                    .and_then(|s| s.bookmarks.get(idx))
-                                    .cloned();
-                                if let Some(path) = target {
-                                    if site_store.remove_bookmark(id, &path) {
-                                        let _ = site_store.save();
-                                        state.selected_idx = None;
-                                    }
-                                }
+                                state.changed |= site_store.remove_bookmark(id, &path);
                             }
                         }
                     }
@@ -5592,7 +6210,7 @@ pub fn show_bookmarks_dialog(
                                 ui.label(RichText::new(txt.bm_empty).italics().weak());
                             }
                             for (idx, path) in bookmarks.iter().enumerate() {
-                                let selected = state.selected_idx == Some(idx);
+                                let selected = state.selected.as_ref() == Some(path);
                                 let resp = selectable_icon_row(
                                     ui,
                                     IconKind::Bookmark,
@@ -5605,7 +6223,7 @@ pub fn show_bookmarks_dialog(
                                     470.0,
                                 );
                                 if resp.clicked() {
-                                    state.selected_idx = Some(idx);
+                                    state.selected = Some(path.clone());
                                     state.manual_path = path.clone();
                                 }
                                 if resp.double_clicked() {
@@ -5659,10 +6277,11 @@ pub fn show_bookmarks_dialog(
                     {
                         add_pair_now = true;
                     }
-                    let selected_prof = state
-                        .selected_profile_idx
-                        .and_then(|idx| profiles.get(idx))
-                        .cloned();
+                    let selected_idx = state
+                        .selected_profile
+                        .as_ref()
+                        .and_then(|name| profiles.iter().position(|p| p.name == *name));
+                    let selected_prof = selected_idx.map(|idx| profiles[idx].clone());
                     if icons::dialog_button(
                         ui,
                         Some(IconKind::FolderOpen),
@@ -5685,21 +6304,16 @@ pub fn show_bookmarks_dialog(
                         Some(IconKind::Delete),
                         txt.bm_remove,
                         DialogBtnStyle::Danger,
-                        state.selected_profile_idx.is_some(),
+                        selected_idx.is_some(),
                     )
                     .clicked()
                     {
-                        if let Some(idx) = state.selected_profile_idx {
+                        if let Some(idx) = selected_idx {
+                            state.selected_profile = None;
                             if showing_shared {
-                                if site_store.remove_shared_location_profile(idx) {
-                                    let _ = site_store.save();
-                                    state.selected_profile_idx = None;
-                                }
+                                state.changed |= site_store.remove_shared_location_profile(idx);
                             } else if let Some(id) = site_id {
-                                if site_store.remove_location_profile(id, idx) {
-                                    let _ = site_store.save();
-                                    state.selected_profile_idx = None;
-                                }
+                                state.changed |= site_store.remove_location_profile(id, idx);
                             }
                         }
                     }
@@ -5724,11 +6338,11 @@ pub fn show_bookmarks_dialog(
                     };
                     if showing_shared {
                         site_store.add_shared_location_profile(profile);
-                        let _ = site_store.save();
+                        state.changed = true;
                         state.profile_name_input.clear();
                     } else if let Some(id) = site_id {
                         if site_store.add_location_profile(id, profile) {
-                            let _ = site_store.save();
+                            state.changed = true;
                             state.profile_name_input.clear();
                         }
                     }
@@ -5748,7 +6362,7 @@ pub fn show_bookmarks_dialog(
                             let dark = ui.visuals().dark_mode;
                             let stripe_fill = ui.visuals().faint_bg_color;
                             for (idx, prof) in profiles.iter().enumerate() {
-                                let selected = state.selected_profile_idx == Some(idx);
+                                let selected = state.selected_profile.as_ref() == Some(&prof.name);
                                 let fill = if selected {
                                     if dark {
                                         Color32::from_rgb(9, 71, 113)
@@ -5793,9 +6407,9 @@ pub fn show_bookmarks_dialog(
                                     egui::Sense::click(),
                                 );
                                 if click_resp.clicked() {
-                                    state.selected_profile_idx = Some(idx);
+                                    state.selected_profile = Some(prof.name.clone());
                                 }
-                                if click_resp.double_clicked() {
+                                if click_resp.double_clicked() || (selected && keys.enter) {
                                     action = BookmarkAction::NavigatePair {
                                         local: prof.local_dir.clone(),
                                         remote: prof.remote_dir.clone(),
@@ -5816,6 +6430,7 @@ pub fn show_bookmarks_dialog(
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
     action
 }
@@ -5914,6 +6529,7 @@ pub fn show_generate_url_dialog(
 
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_genurl_dialog_v2");
 
     egui::Window::new(txt.genurl_title)
         .id(egui::Id::new("winscp_genurl_dialog_v2"))
@@ -6107,6 +6723,7 @@ pub fn show_generate_url_dialog(
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
 }
 
@@ -6278,6 +6895,9 @@ pub fn show_host_key_dialog(
     let previous = prompt.previous_fingerprint.clone();
     let changed = previous.is_some();
     let mut choice: Option<HostKeyDecision> = None;
+    // No key accepts a host key: that has to be read first.
+    let question = (&info.host, info.port, &info.sha256_fingerprint);
+    let keys = question_keys(ctx, "winscp_hostkey_dialog_v2", question);
 
     egui::Window::new(txt.hostkey_title)
         .id(egui::Id::new("winscp_hostkey_dialog_v2"))
@@ -6429,6 +7049,9 @@ pub fn show_host_key_dialog(
             });
         });
 
+    if choice.is_none() && keys.escape {
+        choice = Some(HostKeyDecision::Reject);
+    }
     if let Some(dec) = choice {
         if let Some(p) = pending.take() {
             let _ = p.responder.send(dec);
@@ -6436,11 +7059,65 @@ pub fn show_host_key_dialog(
     }
 }
 
+/// What a comparison has found, or what an execution has not done. Executed only where and with what
+/// it was made for.
+pub struct SyncChecklist {
+    /// Every list has another one.
+    id: Uuid,
+    pub scope: SyncScope,
+    pub server: ServerIdentity,
+    pub items: Vec<SyncChecklistItem>,
+    /// Files that the comparison has left out of the list.
+    incomplete: Vec<IncompleteFile>,
+    /// Relative paths of items whose target may have been left incomplete by an execution.
+    half_written: HashSet<String>,
+    /// From the execution that has not done the items.
+    rest: TransferRest,
+}
+
+impl SyncChecklist {
+    pub fn new(scope: SyncScope, server: ServerIdentity, items: Vec<SyncChecklistItem>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            scope,
+            server,
+            items,
+            incomplete: Vec::new(),
+            half_written: HashSet::new(),
+            rest: TransferRest::default(),
+        }
+    }
+}
+
+/// The side that a transfer writes to, so where it can leave an incomplete file.
+pub(crate) fn written_side(kind: SyncActionKind) -> Option<IncompleteSide> {
+    match kind {
+        SyncActionKind::UploadNew | SyncActionKind::UploadUpdate => Some(IncompleteSide::Remote),
+        SyncActionKind::DownloadNew | SyncActionKind::DownloadUpdate => Some(IncompleteSide::Local),
+        _ => None,
+    }
+}
+
+pub(crate) fn incomplete_text(side: IncompleteSide, txt: &UiText) -> &'static str {
+    match side {
+        IncompleteSide::Remote => txt.inc_remote,
+        IncompleteSide::Local => txt.inc_local,
+    }
+}
+
+/// A comparison or an execution that has not ended yet.
+struct SyncWork {
+    id: Uuid,
+    scope: SyncScope,
+    is_comparison: bool,
+    /// The user has stopped it.
+    is_stopping: bool,
+    progress: SyncProgress,
+}
+
 pub struct SyncDialogState {
     pub open: bool,
     pub owner_tab_id: Option<Uuid>,
-    pub preview_local_root: PathBuf,
-    pub preview_remote_root: String,
     pub direction: SyncDirection,
     pub criterion: SyncCriterion,
     pub delete_extraneous: bool,
@@ -6450,7 +7127,13 @@ pub struct SyncDialogState {
     pub recursive: bool,
     pub time_offset_input: String,
     pub mask: String,
-    pub checklist: Vec<SyncChecklistItem>,
+    pub checklist: Option<SyncChecklist>,
+    /// All work that has not ended yet, also that of other tabs.
+    running: Vec<SyncWork>,
+    /// The one of them that the dialog shows. What comes out of it replaces the checklist.
+    shown: Option<Uuid>,
+    /// The open dialog stays in the directories of an execution although the panels go elsewhere.
+    stays: bool,
     pub status: Option<String>,
 }
 
@@ -6459,8 +7142,6 @@ impl Default for SyncDialogState {
         Self {
             open: false,
             owner_tab_id: None,
-            preview_local_root: PathBuf::new(),
-            preview_remote_root: String::new(),
             direction: SyncDirection::Remote,
             criterion: SyncCriterion::Both,
             delete_extraneous: false,
@@ -6470,10 +7151,405 @@ impl Default for SyncDialogState {
             recursive: true,
             time_offset_input: "0".to_string(),
             mask: String::new(),
-            checklist: Vec::new(),
+            checklist: None,
+            running: Vec::new(),
+            shown: None,
+            stays: false,
             status: None,
         }
     }
+}
+
+fn same_sync_options(a: &SyncOptions, b: &SyncOptions) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+impl SyncDialogState {
+    pub fn options(&self, transfer_options: &TransferOptions) -> SyncOptions {
+        SyncOptions {
+            direction: self.direction,
+            criterion: self.criterion,
+            delete_extraneous: self.delete_extraneous,
+            mirror: self.mirror,
+            mask: FileMask::parse(&self.mask),
+            transfer_options: transfer_options.clone(),
+            time_offset_secs: self.time_offset_input.trim().parse::<i64>().unwrap_or(0),
+            recursive: self.recursive,
+            existing_only: self.existing_only,
+            sync_on_start: false,
+            timestamps_only: self.timestamps_only,
+            newer_only: false,
+        }
+    }
+
+    /// The opposite of [`Self::options`].
+    fn show_options(&mut self, options: &SyncOptions) {
+        self.direction = options.direction;
+        self.criterion = options.criterion;
+        self.delete_extraneous = options.delete_extraneous;
+        self.mirror = options.mirror;
+        self.mask.clone_from(&options.mask.raw);
+        self.time_offset_input = options.time_offset_secs.to_string();
+        self.recursive = options.recursive;
+        self.existing_only = options.existing_only;
+        self.timestamps_only = options.timestamps_only;
+    }
+
+    /// Forgets what is shown. The command stops a comparison that nobody waits for any more; an
+    /// execution goes on.
+    pub fn clear(&mut self) -> Option<UiCommand> {
+        self.checklist = None;
+        self.status = None;
+        self.stays = false;
+        let shown = self.shown_work().filter(|w| w.is_comparison).map(|w| w.id);
+        self.shown = None;
+        shown.map(|id| UiCommand::SyncStop { id })
+    }
+
+    fn shown_work(&self) -> Option<&SyncWork> {
+        self.running.iter().find(|w| Some(w.id) == self.shown)
+    }
+
+    /// Opens the dialog for a tab and the directories of its panels, or for the execution that is
+    /// running in the tab. The command stops what is not needed any more.
+    pub fn open_for(
+        &mut self,
+        tab_id: Uuid,
+        local_dir: &Path,
+        remote_dir: &str,
+    ) -> Option<UiCommand> {
+        self.open = true;
+        self.owner_tab_id = Some(tab_id);
+        self.stays = false;
+        self.show_for(tab_id, local_dir, remote_dir)
+    }
+
+    /// Forgets a checklist of other directories than those the dialog is shown for, together with
+    /// a comparison that is still running there; the command stops it.
+    ///
+    /// An execution, and what it has left, stay in the open dialog also when the panels go
+    /// elsewhere. The dialog names their directories.
+    pub fn show_for(
+        &mut self,
+        tab_id: Uuid,
+        local_dir: &Path,
+        remote_dir: &str,
+    ) -> Option<UiCommand> {
+        let mut executions = self.running.iter().filter(|w| !w.is_comparison);
+        if let Some(work) = executions.find(|w| w.scope.tab_id == tab_id) {
+            let (id, options) = (work.id, work.scope.options.clone());
+            let command = if self.shown == Some(id) {
+                None
+            } else {
+                // The dialog was used for something else, or this was started from the report.
+                let command = self.clear();
+                self.shown = Some(id);
+                self.show_options(&options);
+                command
+            };
+            self.stays = true;
+            return command;
+        }
+        if self.stays && self.place().is_some_and(|scope| scope.tab_id == tab_id) {
+            return None;
+        }
+        let is_elsewhere = |scope: &SyncScope| {
+            scope.tab_id != tab_id
+                || scope.local_root != local_dir
+                || normalize_remote_path(&scope.remote_root) != normalize_remote_path(remote_dir)
+        };
+        let checklist = self.checklist.as_ref().map(|c| &c.scope);
+        let work = self.shown_work().map(|w| &w.scope);
+        if checklist.into_iter().chain(work).any(is_elsewhere) {
+            self.clear()
+        } else {
+            None
+        }
+    }
+
+    /// Directories that the dialog is about, unless they are simply those of the panels.
+    fn place(&self) -> Option<&SyncScope> {
+        let work = self.shown_work().map(|w| &w.scope);
+        work.or(self.checklist.as_ref().map(|c| &c.scope))
+    }
+
+    /// Another session was opened in the tab of the dialog.
+    pub fn session_opened(&mut self, server: &ServerIdentity) {
+        let other_server = self.checklist.as_ref().is_some_and(|c| c.server != *server);
+        // The comparison is of the previous session, and it is not known yet of which server.
+        let comparing = self.shown_work().is_some_and(|w| w.is_comparison);
+        if other_server || comparing {
+            // Nothing has to be stopped, as this was done together with the session.
+            self.clear();
+        }
+    }
+
+    fn start_work(&mut self, scope: &SyncScope, is_comparison: bool) -> Uuid {
+        let id = Uuid::new_v4();
+        self.running.push(SyncWork {
+            id,
+            scope: scope.clone(),
+            is_comparison,
+            is_stopping: false,
+            progress: SyncProgress::default(),
+        });
+        id
+    }
+
+    fn show_work(&mut self, id: Uuid, status: &str) {
+        self.shown = Some(id);
+        self.status = Some(status.to_string());
+    }
+
+    pub(crate) fn begin_comparison(&mut self, scope: SyncScope, txt: &UiText) -> UiCommand {
+        self.checklist = None;
+        let id = self.start_work(&scope, true);
+        self.show_work(id, txt.sync_scanning);
+        UiCommand::SyncPreview { id, scope }
+    }
+
+    /// Executions that have not ended yet, with their tabs. The dialog may show something else.
+    pub fn executions(&self) -> impl Iterator<Item = (Uuid, Uuid)> + '_ {
+        let executions = self.running.iter().filter(|w| !w.is_comparison);
+        executions.map(|w| (w.id, w.scope.tab_id))
+    }
+
+    pub fn is_executing(&self, tab_id: Uuid) -> bool {
+        self.executions().any(|(_, tab)| tab == tab_id)
+    }
+
+    /// `None` when there is nothing that can be executed now.
+    pub(crate) fn begin_execution(&mut self, use_trash: bool, txt: &UiText) -> Option<UiCommand> {
+        let list = self.checklist.as_ref().filter(|_| self.shown_work().is_none())?;
+        if self.is_executing(list.scope.tab_id) {
+            return None;
+        }
+        let run = SyncRun {
+            scope: list.scope.clone(),
+            server: list.server.clone(),
+            use_trash,
+        };
+        let (items, rest) = (list.items.clone(), list.rest.clone());
+        let id = self.start_work(&run.scope, false);
+        self.show_work(id, txt.sync_running);
+        Some(UiCommand::SyncExecute {
+            id,
+            run,
+            items,
+            rest,
+        })
+    }
+
+    /// Executes again the `items` that `run` has not done. `rest` is what came with them.
+    pub fn retry(
+        &mut self,
+        run: SyncRun,
+        items: Vec<SyncChecklistItem>,
+        rest: TransferRest,
+        txt: &UiText,
+    ) -> UiCommand {
+        let id = self.start_work(&run.scope, false);
+        let is_shown = self.shown.is_none()
+            && self.checklist.as_ref().is_some_and(|list| {
+                list.server == run.server
+                    && list.scope.tab_id == run.scope.tab_id
+                    && list.scope.local_root == run.scope.local_root
+                    && list.scope.remote_root == run.scope.remote_root
+                    && same_sync_options(&list.scope.options, &run.scope.options)
+            });
+        if is_shown {
+            if let Some(list) = &mut self.checklist {
+                list.items.clone_from(&items);
+            }
+            self.show_work(id, txt.sync_running);
+        }
+        UiCommand::SyncExecute {
+            id,
+            run,
+            items,
+            rest,
+        }
+    }
+
+    /// Stops what is shown. `None` when there is nothing, or when that was done already.
+    fn stop(&mut self, txt: &UiText) -> Option<UiCommand> {
+        let id = self.shown?;
+        let mut works = self.running.iter_mut();
+        works.find(|w| w.id == id && !w.is_stopping)?.is_stopping = true;
+        self.status = Some(txt.sync_stopping.to_string());
+        Some(UiCommand::SyncStop { id })
+    }
+
+    /// Forgets the work with this id. `None` when the dialog did not show it, or does not any more.
+    fn finish_work(&mut self, id: Uuid) -> Option<SyncWork> {
+        let at = self.running.iter().position(|w| w.id == id)?;
+        let work = self.running.remove(at);
+        self.shown.take_if(|shown| *shown == id).map(|_| work)
+    }
+
+    pub fn comparison_finished(
+        &mut self,
+        id: Uuid,
+        server: ServerIdentity,
+        found: SyncComparison,
+        txt: &UiText,
+    ) {
+        let Some(work) = self.finish_work(id) else {
+            return;
+        };
+        self.status = Some(format!(
+            "{} {} {}",
+            txt.sync_found_changes_prefix,
+            found.checklist.len(),
+            txt.sync_found_changes_suffix
+        ));
+        self.checklist = Some(SyncChecklist {
+            incomplete: found.incomplete,
+            ..SyncChecklist::new(work.scope, server, found.checklist)
+        });
+    }
+
+    /// The checklist keeps exactly what was not done. What the comparison has left out stays known.
+    pub fn execution_ended(
+        &mut self,
+        id: Uuid,
+        server: ServerIdentity,
+        undone: &[UndoneSyncItem],
+        rest: TransferRest,
+        status: String,
+    ) {
+        let Some(work) = self.finish_work(id) else {
+            return;
+        };
+        self.status = Some(status);
+        let incomplete = self.checklist.take().map(|list| list.incomplete).unwrap_or_default();
+        let half_written = undone.iter().filter(|undone| undone.half_written);
+        let half_written = half_written.map(|undone| undone.item.relative_path.clone()).collect();
+        let items: Vec<_> = undone.iter().map(|undone| undone.item.clone()).collect();
+        self.checklist = (!items.is_empty() || !incomplete.is_empty()).then(|| SyncChecklist {
+            incomplete,
+            half_written,
+            rest,
+            ..SyncChecklist::new(work.scope, server, items)
+        });
+        self.stays &= self.checklist.is_some();
+    }
+
+    pub fn progress_changed(&mut self, id: Uuid, progress: SyncProgress, txt: &UiText) {
+        let Some(work) = self.running.iter_mut().find(|w| w.id == id) else {
+            // It has ended in the meantime.
+            return;
+        };
+        let status = match &progress.reconnecting {
+            _ if work.is_stopping => txt.sync_stopping.to_string(),
+            Some(reason) => format!("{} {reason}", txt.fg_reconnecting),
+            None if work.is_comparison => txt.sync_scanning.to_string(),
+            None => txt.sync_running.to_string(),
+        };
+        work.progress = progress;
+        if self.shown == Some(id) {
+            self.status = Some(status);
+        }
+    }
+
+    /// Work of the visual audit, which never ends.
+    pub fn show_audit_work(&mut self, is_comparison: bool, progress: SyncProgress, txt: &UiText) {
+        self.running.clear();
+        let Some(scope) = self.checklist.as_ref().map(|list| list.scope.clone()) else {
+            return;
+        };
+        let id = self.start_work(&scope, is_comparison);
+        self.show_work(id, txt.sync_running);
+        self.progress_changed(id, progress, txt);
+        if is_comparison {
+            self.checklist = None;
+            self.stop(txt);
+        }
+    }
+
+    /// Returns whether the dialog was waiting for it.
+    pub fn work_failed(&mut self, id: Uuid, message: String) -> bool {
+        let is_known = self.finish_work(id).is_some();
+        if is_known {
+            self.status = Some(message);
+        }
+        is_known
+    }
+}
+
+/// Files that are not in the list, because one of the two copies is incomplete.
+fn show_left_out(ui: &mut egui::Ui, files: &[IncompleteFile], txt: &UiText) {
+    info_callout(ui, txt.sync_left_out);
+    ui.add_space(3.0);
+    white_box(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let line = ui.text_style_height(&egui::TextStyle::Small);
+        ScrollArea::both()
+            .id_salt("sync_left_out_scroll")
+            .max_height(4.0 * (line + ui.spacing().item_spacing.y))
+            .auto_shrink([false, true])
+            .show_rows(ui, line, files.len(), |ui, rows| {
+                for file in &files[rows] {
+                    let direction = match file.side {
+                        IncompleteSide::Remote => txt.sync_dir_remote,
+                        IncompleteSide::Local => txt.sync_dir_local,
+                    };
+                    let text = format!(
+                        "{}: {}. {} {direction}",
+                        incomplete_text(file.side, txt),
+                        file.relative_path,
+                        txt.sync_direction
+                    );
+                    ui.add(egui::Label::new(RichText::new(text).small()).extend());
+                }
+            });
+    });
+}
+
+/// What the work is doing just now.
+fn show_sync_progress(ui: &mut egui::Ui, work: &SyncWork, txt: &UiText) {
+    let one_line = |ui: &mut egui::Ui, path: &str| {
+        ui.add(egui::Label::new(RichText::new(path).monospace().small()).truncate());
+    };
+    let progress = &work.progress;
+    white_box(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        if work.is_comparison {
+            let (side, path) = match &progress.dir {
+                Some(ScannedDir::Local(path)) => (txt.menu_local, path.display().to_string()),
+                Some(ScannedDir::Remote(path)) => (txt.menu_remote, path.clone()),
+                None => (txt.sync_scanning, String::new()),
+            };
+            ui.label(RichText::new(side).strong());
+            return one_line(ui, &path);
+        }
+        let Some(item) = &progress.item else {
+            ui.label(RichText::new(txt.sync_running).strong());
+            return one_line(ui, "");
+        };
+        ui.horizontal(|ui| {
+            let count =
+                format!("{} {} {} {}", txt.sync_item, item.number, txt.sync_of, item.total);
+            ui.label(RichText::new(count).strong());
+            let (icon, action, color) = sync_kind_meta(item.kind, txt);
+            icons::draw_icon(ui, icon, 14.0);
+            ui.label(RichText::new(action).small().monospace().color(color));
+        });
+        one_line(ui, &item.path);
+        let (done, total) = progress.bytes.unwrap_or_default();
+        let part = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+        let before = item.number.saturating_sub(1) as f32;
+        let bytes = if total > 0 {
+            format!("{}: {} / {}", txt.q_transferred, format_size(done), format_size(total))
+        } else {
+            String::new()
+        };
+        let fraction = (before + part.min(1.0)) / item.total.max(1) as f32;
+        ui.add(egui::ProgressBar::new(fraction).text(bytes));
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6484,15 +7560,27 @@ pub fn show_sync_dialog(
     local_dir: &Path,
     remote_dir: &str,
     transfer_options: &TransferOptions,
+    use_trash: bool,
     cmd_tx: &mpsc::UnboundedSender<UiCommand>,
     txt: &UiText,
 ) {
     if !state.open {
         return;
     }
+    // The panels can go elsewhere while the dialog is open.
+    if let Some(command) = state.show_for(tab_id, local_dir, remote_dir) {
+        let _ = cmd_tx.send(command);
+    }
+    let (local_dir, remote_dir) = match state.place() {
+        Some(scope) => (scope.local_root.clone(), scope.remote_root.clone()),
+        None => (local_dir.to_path_buf(), remote_dir.to_string()),
+    };
 
     let mut open = state.open;
     let mut close_requested = false;
+    // What a new checklist does has to be seen first.
+    let stage = (state.checklist.as_ref().map(|list| list.id), state.shown_work().is_some());
+    let keys = question_keys(ctx, "winscp_sync_dialog_v2", stage);
 
     egui::Window::new(txt.sync_title)
         .id(egui::Id::new("winscp_sync_dialog_v2"))
@@ -6511,7 +7599,11 @@ pub fn show_sync_dialog(
             );
             dialog_header(ui, IconKind::Sync, txt.sync_title, Some(&sub));
 
+            let is_running = state.shown_work().is_some();
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                if is_running {
+                    ui.disable();
+                }
                 ui.set_min_width(ui.available_width().max(680.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(txt.sync_direction).strong());
@@ -6548,21 +7640,27 @@ pub fn show_sync_dialog(
                         TextEdit::singleline(&mut state.time_offset_input).desired_width(60.0),
                     );
                 });
+
+                ui.add_space(4.0);
+                let mut used = transfer_options.clone();
+                // Files that are compared by time keep it.
+                used.preserve_timestamp |= state.criterion != SyncCriterion::Size;
+                let summary = transfer_summary_text(&used, txt);
+                let summary = format!("{}: {summary}", txt.xfer_title);
+                ui.add(egui::Label::new(RichText::new(summary).small()).wrap());
             });
 
-            let build_opts = || SyncOptions {
-                direction: state.direction,
-                criterion: state.criterion,
-                delete_extraneous: state.delete_extraneous,
-                mirror: state.mirror,
-                mask: FileMask::parse(&state.mask),
-                transfer_options: transfer_options.clone(),
-                time_offset_secs: state.time_offset_input.trim().parse::<i64>().unwrap_or(0),
-                recursive: state.recursive,
-                existing_only: state.existing_only,
-                sync_on_start: false,
-                timestamps_only: state.timestamps_only,
-            };
+            let options = state.options(transfer_options);
+
+            // The checklist would not do what the options above say.
+            let is_outdated = state
+                .checklist
+                .as_ref()
+                .is_some_and(|c| !same_sync_options(&c.scope.options, &options));
+            let has_items = state.checklist.as_ref().is_some_and(|c| !c.items.is_empty());
+
+            let can_execute = has_items && !is_outdated && !is_running;
+            let confirms = keys.confirms(ctx);
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -6571,51 +7669,52 @@ pub fn show_sync_dialog(
                     Some(IconKind::Find),
                     txt.sync_preview,
                     DialogBtnStyle::Standard,
-                    true,
+                    !is_running,
                 )
                 .clicked()
+                    || (confirms && !is_running && !can_execute)
                 {
                     state.owner_tab_id = Some(tab_id);
-                    state.preview_local_root = local_dir.to_path_buf();
-                    state.preview_remote_root = remote_dir.to_string();
-                    state.status = Some(txt.sync_scanning.to_string());
-                    let _ = cmd_tx.send(UiCommand::SyncPreview {
+                    let scope = SyncScope {
                         tab_id,
-                        local_root: state.preview_local_root.clone(),
-                        remote_root: state.preview_remote_root.clone(),
-                        options: build_opts(),
-                    });
+                        local_root: local_dir.clone(),
+                        remote_root: remote_dir.clone(),
+                        options,
+                    };
+                    let _ = cmd_tx.send(state.begin_comparison(scope, txt));
                 }
                 if icons::dialog_button(
                     ui,
                     Some(IconKind::Play),
                     txt.sync_execute,
                     DialogBtnStyle::Primary,
-                    !state.checklist.is_empty(),
+                    can_execute,
                 )
                 .clicked()
+                    || (confirms && can_execute)
                 {
-                    let target_tab = state.owner_tab_id.unwrap_or(tab_id);
-                    let exec_local = if state.preview_local_root.as_os_str().is_empty() {
-                        local_dir.to_path_buf()
-                    } else {
-                        state.preview_local_root.clone()
-                    };
-                    let exec_remote = if state.preview_remote_root.is_empty() {
-                        remote_dir.to_string()
-                    } else {
-                        state.preview_remote_root.clone()
-                    };
-                    state.status = Some(txt.sync_running.to_string());
-                    let _ = cmd_tx.send(UiCommand::SyncExecute {
-                        tab_id: target_tab,
-                        local_root: exec_local,
-                        remote_root: exec_remote,
-                        items: state.checklist.clone(),
-                        options: build_opts(),
-                    });
+                    if let Some(cmd) = state.begin_execution(use_trash, txt) {
+                        let _ = cmd_tx.send(cmd);
+                    }
+                }
+                if let Some(is_stopping) = state.shown_work().map(|w| w.is_stopping) {
+                    let label = if is_stopping { txt.sync_stopping } else { txt.act_stop };
+                    let (icon, style) = (Some(IconKind::Stop), DialogBtnStyle::Danger);
+                    if icons::dialog_button(ui, icon, label, style, !is_stopping).clicked() {
+                        if let Some(cmd) = state.stop(txt) {
+                            let _ = cmd_tx.send(cmd);
+                        }
+                    }
+                    ui.spinner();
                 }
             });
+            if let Some(work) = state.shown_work() {
+                ui.add_space(4.0);
+                show_sync_progress(ui, work, txt);
+            } else if is_outdated {
+                ui.add_space(3.0);
+                info_callout(ui, txt.sync_options_changed);
+            }
             if let Some(st) = &state.status {
                 ui.add_space(3.0);
                 ui.add(
@@ -6624,20 +7723,35 @@ pub fn show_sync_dialog(
                 );
             }
 
-            if !state.checklist.is_empty() {
+            let mut no_items = Vec::new();
+            let no_names = HashSet::new();
+            let (items, half_written) = match &mut state.checklist {
+                Some(list) => {
+                    if !list.incomplete.is_empty() {
+                        ui.add_space(4.0);
+                        show_left_out(ui, &list.incomplete, txt);
+                    }
+                    (&mut list.items, &list.half_written)
+                }
+                None => (&mut no_items, &no_names),
+            };
+            if !items.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    if is_running {
+                        ui.disable();
+                    }
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if icons::icon_button(ui, IconKind::SelectAll, txt.act_select_all, "").clicked()
                     {
-                        for item in &mut state.checklist {
+                        for item in items.iter_mut() {
                             item.selected = true;
                         }
                     }
                     if icons::icon_button(ui, IconKind::UnselectAll, txt.act_unselect_all, "")
                         .clicked()
                     {
-                        for item in &mut state.checklist {
+                        for item in items.iter_mut() {
                             item.selected = false;
                         }
                     }
@@ -6680,7 +7794,7 @@ pub fn show_sync_dialog(
                                 );
                                 ui.end_row();
 
-                                for item in state.checklist.iter_mut() {
+                                for item in items.iter_mut() {
                                     let (icon, badge, color) = sync_kind_meta(item.kind, txt);
                                     let size_info = match (item.local_size, item.remote_size) {
                                         (Some(l), Some(r)) => {
@@ -6692,14 +7806,26 @@ pub fn show_sync_dialog(
                                     };
                                     let local_ts = format_system_time_short(item.local_mtime);
                                     let remote_ts = format_system_time_short(item.remote_mtime);
-                                    ui.checkbox(&mut item.selected, "");
+                                    ui.add_enabled(
+                                        !is_running,
+                                        egui::Checkbox::without_text(&mut item.selected),
+                                    );
                                     ui.horizontal(|ui| {
                                         icons::draw_icon(ui, icon, 14.0);
                                         ui.label(
                                             RichText::new(badge).small().monospace().color(color),
                                         );
                                     });
-                                    ui.label(&item.relative_path);
+                                    let side = written_side(item.kind)
+                                        .filter(|_| half_written.contains(&item.relative_path));
+                                    ui.horizontal(|ui| {
+                                        ui.label(shown_name(&item.relative_path));
+                                        if let Some(side) = side {
+                                            let color = ui.visuals().warn_fg_color;
+                                            let mark = incomplete_text(side, txt);
+                                            ui.label(RichText::new(mark).small().color(color));
+                                        }
+                                    });
                                     ui.label(
                                         RichText::new(size_info)
                                             .monospace()
@@ -6733,440 +7859,21 @@ pub fn show_sync_dialog(
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
-}
-
-#[allow(dead_code)]
-fn find_next_match(haystack: &str, needle: &str, start_byte: usize) -> Option<(usize, usize)> {
-    if needle.is_empty() || haystack.is_empty() {
-        return None;
-    }
-    let mut from = start_byte.min(haystack.len());
-    while from > 0 && !haystack.is_char_boundary(from) {
-        from -= 1;
-    }
-    if let Some(rel) = haystack[from..].find(needle) {
-        let pos = from + rel;
-        return Some((pos, pos + needle.len()));
-    }
-    if from > 0 {
-        if let Some(pos) = haystack.find(needle) {
-            return Some((pos, pos + needle.len()));
-        }
-    }
-    None
-}
-
-#[derive(Default)]
-#[allow(dead_code)]
-pub struct EditorDialogState {
-    pub open: bool,
-    pub owner_tab_id: Option<Uuid>,
-    pub is_local: bool,
-    pub local_path: Option<PathBuf>,
-    pub remote_path: String,
-    pub content: String,
-    pub original_content: String,
-    pub find_open: bool,
-    pub find_query: String,
-    pub replace_query: String,
-    pub find_cursor: usize,
-    pub confirm_discard: bool,
-    pub use_crlf: bool,
-}
-
-#[allow(dead_code)]
-pub fn show_editor_dialog(
-    ctx: &egui::Context,
-    state: &mut EditorDialogState,
-    tab_id: Uuid,
-    cmd_tx: &mpsc::UnboundedSender<UiCommand>,
-    txt: &UiText,
-) {
-    if !state.open {
-        return;
-    }
-
-    let mut open = state.open;
-    let mut force_close = false;
-    let target_tab = state.owner_tab_id.unwrap_or(tab_id);
-    let display_path = if state.is_local {
-        state
-            .local_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| state.remote_path.clone())
-    } else {
-        state.remote_path.clone()
-    };
-
-    egui::Window::new(format!("{} — {display_path}", txt.editor_title))
-        .id(egui::Id::new("winscp_editor_dialog_v2"))
-        .open(&mut open)
-        .default_pos(side_window_pos(ctx, 640.0, 480.0, 280.0))
-        .default_size([640.0, 480.0])
-        .min_size([520.0, 360.0])
-        .collapsible(false)
-        .show(ctx, |ui| {
-            dialog_header(ui, IconKind::Edit, txt.editor_title, Some(&display_path));
-
-            let editor_is_top = ctx.top_layer_id() == Some(ui.layer_id());
-            let mut save_now =
-                editor_is_top && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
-            if editor_is_top && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
-                state.find_open = !state.find_open;
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                let save_label = if state.is_local {
-                    txt.btn_save
-                } else {
-                    txt.editor_save_remote
-                };
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::Save),
-                    save_label,
-                    DialogBtnStyle::Primary,
-                    true,
-                )
-                .clicked()
-                {
-                    save_now = true;
-                }
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::ExternalOpen),
-                    txt.editor_open_external,
-                    DialogBtnStyle::Standard,
-                    true,
-                )
-                .clicked()
-                {
-                    if state.is_local {
-                        let path = state
-                            .local_path
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(&state.remote_path));
-                        let _ = rscp_win_shell::open_path_with_default_app(&path);
-                    } else {
-                        let _ = cmd_tx.send(UiCommand::OpenExternalEditor {
-                            tab_id: target_tab,
-                            remote_path: state.remote_path.clone(),
-                        });
-                    }
-                }
-                if icons::icon_toggle_button(
-                    ui,
-                    IconKind::Find,
-                    txt.ed_find_placeholder,
-                    "Ctrl+F",
-                    state.find_open,
-                )
-                .clicked()
-                {
-                    state.find_open = !state.find_open;
-                }
-                if state.is_local {
-                    badge_pill(ui, IconKind::FolderOpen, txt.ed_local_badge);
-                }
-            });
-
-            if save_now {
-                if state.is_local {
-                    let local_path = state
-                        .local_path
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(&state.remote_path));
-                    let _ = cmd_tx.send(UiCommand::WriteLocalText {
-                        tab_id: target_tab,
-                        local_path,
-                        content: state.content.clone(),
-                    });
-                } else {
-                    let _ = cmd_tx.send(UiCommand::WriteRemoteText {
-                        tab_id: target_tab,
-                        remote_path: state.remote_path.clone(),
-                        content: state.content.clone(),
-                    });
-                }
-                state.original_content = state.content.clone();
-                state.confirm_discard = false;
-            }
-
-            let dirty_now = state.content != state.original_content;
-            if state.confirm_discard && dirty_now {
-                ui.add_space(4.0);
-                let dark = ui.visuals().dark_mode;
-                let warn_fill = if dark {
-                    Color32::from_rgb(66, 52, 18)
-                } else {
-                    Color32::from_rgb(255, 248, 225)
-                };
-                egui::Frame::new()
-                    .fill(warn_fill)
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(214, 158, 46)))
-                    .corner_radius(egui::CornerRadius::same(2))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            icons::draw_icon(ui, IconKind::Warning, 16.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(txt.ed_unsaved_confirm).small().strong(),
-                                )
-                                .wrap(),
-                            );
-                            if icons::dialog_button(
-                                ui,
-                                Some(IconKind::Delete),
-                                txt.ed_discard,
-                                DialogBtnStyle::Danger,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                state.confirm_discard = false;
-                                force_close = true;
-                            }
-                            if icons::dialog_button(
-                                ui,
-                                None,
-                                txt.ed_keep_editing,
-                                DialogBtnStyle::Standard,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                state.confirm_discard = false;
-                            }
-                        });
-                    });
-            }
-
-            if state.find_open {
-                ui.add_space(4.0);
-                white_box(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let find_resp = ui.add(
-                            TextEdit::singleline(&mut state.find_query)
-                                .hint_text(txt.ed_find_placeholder)
-                                .desired_width(135.0),
-                        );
-                        if find_resp.changed() {
-                            state.find_cursor = 0;
-                        }
-                        let find_enter = find_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                        let match_starts: Vec<usize> = if state.find_query.is_empty() {
-                            Vec::new()
-                        } else {
-                            state
-                                .content
-                                .match_indices(&state.find_query)
-                                .map(|(i, _)| i)
-                                .collect()
-                        };
-                        let match_count = match_starts.len();
-                        let has_matches = !state.find_query.is_empty() && match_count > 0;
-
-                        if ui
-                            .add_enabled(has_matches, egui::Button::new(txt.ed_find_next))
-                            .clicked()
-                            || (find_enter && has_matches)
-                        {
-                            if let Some((_, end)) = find_next_match(
-                                &state.content,
-                                &state.find_query,
-                                state.find_cursor,
-                            ) {
-                                state.find_cursor = end;
-                            }
-                        }
-
-                        let match_status = if match_count == 0 {
-                            "0".to_string()
-                        } else if let Some(pos_idx) = match_starts
-                            .iter()
-                            .position(|&s| s + state.find_query.len() == state.find_cursor)
-                        {
-                            let line_no = state.content[..match_starts[pos_idx]]
-                                .bytes()
-                                .filter(|&b| b == b'\n')
-                                .count()
-                                + 1;
-                            format!("{}/{} (L{line_no})", pos_idx + 1, match_count)
-                        } else {
-                            format!("{match_count}")
-                        };
-                        ui.label(
-                            RichText::new(match_status)
-                                .small()
-                                .monospace()
-                                .color(ui.visuals().weak_text_color()),
-                        );
-
-                        ui.add(
-                            TextEdit::singleline(&mut state.replace_query)
-                                .hint_text(txt.ed_replace_placeholder)
-                                .desired_width(135.0),
-                        );
-                        if ui
-                            .add_enabled(has_matches, egui::Button::new(txt.ed_replace))
-                            .clicked()
-                        {
-                            let qlen = state.find_query.len();
-                            let target_range = if state.find_cursor >= qlen
-                                && state.find_cursor <= state.content.len()
-                                && state.content.is_char_boundary(state.find_cursor)
-                                && state.content.is_char_boundary(state.find_cursor - qlen)
-                                && state.content[state.find_cursor - qlen..state.find_cursor]
-                                    == state.find_query
-                            {
-                                Some((state.find_cursor - qlen, state.find_cursor))
-                            } else {
-                                find_next_match(
-                                    &state.content,
-                                    &state.find_query,
-                                    state.find_cursor,
-                                )
-                            };
-                            if let Some((start, end)) = target_range {
-                                state.content.replace_range(start..end, &state.replace_query);
-                                let after = start + state.replace_query.len();
-                                state.find_cursor =
-                                    find_next_match(&state.content, &state.find_query, after)
-                                        .map(|(_, next_end)| next_end)
-                                        .unwrap_or(after);
-                            }
-                        }
-                        if ui
-                            .add_enabled(has_matches, egui::Button::new(txt.ed_replace_all))
-                            .clicked()
-                        {
-                            state.content =
-                                state
-                                    .content
-                                    .replace(&state.find_query, &state.replace_query);
-                            state.find_cursor = 0;
-                        }
-                    });
-                });
-            }
-
-            ui.add_space(6.0);
-            let scroll_h = (ui.available_height() - 62.0).max(140.0);
-            white_box(ui, |ui| {
-                ScrollArea::both()
-                    .id_salt("editor_content_scroll")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add(
-                            TextEdit::multiline(&mut state.content)
-                                .code_editor()
-                                .frame(egui::Frame::NONE)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(20),
-                        );
-                    });
-            });
-
-            let dirty = state.content != state.original_content;
-            let line_count = state.content.lines().count().max(1);
-            let char_count = state.content.chars().count();
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}  |  {}: {}  |  UTF-8",
-                        txt.editor_lines, line_count, txt.editor_chars, char_count
-                    ))
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-                );
-                let eol_label = if state.use_crlf { "CRLF" } else { "LF" };
-                if ui
-                    .small_button(format!("{} {eol_label}", txt.ed_line_ending))
-                    .clicked()
-                {
-                    state.use_crlf = !state.use_crlf;
-                    let normalized = state.content.replace("\r\n", "\n");
-                    state.content = if state.use_crlf {
-                        normalized.replace('\n', "\r\n")
-                    } else {
-                        normalized
-                    };
-                }
-                if dirty {
-                    ui.add_space(4.0);
-                    let dark = ui.visuals().dark_mode;
-                    let fill = if dark {
-                        Color32::from_rgb(66, 52, 18)
-                    } else {
-                        Color32::from_rgb(255, 248, 225)
-                    };
-                    let fg = if dark {
-                        Color32::from_rgb(246, 198, 72)
-                    } else {
-                        Color32::from_rgb(162, 104, 0)
-                    };
-                    egui::Frame::new()
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(214, 158, 46)))
-                        .corner_radius(egui::CornerRadius::same(2))
-                        .inner_margin(egui::Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("● {}", txt.editor_modified))
-                                    .small()
-                                    .strong()
-                                    .color(fg),
-                            );
-                        });
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::dialog_button(ui, None, txt.btn_close, DialogBtnStyle::Standard, true)
-                        .clicked()
-                    {
-                        if dirty {
-                            state.confirm_discard = true;
-                        } else {
-                            force_close = true;
-                        }
-                    }
-                });
-            });
-        });
-
-    let dirty_after = state.content != state.original_content;
-    if force_close {
-        state.confirm_discard = false;
-        state.open = false;
-    } else if !open {
-        if dirty_after {
-            state.confirm_discard = true;
-            state.open = true;
-        } else {
-            state.confirm_discard = false;
-            state.open = false;
-        }
-    } else if !dirty_after {
-        state.confirm_discard = false;
-    }
 }
 
 pub struct PropertiesDialogState {
     pub open: bool,
     pub owner_tab_id: Option<Uuid>,
+    /// Server of the tab when the items were chosen.
+    pub server: Option<ServerIdentity>,
     pub target_path: String,
     pub is_remote: bool,
     pub remote_path: String,
     pub paths: Vec<String>,
+    /// Permissions of the items in `paths`, as far as the panel knows them.
+    pub modes: Vec<Option<u32>>,
     pub item_count: usize,
     pub is_dir: bool,
     pub size_bytes: u64,
@@ -7177,8 +7884,13 @@ pub struct PropertiesDialogState {
     pub mtime_input: String,
     pub local_readonly: bool,
     pub symlink_target: Option<String>,
-    pub mode: u32,
+    /// What is done to the permissions. Every item keeps the bits that this leaves open.
+    pub change: ModeChange,
+    /// The bits that are the same in all items.
+    pub initial: ModeChange,
+    /// Empty while there are open bits.
     pub octal_input: String,
+    pub octal_ok: bool,
     pub recursive: bool,
     pub add_x_to_dirs: bool,
     pub calculating_size: bool,
@@ -7194,10 +7906,12 @@ impl Default for PropertiesDialogState {
         Self {
             open: false,
             owner_tab_id: None,
+            server: None,
             target_path: String::new(),
             is_remote: true,
             remote_path: String::new(),
             paths: Vec::new(),
+            modes: Vec::new(),
             item_count: 0,
             is_dir: false,
             size_bytes: 0,
@@ -7208,10 +7922,12 @@ impl Default for PropertiesDialogState {
             mtime_input: String::new(),
             local_readonly: false,
             symlink_target: None,
-            mode: 0o644,
-            octal_input: "0644".to_string(),
+            change: ModeChange::default(),
+            initial: ModeChange::default(),
+            octal_input: String::new(),
+            octal_ok: true,
             recursive: false,
-            add_x_to_dirs: true,
+            add_x_to_dirs: false,
             calculating_size: false,
             calculated_summary: None,
             selected_checksum_alg: ChecksumAlg::Sha256,
@@ -7222,33 +7938,79 @@ impl Default for PropertiesDialogState {
     }
 }
 
+/// The bits that are set in all items, and those that are set in none of them.
+fn common_mode(modes: &[Option<u32>]) -> ModeChange {
+    let bits = modes.iter().map(|mode| mode.map_or_else(ModeChange::default, ModeChange::exact));
+    let common = bits.reduce(|a, b| ModeChange {
+        set: a.set & b.set,
+        clear: a.clear & b.clear,
+    });
+    common.unwrap_or_default()
+}
+
+/// `change` as a listing shows permissions, with a question mark for what stays as it is.
+fn mode_change_text(change: ModeChange) -> String {
+    // The last letter of a group tells about a special bit, too.
+    let bits = [0o400, 0o200, 0o4100, 0o040, 0o020, 0o2010, 0o004, 0o002, 0o1001];
+    let known = change.set | change.clear;
+    let letters = FilePermissions::new(change.set).to_rwx_string();
+    let shown = letters.chars().zip(bits);
+    shown.map(|(letter, bits)| if known & bits == bits { letter } else { '?' }).collect()
+}
+
 impl PropertiesDialogState {
-    #[allow(dead_code)]
-    pub fn open_for(&mut self, path: String, current_mode: u32) {
-        self.open = true;
-        self.is_remote = true;
-        self.target_path = path.clone();
-        self.remote_path = path.clone();
-        self.paths = vec![path];
-        self.item_count = 1;
-        self.is_dir = false;
-        self.size_bytes = 0;
-        self.modified_text.clear();
-        self.owner_group.clear();
-        self.owner_input.clear();
-        self.group_input.clear();
-        self.mtime_input.clear();
-        self.local_readonly = false;
-        self.symlink_target = None;
-        self.mode = current_mode & 0o7777;
-        self.octal_input = format!("{:04o}", self.mode);
-        self.recursive = false;
-        self.add_x_to_dirs = true;
-        self.calculating_size = false;
-        self.calculated_summary = None;
-        self.checksum_result = None;
-        self.multi_checksums.clear();
-        self.checksum_copied = false;
+    /// Whether it makes sense to leave a bit as it is.
+    fn allows_open_bits(&self) -> bool {
+        self.item_count > 1 || self.recursive || !self.initial.is_exact()
+    }
+
+    /// The box of a permission was clicked. The order is that of the original.
+    fn cycle_bit(&mut self, bit: u32) {
+        let is_open_next = self.change.clear & bit != 0 && self.allows_open_bits();
+        let was_set = self.change.set & bit != 0;
+        self.change.set &= !bit;
+        self.change.clear &= !bit;
+        if was_set {
+            self.change.clear |= bit;
+        } else if !is_open_next {
+            self.change.set |= bit;
+        }
+        self.show_octal();
+    }
+
+    fn show_octal(&mut self) {
+        self.octal_ok = true;
+        self.octal_input = if self.change.is_exact() {
+            FilePermissions::new(self.change.set).to_octal_string()
+        } else {
+            String::new()
+        };
+    }
+
+    fn octal_typed(&mut self) {
+        let mode = if self.octal_input.trim().is_empty() {
+            Some(self.initial)
+        } else {
+            let typed = FilePermissions::parse_octal(&self.octal_input);
+            typed.map(|mode| ModeChange::exact(mode.mode()))
+        };
+        self.octal_ok = mode.is_some();
+        self.change = mode.unwrap_or(self.change);
+    }
+
+    /// A single item has no other permissions that could stay as they are.
+    fn recursive_changed(&mut self) {
+        if self.change.is_exact() || self.allows_open_bits() {
+            return;
+        }
+        let open = !(self.change.set | self.change.clear);
+        self.change.set |= self.initial.set & open;
+        self.change.clear |= self.initial.clear & open;
+        self.show_octal();
+    }
+
+    fn can_change_mode(&self) -> bool {
+        self.octal_ok && self.change != ModeChange::default()
     }
 
     #[allow(dead_code)]
@@ -7260,6 +8022,7 @@ impl PropertiesDialogState {
         self.open = true;
         self.is_remote = is_remote;
         self.paths = entries.iter().map(|e| e.full_path.clone()).collect();
+        self.modes = entries.iter().map(|e| e.permissions.map(FilePermissions::mode)).collect();
         self.item_count = entries.len();
         self.remote_path = if entries.len() == 1 {
             entries[0].full_path.clone()
@@ -7329,14 +8092,11 @@ impl PropertiesDialogState {
         } else {
             None
         };
-        self.mode = entries
-            .first()
-            .and_then(|e| e.permissions)
-            .map(|p| p.mode())
-            .unwrap_or(0o644);
-        self.octal_input = format!("{:04o}", self.mode);
+        self.initial = common_mode(&self.modes);
+        self.change = self.initial;
+        self.show_octal();
         self.recursive = false;
-        self.add_x_to_dirs = true;
+        self.add_x_to_dirs = false;
         self.calculating_size = false;
         self.calculated_summary = None;
         self.checksum_result = None;
@@ -7367,19 +8127,22 @@ fn calculate_local_size(paths: &[String]) -> DirSizeSummary {
     summary
 }
 
+/// Returns work on files of the server that can take long, for the caller to start.
 pub fn show_properties_dialog(
     ctx: &egui::Context,
     state: &mut PropertiesDialogState,
     tab_id: Uuid,
     cmd_tx: &mpsc::UnboundedSender<UiCommand>,
     txt: &UiText,
-) {
+) -> Option<UiCommand> {
     if !state.open {
-        return;
+        return None;
     }
 
+    let mut work = None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_properties_dialog_v2");
     let target_tab = state.owner_tab_id.unwrap_or(tab_id);
     let single_path = if !state.target_path.is_empty() {
         state.target_path.clone()
@@ -7389,7 +8152,7 @@ pub fn show_properties_dialog(
     let header_sub = if state.item_count > 1 {
         format!("{} {}", state.item_count, txt.props_items_suffix)
     } else {
-        single_path.clone()
+        shown_name(&single_path).into_owned()
     };
 
     egui::Window::new(txt.props_title)
@@ -7426,7 +8189,7 @@ pub fn show_properties_dialog(
                                     ui.label(RichText::new(txt.props_location_label).strong());
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&single_path).monospace().small(),
+                                            RichText::new(shown_name(&single_path)).monospace().small(),
                                         )
                                         .wrap(),
                                     );
@@ -7468,6 +8231,7 @@ pub fn show_properties_dialog(
                                                 let _ = cmd_tx.send(
                                                     UiCommand::CalculateRemoteSize {
                                                         tab_id: target_tab,
+                                                        server: state.server.clone(),
                                                         paths: state.paths.clone(),
                                                     },
                                                 );
@@ -7503,6 +8267,7 @@ pub fn show_properties_dialog(
                                             for p in &state.paths {
                                                 let _ = cmd_tx.send(UiCommand::SetModifiedTime {
                                                     tab_id: target_tab,
+                                                    server: state.server.clone(),
                                                     path: p.clone(),
                                                     is_remote: state.is_remote,
                                                     mtime,
@@ -7538,14 +8303,12 @@ pub fn show_properties_dialog(
                         white_box(ui, |ui| {
                             ui.set_min_width(510.0);
                             let mut bit_box = |ui: &mut egui::Ui, label: &str, bit: u32| {
-                                let mut set = (state.mode & bit) != 0;
-                                if ui.checkbox(&mut set, label).changed() {
-                                    if set {
-                                        state.mode |= bit;
-                                    } else {
-                                        state.mode &= !bit;
-                                    }
-                                    state.octal_input = format!("{:04o}", state.mode);
+                                let mut is_set = state.change.set & bit != 0;
+                                let is_open = !is_set && state.change.clear & bit == 0;
+                                let checkbox =
+                                    egui::Checkbox::new(&mut is_set, label).indeterminate(is_open);
+                                if ui.add(checkbox).changed() {
+                                    state.cycle_bit(bit);
                                 }
                             };
 
@@ -7588,13 +8351,14 @@ pub fn show_properties_dialog(
                                     )
                                     .changed()
                                 {
-                                    if let Some(p) =
-                                        FilePermissions::parse_octal(&state.octal_input)
-                                    {
-                                        state.mode = p.mode();
-                                    }
+                                    state.octal_typed();
                                 }
-                                ui.monospace(FilePermissions::new(state.mode).to_rwx_string());
+                                if state.octal_ok {
+                                    ui.monospace(mode_change_text(state.change));
+                                } else {
+                                    let color = ui.visuals().error_fg_color;
+                                    ui.colored_label(color, txt.props_octal_invalid);
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -7603,14 +8367,18 @@ pub fn show_properties_dialog(
                                             Some(IconKind::Save),
                                             txt.props_apply_chmod,
                                             DialogBtnStyle::Primary,
-                                            true,
+                                            state.can_change_mode(),
                                         )
                                         .clicked()
                                         {
-                                            let _ = cmd_tx.send(UiCommand::ChmodRecursive {
+                                            let paths = state.paths.iter().cloned();
+                                            let modes = state.modes.iter().copied();
+                                            work = Some(UiCommand::ChmodRecursive {
+                                                id: Uuid::new_v4(),
                                                 tab_id: target_tab,
-                                                paths: state.paths.clone(),
-                                                mode: state.mode,
+                                                server: state.server.clone(),
+                                                items: paths.zip(modes).collect(),
+                                                change: state.change,
                                                 recursive: state.recursive,
                                                 add_x_to_dirs: state.add_x_to_dirs,
                                             });
@@ -7623,7 +8391,12 @@ pub fn show_properties_dialog(
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.checkbox(&mut state.recursive, txt.props_recursive);
+                                    if ui
+                                        .checkbox(&mut state.recursive, txt.props_recursive)
+                                        .changed()
+                                    {
+                                        state.recursive_changed();
+                                    }
                                     ui.add_enabled(
                                         state.recursive || state.is_dir,
                                         egui::Checkbox::new(
@@ -7672,8 +8445,10 @@ pub fn show_properties_dialog(
                                                 .then(|| state.owner_input.trim().to_string());
                                             let group = (!state.group_input.trim().is_empty())
                                                 .then(|| state.group_input.trim().to_string());
-                                            let _ = cmd_tx.send(UiCommand::ChownRecursive {
+                                            work = Some(UiCommand::ChownRecursive {
+                                                id: Uuid::new_v4(),
                                                 tab_id: target_tab,
+                                                server: state.server.clone(),
                                                 paths: state.paths.clone(),
                                                 owner,
                                                 group,
@@ -7758,6 +8533,7 @@ pub fn show_properties_dialog(
                                     state.multi_checksums.clear();
                                     let _ = cmd_tx.send(UiCommand::ComputeMultiChecksum {
                                         tab_id: target_tab,
+                                        server: state.server.clone(),
                                         paths: state.paths.clone(),
                                         is_remote: state.is_remote,
                                         alg: state.selected_checksum_alg,
@@ -7898,291 +8674,105 @@ pub fn show_properties_dialog(
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsoleDialogAction {
-    None,
-    OpenSshTerminal,
-}
-
-#[derive(Default)]
-pub struct ConsoleDialogState {
-    pub open: bool,
-    pub owner_tab_id: Option<Uuid>,
-    pub command_input: String,
-    pub history: Vec<String>,
-    pub cmd_history: Vec<String>,
-    pub history_cursor: Option<usize>,
-    pub running: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn show_console_dialog(
-    ctx: &egui::Context,
-    state: &mut ConsoleDialogState,
-    tab_id: Uuid,
-    remote_dir: &str,
-    ssh_config: Option<&SessionConfig>,
-    cmd_tx: &mpsc::UnboundedSender<UiCommand>,
-    txt: &UiText,
-) -> ConsoleDialogAction {
-    if !state.open {
-        return ConsoleDialogAction::None;
-    }
-
-    let mut action = ConsoleDialogAction::None;
-    let mut open = state.open;
-    let mut close_requested = false;
-    let target_tab = state.owner_tab_id.unwrap_or(tab_id);
-    let can_open_ssh = ssh_config
-        .is_some_and(|c| matches!(c.protocol, Protocol::Sftp | Protocol::Scp) && !c.host.is_empty());
-
-    egui::Window::new(txt.console_title)
-        .id(egui::Id::new("winscp_console_dialog_v2"))
-        .open(&mut open)
-        .default_pos(side_window_pos(ctx, 620.0, 460.0, -290.0))
-        .default_size([620.0, 460.0])
-        .min_size([560.0, 380.0])
-        .collapsible(false)
-        .show(ctx, |ui| {
-            let subtitle = format!(
-                "{} {remote_dir} — {}",
-                txt.console_cwd_hint, txt.console_non_interactive_note
-            );
-            dialog_header(ui, IconKind::Console, txt.console_title, Some(&subtitle));
-
-            let mut cmd_to_run: Option<String> = None;
-
-            ui.horizontal(|ui| {
-                let btn_reserve = if state.running { 210.0 } else { 102.0 };
-                let input_w = (ui.available_width() - btn_reserve).max(180.0);
-                let resp = ui.add(
-                    TextEdit::singleline(&mut state.command_input)
-                        .hint_text(txt.console_hint)
-                        .desired_width(input_w),
-                );
-                if resp.has_focus() && !state.cmd_history.is_empty() {
-                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                        let next = match state.history_cursor {
-                            None => state.cmd_history.len().saturating_sub(1),
-                            Some(cur) => cur.saturating_sub(1),
-                        };
-                        state.history_cursor = Some(next);
-                        state.command_input = state.cmd_history[next].clone();
-                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                        if let Some(cur) = state.history_cursor {
-                            if cur + 1 < state.cmd_history.len() {
-                                let next = cur + 1;
-                                state.history_cursor = Some(next);
-                                state.command_input = state.cmd_history[next].clone();
-                            } else {
-                                state.history_cursor = None;
-                                state.command_input.clear();
-                            }
-                        }
-                    }
-                }
-                let run = icons::dialog_button(
-                    ui,
-                    Some(IconKind::Play),
-                    txt.console_execute,
-                    DialogBtnStyle::Primary,
-                    !state.running,
-                )
-                .clicked()
-                    || (!state.running
-                        && resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if run && !state.command_input.trim().is_empty() {
-                    cmd_to_run = Some(state.command_input.trim().to_string());
-                    state.command_input.clear();
-                }
-                if state.running {
-                    ui.spinner();
-                    if icons::dialog_button(
-                        ui,
-                        Some(IconKind::Stop),
-                        txt.act_stop,
-                        DialogBtnStyle::Danger,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        let _ = cmd_tx.send(UiCommand::CancelConsoleCommand {
-                            tab_id: target_tab,
-                        });
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(txt.console_quick)
-                        .small()
-                        .color(ui.visuals().weak_text_color()),
-                );
-                for quick_cmd in ["ls -la", "df -h", "du -sh *", "ps aux"] {
-                    if ui
-                        .add_enabled_ui(!state.running, |ui| ui.small_button(quick_cmd))
-                        .inner
-                        .clicked()
-                    {
-                        cmd_to_run = Some(quick_cmd.to_string());
-                    }
-                }
-            });
-
-            if let Some(cmd) = cmd_to_run {
-                if state.cmd_history.last().map(String::as_str) != Some(cmd.as_str()) {
-                    state.cmd_history.push(cmd.clone());
-                }
-                state.history_cursor = None;
-                state.history.push(format!("$ {cmd}"));
-                let _ = cmd_tx.send(UiCommand::ExecCommand {
-                    tab_id: target_tab,
-                    command: cmd,
-                });
-            }
-
-            ui.add_space(6.0);
-            let out_h = (ui.available_height() - 86.0).max(140.0);
-            egui::Frame::new()
-                .fill(Color32::from_rgb(24, 26, 30))
-                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(56, 62, 72)))
-                .corner_radius(egui::CornerRadius::same(2))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width().max(240.0));
-                    ui.set_min_height(out_h);
-                    ScrollArea::vertical()
-                        .id_salt("console_output_scroll")
-                        .stick_to_bottom(true)
-                        .max_height(out_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for line in &state.history {
-                                if line.starts_with("$ ") {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .monospace()
-                                            .strong()
-                                            .color(Color32::from_rgb(86, 182, 242)),
-                                    );
-                                } else if line.starts_with("[stderr]")
-                                    || line.starts_with("[exit code:")
-                                {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .monospace()
-                                            .color(Color32::from_rgb(244, 135, 113)),
-                                    );
-                                } else if line.starts_with("[hint]") {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .monospace()
-                                            .color(Color32::from_rgb(242, 204, 96)),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .monospace()
-                                            .color(Color32::from_rgb(220, 224, 230)),
-                                    );
-                                }
-                            }
-                        });
-                });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let has_output = !state.history.is_empty();
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::Clipboard),
-                    txt.console_copy,
-                    DialogBtnStyle::Standard,
-                    has_output,
-                )
-                .clicked()
-                {
-                    ctx.copy_text(state.history.join("\n"));
-                }
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::Delete),
-                    txt.console_clear,
-                    DialogBtnStyle::Standard,
-                    has_output,
-                )
-                .clicked()
-                {
-                    state.history.clear();
-                }
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::TerminalSsh),
-                    txt.act_open_ssh_terminal,
-                    DialogBtnStyle::Standard,
-                    can_open_ssh,
-                )
-                .clicked()
-                {
-                    action = ConsoleDialogAction::OpenSshTerminal;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::dialog_button(ui, None, txt.btn_close, DialogBtnStyle::Standard, true)
-                        .clicked()
-                    {
-                        close_requested = true;
-                    }
-                });
-            });
-        });
-
-    state.open = open && !close_requested;
-    action
+    work
 }
 
 pub struct TransferOptionsDialogState {
     pub open: bool,
+    /// Changes the settings of the transfer that is being confirmed, not the default ones.
+    pub for_transfer: bool,
     pub speed_kb_input: String,
     pub mask_input: String,
     pub text_mask_input: String,
     pub upload_chmod_input: String,
     pub resume_kb_input: String,
+    /// The settings are changed while they are edited, so this is what Cancel goes back to.
+    before: Option<TransferOptions>,
 }
 
 impl Default for TransferOptionsDialogState {
     fn default() -> Self {
         Self {
             open: false,
+            for_transfer: false,
             speed_kb_input: String::new(),
             mask_input: String::new(),
             text_mask_input: String::new(),
             upload_chmod_input: String::new(),
             resume_kb_input: "100".to_string(),
+            before: None,
         }
     }
 }
 
+impl TransferOptionsDialogState {
+    pub fn open_for(&mut self, opts: &TransferOptions, for_transfer: bool) {
+        self.load(opts);
+        // Asked for again, it is still the same dialog with its changes.
+        if !self.open || self.for_transfer != for_transfer {
+            self.before = Some(opts.clone());
+        }
+        self.for_transfer = for_transfer;
+        self.open = true;
+    }
+
+    /// The default settings were changed elsewhere, which this dialog must not take back.
+    pub fn defaults_changed(&mut self, opts: &TransferOptions) {
+        if self.open && !self.for_transfer {
+            self.load(opts);
+            self.before = Some(opts.clone());
+        }
+    }
+
+    /// What Cancel takes the default settings back to.
+    pub fn taken_back_to(&self) -> Option<TransferOptions> {
+        self.before.clone().filter(|_| self.open && !self.for_transfer)
+    }
+
+    /// Changes of another dialog were taken back. `before` is what [`Self::taken_back_to`] was when
+    /// that one was opened.
+    pub fn defaults_restored(&mut self, opts: &TransferOptions, before: Option<TransferOptions>) {
+        self.defaults_changed(opts);
+        if self.open && !self.for_transfer && before.is_some() {
+            self.before = before;
+        }
+    }
+
+    /// Fills in the texts that are edited, so that the dialog shows what is in effect.
+    fn load(&mut self, opts: &TransferOptions) {
+        self.speed_kb_input = opts
+            .speed_limit_bps
+            .map_or(0, |bps| bps.div_ceil(1024))
+            .to_string();
+        self.mask_input = opts.mask.raw.clone();
+        self.text_mask_input = opts.text_mask.raw.clone();
+        self.upload_chmod_input = opts
+            .upload_chmod
+            .map(|mode| format!("{mode:04o}"))
+            .unwrap_or_default();
+        self.resume_kb_input = match opts.resume {
+            ResumeSupport::Smart(bytes) => (bytes / 1024).to_string(),
+            _ => "100".to_string(),
+        };
+    }
+}
+
+/// Returns whether the settings were confirmed. They are changed at once, and Cancel takes that back.
 pub fn show_transfer_options_dialog(
     ctx: &egui::Context,
     state: &mut TransferOptionsDialogState,
     opts: &mut TransferOptions,
     txt: &UiText,
-) {
+) -> bool {
     if !state.open {
-        return;
+        return false;
     }
 
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_transfer_options_dialog_v2");
 
     egui::Window::new(txt.xfer_title)
         .id(egui::Id::new("winscp_transfer_options_dialog_v2"))
@@ -8202,17 +8792,18 @@ pub fn show_transfer_options_dialog(
                 .max_height(460.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    if state.for_transfer {
+                        info_callout(ui, txt.xfer_this_transfer);
+                        ui.add_space(4.0);
+                    }
                     white_box(ui, |ui| {
                         ui.set_min_width(ui.available_width().max(570.0));
 
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(txt.xfer_presets).strong());
                             if ui.small_button(txt.preset_default).clicked() {
-                                opts.mode = TransferMode::Binary;
-                                opts.resume = ResumeSupport::Smart(100 * 1024);
-                                state.resume_kb_input = "100".to_string();
-                                opts.overwrite = OverwritePolicy::Overwrite;
-                                opts.preserve_timestamp = true;
+                                *opts = TransferOptions::default();
+                                state.load(opts);
                             }
                             if ui.small_button(txt.preset_text).clicked() {
                                 opts.mode = TransferMode::Ascii;
@@ -8360,13 +8951,7 @@ pub fn show_transfer_options_dialog(
                                 });
                                 ui.end_row();
 
-                                let case_label = |m: FilenameCaseMode| match m {
-                                    FilenameCaseMode::Unchanged => txt.xfer_case_unchanged,
-                                    FilenameCaseMode::Lower => txt.xfer_case_lower,
-                                    FilenameCaseMode::Upper => txt.xfer_case_upper,
-                                    FilenameCaseMode::FirstUpper => txt.xfer_case_first,
-                                    FilenameCaseMode::Lower83 => txt.xfer_case_83,
-                                };
+                                let case_label = |m| filename_case_label(m, txt);
                                 ui.add(egui::Label::new(txt.xfer_case_label).wrap());
                                 egui::ComboBox::from_id_salt("xfer_case_mode_combo")
                                     .width(200.0)
@@ -8455,7 +9040,15 @@ pub fn show_transfer_options_dialog(
             });
         });
 
-    state.open = open && !close_requested;
+    let is_confirmed = close_requested || keys.confirms(ctx);
+    let is_cancelled = !is_confirmed && (keys.escape || !open);
+    if is_cancelled {
+        if let Some(before) = state.before.take() {
+            *opts = before;
+        }
+    }
+    state.open = !is_confirmed && !is_cancelled;
+    is_confirmed
 }
 
 // ── New Classic WinSCP Business Dialogs ──────────────────────────────────
@@ -8466,6 +9059,7 @@ pub struct SelectMaskDialogState {
     pub is_select: bool,
     pub mask: String,
     pub include_dirs: bool,
+    pub just_opened: bool,
 }
 
 pub fn show_select_mask_dialog(
@@ -8480,6 +9074,7 @@ pub fn show_select_mask_dialog(
     let mut result: Option<(String, bool, bool)> = None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_select_mask_dialog_v1");
     let title = if state.is_select {
         txt.select_mask_title_add
     } else {
@@ -8498,7 +9093,7 @@ pub fn show_select_mask_dialog(
         .show(ctx, |ui| {
             dialog_header(ui, IconKind::SelectMask, title, None);
 
-            let mut enter_pressed = false;
+            let mut enter_pressed = keys.enter;
             white_box(ui, |ui| {
                 ui.set_min_width(390.0);
                 ui.label(RichText::new(txt.select_mask_label).strong());
@@ -8506,8 +9101,10 @@ pub fn show_select_mask_dialog(
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.mask).desired_width(f32::INFINITY),
                 );
-                enter_pressed =
-                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                enter_pressed |= resp.lost_focus() && keys.enter_in_text;
+                if std::mem::take(&mut state.just_opened) {
+                    start_typing_in(ui, &resp, &state.mask);
+                }
 
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
@@ -8550,12 +9147,29 @@ pub fn show_select_mask_dialog(
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
     result
 }
 
+/// What the user has to decide before something of the custom commands gets lost.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CommandsQuestion {
+    Delete {
+        id: Uuid,
+        name: String,
+    },
+    Reset,
+    /// The fields have changes. This command is wanted there, or an empty form.
+    Leave(Option<Uuid>),
+    /// The fields have changes, and this command is to be run.
+    Run(Uuid),
+}
+
 pub struct CustomCommandsDialogState {
     pub open: bool,
+    /// The commands have to be saved.
+    pub changed: bool,
     pub selected_id: Option<Uuid>,
     pub edit_name: String,
     pub edit_command: String,
@@ -8563,21 +9177,255 @@ pub struct CustomCommandsDialogState {
     pub edit_remote: bool,
     pub edit_apply_to_dirs: bool,
     pub edit_show_results: bool,
+    /// Why the command that is being edited was not saved.
+    pub error: Option<String>,
+    /// The command that the fields had when they were filled. The rest was typed.
+    shown: CustomCommand,
+    question: Option<CommandsQuestion>,
+}
+
+/// What the fields have for a command that is to be added.
+fn new_command() -> CustomCommand {
+    CustomCommand {
+        id: Uuid::nil(),
+        name: String::new(),
+        command: String::new(),
+        shortcut: String::new(),
+        remote: true,
+        // As in the original: whoever wants a new command to touch directories says so.
+        apply_to_dirs: false,
+        show_results: true,
+    }
+}
+
+/// What is wrong with a custom command.
+pub(crate) fn custom_command_error_text(error: &CustomCommandError, txt: &UiText) -> String {
+    match error {
+        CustomCommandError::Unsupported(pattern) => {
+            format!("{} '{pattern}' {}", txt.cc_err_pattern, txt.cc_err_unsupported)
+        }
+        CustomCommandError::Unterminated(pattern) => {
+            format!("{} '{pattern}' {}", txt.cc_err_pattern, txt.cc_err_unterminated)
+        }
+        CustomCommandError::QuotedList => txt.cc_err_quoted_list.to_string(),
+        CustomCommandError::Misplaced => txt.cc_err_misplaced.to_string(),
+        CustomCommandError::InnerShell(name) => {
+            format!("{} '{name}' {}", txt.cc_err_name, txt.cc_err_inner_shell)
+        }
+        CustomCommandError::NoFiles => txt.cc_needs_files.to_string(),
+    }
 }
 
 impl Default for CustomCommandsDialogState {
     fn default() -> Self {
+        let shown = new_command();
         Self {
             open: false,
+            changed: false,
             selected_id: None,
             edit_name: String::new(),
             edit_command: String::new(),
             edit_shortcut: String::new(),
-            edit_remote: true,
-            edit_apply_to_dirs: true,
-            edit_show_results: true,
+            edit_remote: shown.remote,
+            edit_apply_to_dirs: shown.apply_to_dirs,
+            edit_show_results: shown.show_results,
+            error: None,
+            shown,
+            question: None,
         }
     }
+}
+
+impl CustomCommandsDialogState {
+    /// The command as it is in the fields. A new one has no id yet.
+    fn typed(&self) -> CustomCommand {
+        CustomCommand {
+            id: self.selected_id.unwrap_or_default(),
+            name: self.edit_name.trim().to_string(),
+            command: self.edit_command.trim().to_string(),
+            shortcut: self.edit_shortcut.trim().to_string(),
+            remote: self.edit_remote,
+            apply_to_dirs: self.edit_apply_to_dirs,
+            show_results: self.edit_show_results,
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        !self.edit_name.trim().is_empty() && !self.edit_command.trim().is_empty()
+    }
+
+    /// Fills the fields with a stored command, or empties them for a new one.
+    fn show(&mut self, wanted: Option<Uuid>, store: &CustomCommandStore) {
+        let stored = store.list().iter().find(|cmd| Some(cmd.id) == wanted);
+        self.selected_id = stored.map(|cmd| cmd.id);
+        let cmd = stored.cloned().unwrap_or_else(new_command);
+        self.edit_name = cmd.name;
+        self.edit_command = cmd.command;
+        self.edit_shortcut = cmd.shortcut;
+        self.edit_remote = cmd.remote;
+        self.edit_apply_to_dirs = cmd.apply_to_dirs;
+        self.edit_show_results = cmd.show_results;
+        self.error = None;
+        self.shown = self.typed();
+    }
+
+    /// Like [`Self::show`], but asks first if changes in the fields would get lost.
+    fn go_to(&mut self, wanted: Option<Uuid>, store: &CustomCommandStore) {
+        if self.typed() == self.shown {
+            self.show(wanted, store);
+        } else if wanted.is_none() || wanted != self.selected_id {
+            self.question = Some(CommandsQuestion::Leave(wanted));
+        }
+    }
+
+    /// Returns the stored command if it can be run at once. Asks first if the fields have changes.
+    fn run(&mut self, cmd: &CustomCommand) -> Option<CustomCommand> {
+        if self.typed() == self.shown {
+            return Some(cmd.clone());
+        }
+        self.question = Some(CommandsQuestion::Run(cmd.id));
+        None
+    }
+
+    /// Returns whether the store has the command of the fields. Otherwise `error` tells why.
+    fn save_typed(&mut self, store: &mut CustomCommandStore, txt: &UiText) -> bool {
+        let mut cmd = self.typed();
+        // Otherwise it would be found out only when the command is needed.
+        if let Err(e) = rscp_core::validate_custom_command(&cmd.command, cmd.remote) {
+            self.error = Some(custom_command_error_text(&e, txt));
+            return false;
+        }
+        if cmd.id.is_nil() {
+            cmd.id = Uuid::new_v4();
+        }
+        let id = cmd.id;
+        store.upsert(cmd);
+        self.changed = true;
+        self.show(Some(id), store);
+        true
+    }
+}
+
+/// Asks before commands or changes of one get lost, and does what was chosen. Returns the command
+/// that is to be run after that.
+fn show_commands_question(
+    ctx: &egui::Context,
+    state: &mut CustomCommandsDialogState,
+    store: &mut CustomCommandStore,
+    txt: &UiText,
+) -> Option<CustomCommand> {
+    let question = state.question.clone()?;
+    if is_on_top(ctx, "winscp_custom_commands_dialog_v1") {
+        // That one waits for the answer.
+        let window = egui::Id::new("winscp_confirm_commands_v1");
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window));
+    }
+
+    let mut open = true;
+    let mut cancel = false;
+    let mut go_on = false;
+    let mut save = false;
+    let keys = question_keys(ctx, "winscp_confirm_commands_v1", &question);
+    egui::Window::new(txt.cc_title)
+        .id(egui::Id::new("winscp_confirm_commands_v1"))
+        .open(&mut open)
+        .default_pos(centered_window_pos(ctx, 440.0, 160.0))
+        .default_width(440.0)
+        .min_width(440.0)
+        .max_width(440.0)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            let (title, text) = match &question {
+                CommandsQuestion::Delete { name, .. } => (txt.cc_ask_delete, name.as_str()),
+                CommandsQuestion::Reset => (txt.cc_reset, txt.cc_ask_reset),
+                CommandsQuestion::Leave(_) | CommandsQuestion::Run(_) => {
+                    (txt.cc_ask_leave, state.edit_name.trim())
+                }
+            };
+            dialog_header(ui, IconKind::Warning, title, (!text.is_empty()).then_some(text));
+            dialog_footer(ui, |ui| {
+                if icons::dialog_button(ui, None, txt.btn_cancel, DialogBtnStyle::Standard, true)
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                match &question {
+                    CommandsQuestion::Delete { .. } => {
+                        let delete = icons::dialog_button(
+                            ui,
+                            Some(IconKind::Delete),
+                            txt.btn_delete,
+                            DialogBtnStyle::Danger,
+                            true,
+                        );
+                        go_on = delete.clicked() || keys.enter;
+                    }
+                    // Enter does not give up all the commands.
+                    CommandsQuestion::Reset => {
+                        go_on = icons::dialog_button(
+                            ui,
+                            Some(IconKind::Refresh),
+                            txt.cc_reset,
+                            DialogBtnStyle::Danger,
+                            true,
+                        )
+                        .clicked();
+                    }
+                    CommandsQuestion::Leave(_) | CommandsQuestion::Run(_) => {
+                        go_on = icons::dialog_button(
+                            ui,
+                            None,
+                            txt.btn_dont_save,
+                            DialogBtnStyle::Standard,
+                            true,
+                        )
+                        .clicked();
+                        let can_save = state.can_save();
+                        let button = icons::dialog_button(
+                            ui,
+                            Some(IconKind::Save),
+                            txt.btn_save,
+                            DialogBtnStyle::Primary,
+                            can_save,
+                        );
+                        save = button.clicked() || (can_save && keys.enter);
+                    }
+                }
+            });
+        });
+
+    if cancel || !open || keys.escape {
+        state.question = None;
+        return None;
+    }
+    if !go_on && !save {
+        return None;
+    }
+    state.question = None;
+    match question {
+        CommandsQuestion::Delete { id, .. } => {
+            state.changed |= store.remove(id);
+            state.show(None, store);
+        }
+        CommandsQuestion::Reset => {
+            store.reset_defaults();
+            state.changed = true;
+            state.show(None, store);
+        }
+        CommandsQuestion::Leave(wanted) => {
+            if !save || state.save_typed(store, txt) {
+                state.show(wanted, store);
+            }
+        }
+        CommandsQuestion::Run(id) => {
+            if !save || state.save_typed(store, txt) {
+                state.show(Some(id), store);
+                return store.list().iter().find(|cmd| cmd.id == id).cloned();
+            }
+        }
+    }
+    None
 }
 
 pub fn show_custom_commands_dialog(
@@ -8588,22 +9436,29 @@ pub fn show_custom_commands_dialog(
     txt: &UiText,
 ) -> Option<CustomCommand> {
     if !state.open {
+        state.question = None;
         return None;
     }
 
     let mut execute_cmd: Option<CustomCommand> = None;
     let mut open = state.open;
+    let mut always_open = true;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_custom_commands_dialog_v1");
+    let is_asking = state.question.is_some();
 
     egui::Window::new(txt.cc_title)
         .id(egui::Id::new("winscp_custom_commands_dialog_v1"))
-        .open(&mut open)
+        .open(if is_asking { &mut always_open } else { &mut open })
         .default_pos(centered_window_pos(ctx, 700.0, 540.0))
         .default_size([700.0, 540.0])
         .min_size([650.0, 490.0])
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
+            if is_asking {
+                ui.disable();
+            }
             dialog_header(ui, IconKind::CustomCmd, txt.cc_title, None);
 
             let commands: Vec<CustomCommand> = store.list().to_vec();
@@ -8639,17 +9494,10 @@ pub fn show_custom_commands_dialog(
                                 row_w,
                             );
                             if resp.clicked() {
-                                state.selected_id = Some(cmd.id);
-                                state.edit_name = cmd.name.clone();
-                                state.edit_command = cmd.command.clone();
-                                state.edit_shortcut = cmd.shortcut.clone();
-                                state.edit_remote = cmd.remote;
-                                state.edit_apply_to_dirs = cmd.apply_to_dirs;
-                                state.edit_show_results = cmd.show_results;
+                                state.go_to(Some(cmd.id), store);
                             }
                             if resp.double_clicked() && (connected || !cmd.remote) {
-                                execute_cmd = Some(cmd.clone());
-                                close_requested = true;
+                                execute_cmd = state.run(cmd);
                             }
                         }
                     });
@@ -8670,9 +9518,7 @@ pub fn show_custom_commands_dialog(
                 .clicked()
                 {
                     if let Some(id) = state.selected_id {
-                        if store.move_up(id) {
-                            let _ = store.save();
-                        }
+                        state.changed |= store.move_up(id);
                     }
                 }
                 if icons::dialog_button(
@@ -8685,9 +9531,7 @@ pub fn show_custom_commands_dialog(
                 .clicked()
                 {
                     if let Some(id) = state.selected_id {
-                        if store.move_down(id) {
-                            let _ = store.save();
-                        }
+                        state.changed |= store.move_down(id);
                     }
                 }
             });
@@ -8708,11 +9552,14 @@ pub fn show_custom_commands_dialog(
                         ui.end_row();
 
                         ui.label(RichText::new(txt.cc_command).strong());
-                        ui.add(
+                        let resp = ui.add(
                             TextEdit::singleline(&mut state.edit_command)
                                 .code_editor()
                                 .desired_width(field_w),
                         );
+                        if resp.changed() {
+                            state.error = None;
+                        }
                         ui.end_row();
 
                         ui.label(RichText::new(txt.cc_shortcut).strong());
@@ -8727,8 +9574,11 @@ pub fn show_custom_commands_dialog(
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
-                    ui.radio_value(&mut state.edit_remote, true, txt.cc_remote_cmd);
-                    ui.radio_value(&mut state.edit_remote, false, txt.cc_local_cmd);
+                    let remote = ui.radio_value(&mut state.edit_remote, true, txt.cc_remote_cmd);
+                    let local = ui.radio_value(&mut state.edit_remote, false, txt.cc_local_cmd);
+                    if remote.changed() || local.changed() {
+                        state.error = None;
+                    }
                 });
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
@@ -8739,68 +9589,54 @@ pub fn show_custom_commands_dialog(
 
                 ui.add_space(5.0);
                 info_callout(ui, txt.cc_patterns_hint);
+                if let Some(error) = &state.error {
+                    ui.add_space(4.0);
+                    let text = RichText::new(error).color(ui.visuals().error_fg_color);
+                    ui.add(egui::Label::new(text).wrap());
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if icons::dialog_button(
+                    let can_save = state.can_save();
+                    let add = icons::dialog_button(
                         ui,
                         Some(IconKind::NewFile),
                         txt.cc_new,
                         DialogBtnStyle::Standard,
                         true,
                     )
-                    .clicked()
-                    {
-                        state.selected_id = None;
-                        state.edit_name.clear();
-                        state.edit_command.clear();
-                        state.edit_shortcut.clear();
-                        state.edit_remote = true;
-                        state.edit_apply_to_dirs = true;
-                        state.edit_show_results = true;
+                    .clicked();
+                    // What was typed for a new command is that command.
+                    let adds_typed = add && state.selected_id.is_none() && can_save;
+                    if add && !adds_typed {
+                        state.go_to(None, store);
                     }
-                    let can_save = !state.edit_name.trim().is_empty()
-                        && !state.edit_command.trim().is_empty();
-                    if icons::dialog_button(
+                    let save = icons::dialog_button(
                         ui,
                         Some(IconKind::Save),
                         txt.btn_save,
                         DialogBtnStyle::Standard,
                         can_save,
                     )
-                    .clicked()
-                    {
-                        let id = state.selected_id.unwrap_or_else(Uuid::new_v4);
-                        let cmd = CustomCommand {
-                            id,
-                            name: state.edit_name.trim().to_string(),
-                            command: state.edit_command.trim().to_string(),
-                            shortcut: state.edit_shortcut.trim().to_string(),
-                            remote: state.edit_remote,
-                            apply_to_dirs: state.edit_apply_to_dirs,
-                            show_results: state.edit_show_results,
-                        };
-                        store.upsert(cmd);
-                        let _ = store.save();
-                        state.selected_id = Some(id);
+                    .clicked();
+                    if save || adds_typed {
+                        state.save_typed(store, txt);
                     }
                     if icons::dialog_button(
                         ui,
                         Some(IconKind::Delete),
                         txt.btn_delete,
                         DialogBtnStyle::Danger,
-                        state.selected_id.is_some(),
+                        selected_pos.is_some(),
                     )
                     .clicked()
                     {
-                        if let Some(id) = state.selected_id.take() {
-                            store.remove(id);
-                            let _ = store.save();
-                            state.edit_name.clear();
-                            state.edit_command.clear();
-                            state.edit_shortcut.clear();
-                        }
+                        let selected = selected_pos.map(|pos| &commands[pos]);
+                        state.question = selected.map(|cmd| CommandsQuestion::Delete {
+                            id: cmd.id,
+                            name: cmd.name.clone(),
+                        });
                     }
                     if icons::dialog_button(
                         ui,
@@ -8811,15 +9647,7 @@ pub fn show_custom_commands_dialog(
                     )
                     .clicked()
                     {
-                        store.reset_defaults();
-                        let _ = store.save();
-                        state.selected_id = None;
-                        state.edit_name.clear();
-                        state.edit_command.clear();
-                        state.edit_shortcut.clear();
-                        state.edit_remote = true;
-                        state.edit_apply_to_dirs = true;
-                        state.edit_show_results = true;
+                        state.question = Some(CommandsQuestion::Reset);
                     }
                 });
             });
@@ -8846,36 +9674,45 @@ pub fn show_custom_commands_dialog(
                 )
                 .clicked()
                 {
-                    if let Some(cmd) = selected_cmd {
-                        execute_cmd = Some(cmd);
-                        close_requested = true;
-                    }
+                    execute_cmd = selected_cmd.and_then(|cmd| state.run(&cmd));
                 }
             });
         });
 
-    state.open = open && !close_requested;
+    close_requested |= keys.escape && !is_asking;
+    if let Some(cmd) = show_commands_question(ctx, state, store, txt) {
+        // It may have become one for the server with the changes.
+        execute_cmd = Some(cmd).filter(|cmd| connected || !cmd.remote);
+    }
+    state.open = open && !close_requested && execute_cmd.is_none();
     execute_cmd
 }
 
 #[derive(Default)]
 pub struct CustomCmdPromptState {
     pub open: bool,
+    pub just_opened: bool,
     pub command_name: String,
     pub template: String,
-    pub remote_dir: String,
+    /// Directory of the panel when the command was chosen.
+    pub dir: String,
     pub selected_names: Vec<String>,
+    /// Selected directories that the command is not meant for.
+    pub left_out: Vec<String>,
+    /// How many items were selected but not shown by the panel. They are left out as well.
+    pub hidden: usize,
     pub prompts: Vec<CustomCommandPrompt>,
     pub answers: Vec<String>,
 }
 
+/// Returns whether the user has given the answers.
 pub fn show_custom_cmd_prompt_dialog(
     ctx: &egui::Context,
     state: &mut CustomCmdPromptState,
     txt: &UiText,
-) -> Option<String> {
+) -> bool {
     if !state.open {
-        return None;
+        return false;
     }
 
     if state.answers.len() < state.prompts.len() {
@@ -8884,9 +9721,10 @@ pub fn show_custom_cmd_prompt_dialog(
         }
     }
 
-    let mut expanded_result: Option<String> = None;
+    let mut confirmed = false;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_custom_cmd_prompt_dialog_v1");
 
     egui::Window::new(txt.cc_prompt_title)
         .id(egui::Id::new("winscp_custom_cmd_prompt_dialog_v1"))
@@ -8901,7 +9739,7 @@ pub fn show_custom_cmd_prompt_dialog(
             let sub = (!state.command_name.is_empty()).then_some(state.command_name.as_str());
             dialog_header(ui, IconKind::CustomCmd, txt.cc_prompt_title, sub);
 
-            let mut enter_pressed = false;
+            let mut enter_pressed = keys.enter;
             white_box(ui, |ui| {
                 ui.set_min_width(420.0);
                 egui::Grid::new("custom_cmd_prompt_grid")
@@ -8915,8 +9753,11 @@ pub fn show_custom_cmd_prompt_dialog(
                                     .hint_text(&p.default_value)
                                     .desired_width(260.0),
                             );
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if resp.lost_focus() && keys.enter_in_text {
                                 enter_pressed = true;
+                            }
+                            if std::mem::take(&mut state.just_opened) {
+                                start_typing_in(ui, &resp, &state.answers[idx]);
                             }
                             ui.end_row();
                         }
@@ -8939,19 +9780,15 @@ pub fn show_custom_cmd_prompt_dialog(
                 .clicked()
                     || enter_pressed
                 {
-                    expanded_result = Some(expand_custom_command(
-                        &state.template,
-                        &state.remote_dir,
-                        &state.selected_names,
-                        &state.answers,
-                    ));
+                    confirmed = true;
                     close_requested = true;
                 }
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
-    expanded_result
+    confirmed
 }
 
 pub struct ServerInfoDialogState {
@@ -8993,6 +9830,7 @@ pub fn show_server_info_dialog(
 
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_server_info_dialog_v1");
 
     let caps_list: [(FsCapabilities, &str); 10] = [
         (
@@ -9122,6 +9960,7 @@ pub fn show_server_info_dialog(
             });
         });
 
+    close_requested |= keys.enter || keys.escape;
     state.open = open && !close_requested;
 }
 
@@ -9162,6 +10001,7 @@ pub fn show_cleanup_dialog(
     let mut request: Option<CleanupRequest> = None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_cleanup_dialog_v1");
 
     egui::Window::new(txt.cleanup_title)
         .id(egui::Id::new("winscp_cleanup_dialog_v1"))
@@ -9199,6 +10039,7 @@ pub fn show_cleanup_dialog(
                     any_checked,
                 )
                 .clicked()
+                    || (any_checked && keys.enter)
                 {
                     request = Some(CleanupRequest {
                         clear_known_hosts: state.clear_known_hosts,
@@ -9210,6 +10051,7 @@ pub fn show_cleanup_dialog(
             });
         });
 
+    close_requested |= keys.escape;
     state.open = open && !close_requested;
     request
 }
@@ -9219,10 +10061,12 @@ mod tests {
     use super::*;
     use rscp_storage::WorkspaceTabEntry;
 
-    /// Empty store on a file of its own; the caller removes the file.
-    fn temp_store() -> SiteStore {
-        let name = format!("rustscp_login_form_{}.json", Uuid::new_v4());
-        SiteStore::load(std::env::temp_dir().join(name)).unwrap()
+    /// Empty store on a file in a directory of its own.
+    fn temp_store() -> (tempfile::TempDir, SiteStore) {
+        crate::isolate_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let store = SiteStore::load(dir.path().join("sites.json")).unwrap();
+        (dir, store)
     }
 
     fn add_site(store: &mut SiteStore, vault: &Vault, name: &str, auth: AuthMethod) -> SiteEntry {
@@ -9275,36 +10119,41 @@ mod tests {
     #[test]
     fn login_form_keeps_secrets_it_cannot_decrypt() {
         let txt = UiText::for_lang(Lang::En);
-        let vault = Vault::from_master_password("master");
-        let locked = Vault::new_locked();
-        let mut store = temp_store();
+        let mut vault = Vault::from_master_password("key of the computer");
+        let (_dir, mut store) = temp_store();
         let key = AuthMethod::PrivateKey {
             path: "C:/keys/id".into(),
             passphrase: Some("key-secret".into()),
         };
-        let site = add_site(&mut store, &vault, "Web", key);
+        add_site(&mut store, &vault, "Web", key);
+        store.change_master_password(&mut vault, "", "master").unwrap();
+        let mut locked = store.initial_vault();
+        assert!(!locked.is_unlocked());
 
         let mut form = LoginFormState::new_open();
-        form.load_site(&site, &locked);
+        form.load_site(&store.list()[0].clone(), &locked);
         assert_eq!(form.private_key_path, "C:/keys/id");
-        assert!(form.config_to_open(&locked, txt).is_none());
-        assert!(form.status_is_error);
+        run_login_task(LoginTask::Connect, &mut form, &mut store, &mut locked, txt);
+        assert_eq!(form.vault_request.take(), Some((VaultReason::Locked, LoginTask::Connect)));
+        assert!(form.open);
 
-        // Rename and move through the form.
+        // Renaming, moving and copying need no secret, so nothing is asked.
+        let save = LoginTask::Save;
         form.name = "Renamed".into();
         form.folder = "Other".into();
-        save_form_site(&mut form, &mut store, &locked, txt);
+        assert!(save_form_site(&mut form, &mut store, &mut locked, &save, txt));
         assert!(!form.status_is_error, "{:?}", form.status_msg);
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.list()[0].folder, "Other");
-        assert_secrets(&store, "Renamed", &vault, "key-secret");
-
-        // Save as / clone.
-        form.selected_site_id = None;
-        form.name = "Copy".into();
-        save_form_site(&mut form, &mut store, &locked, txt);
-        assert_eq!(store.list().len(), 2);
-        assert_secrets(&store, "Copy", &vault, "key-secret");
+        let save_as = LoginTask::SaveAs("Copy".into());
+        run_login_task(save_as, &mut form, &mut store, &mut locked, txt);
+        let id = store.list()[0].id;
+        duplicate_site(&mut form, &mut store, &mut locked, id, txt);
+        assert!(form.vault_request.is_none() && !form.status_is_error);
+        assert_eq!(store.list().len(), 3);
+        for name in ["Renamed", "Copy", "Renamed (Copy)"] {
+            assert_secrets(&store, name, &vault, "key-secret");
+        }
 
         // Unlocking fills in the secrets and keeps unsaved edits.
         form.note = "unsaved".into();
@@ -9312,27 +10161,29 @@ mod tests {
         assert_eq!(form.passphrase, "key-secret");
         assert_eq!(form.note, "unsaved");
         assert!(form.locked_secrets.is_empty());
-        assert!(form.config_to_open(&vault, txt).is_some());
-
-        let _ = std::fs::remove_file(store.path());
+        assert!(form.config_to_open(&mut store, &mut vault, &LoginTask::Connect, txt).is_some());
     }
 
     #[test]
     fn login_form_retyped_password_replaces_only_the_locked_one() {
         let txt = UiText::for_lang(Lang::En);
         let old = Vault::from_master_password("old");
-        let new = Vault::from_master_password("new");
-        let mut store = temp_store();
+        let mut new = Vault::from_master_password("new");
+        let (_dir, mut store) = temp_store();
         let site = add_site(&mut store, &old, "Web", AuthMethod::Password("old-pw".into()));
 
         let mut form = LoginFormState::new_open();
         form.load_site(&site, &new);
+        // The vault is open, so the Master Password would not help.
+        run_login_task(LoginTask::Connect, &mut form, &mut store, &mut new, txt);
+        assert_eq!(form.vault_request.take(), Some((VaultReason::OtherKey, LoginTask::Connect)));
+
         // Without a user name an empty password must not turn into an anonymous login.
         form.username.clear();
         assert!(matches!(form.build_config().auth, AuthMethod::Password(_)));
 
         form.password = "new-pw".into();
-        save_form_site(&mut form, &mut store, &new, txt);
+        assert!(save_form_site(&mut form, &mut store, &mut new, &LoginTask::Save, txt));
         let saved = store.list()[0].clone();
         assert_eq!(new.decrypt(&saved.encrypted_password.unwrap()).unwrap(), "new-pw");
         assert!(old.decrypt(&saved.encrypted_proxy_password.unwrap()).is_ok());
@@ -9342,15 +10193,13 @@ mod tests {
 
         form.reset_new_site();
         assert!(form.locked_secrets.is_empty());
-        let _ = std::fs::remove_file(store.path());
     }
 
     #[test]
     fn opening_several_sites_leaves_out_the_locked_ones() {
-        let txt = UiText::for_lang(Lang::En);
         let vault = Vault::from_master_password("master");
         let locked = Vault::new_locked();
-        let mut store = temp_store();
+        let (_dir, mut store) = temp_store();
         let site = add_site(&mut store, &vault, "Web", AuthMethod::Password("pw".into()));
         let open_cfg = SessionConfig {
             name: "Agent".into(),
@@ -9363,15 +10212,13 @@ mod tests {
             .upsert(SiteEntry::from_config(&open_cfg, "Prod", &locked).unwrap())
             .unwrap();
 
-        let mut form = LoginFormState::new_open();
-        let sites = store.list().to_vec();
-        let ready = site_configs_to_open(&sites, &mut form, &locked, txt);
+        let (ready, unreadable) = site_configs_to_open(store.list(), &locked);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].1.name, "Agent");
-        assert!(form.status_is_error);
-        assert!(form.status_msg.as_deref().unwrap().contains("Web"));
+        assert_eq!(unreadable, ["Web"]);
 
         let tab = |site_id: Option<Uuid>, name: &str| WorkspaceTabEntry {
+            needs_route: false,
             site_id,
             site_name: name.into(),
             session_url: Some("sftp://deploy@web.local/".into()),
@@ -9388,6 +10235,59 @@ mod tests {
         assert_eq!(take_locked_workspace_tabs(&mut ws, &store, &locked), ["Web"]);
         assert_eq!(ws.tabs.len(), 2);
         assert!(take_locked_workspace_tabs(&mut ws, &store, &vault).is_empty());
+    }
+
+    #[test]
+    fn editing_a_site_keeps_what_another_window_changes_in_it() {
+        let txt = UiText::for_lang(Lang::En);
+        let mut vault = Vault::from_master_password("key");
+        let (_dir, mut here) = temp_store();
+        let password = |pw: &str| SessionConfig {
+            name: "Web".into(),
+            host: "web.local".into(),
+            username: "deploy".into(),
+            auth: AuthMethod::Password(pw.into()),
+            ..Default::default()
+        };
+        let site = SiteEntry::from_config(&password("first"), "", &vault).unwrap();
+        here.upsert(site.clone()).unwrap();
+        here.save().unwrap();
+        let mut there = SiteStore::load(here.path()).unwrap();
+        let mut change_there = |pw: &str, bookmark: &str| {
+            there.reload().unwrap();
+            let blob = vault.encrypt(pw).unwrap();
+            let entry = SiteEntry {
+                encrypted_password: Some(blob),
+                ..there.list()[0].clone()
+            };
+            there.upsert(entry).unwrap();
+            there.add_bookmark(site.id, bookmark.into());
+            there.save().unwrap();
+        };
+        let mut form = LoginFormState::new_open();
+        form.load_site(&site, &vault);
+        form.editing_saved_site = true;
+        form.note = "typed here".into();
+        change_there("second", "/a");
+        // While the form is being edited, its content stays.
+        here.reload().unwrap();
+        form.follow_store(&here, &vault);
+        assert_eq!((form.note.as_str(), form.password.as_str()), ("typed here", "first"));
+        change_there("third", "/b");
+
+        assert!(save_form_site(&mut form, &mut here, &mut vault, &LoginTask::Save, txt));
+        let saved = SiteStore::load(here.path()).unwrap().list()[0].clone();
+        assert_eq!(saved.note, "typed here");
+        assert_eq!(saved.bookmarks, ["/a", "/b"]);
+        let blob = saved.encrypted_password.unwrap();
+        assert_eq!(vault.decrypt(&blob).unwrap(), "third", "the password of the other window");
+        form.follow_store(&here, &vault);
+        assert_eq!((form.note.as_str(), form.password.as_str()), ("typed here", "third"));
+
+        // Settings of a site that was deleted meanwhile can be saved as a new one.
+        here.remove_by_id(site.id);
+        form.follow_store(&here, &vault);
+        assert!(form.selected_site_id.is_none() && form.password == "third");
     }
 
     #[test]
@@ -9412,5 +10312,946 @@ mod tests {
         let built = form.build_config();
         assert_eq!(built.s3_region, None);
         assert_eq!(built.aws_profile.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn defaults_without_a_user_name_leave_the_login_fields_open() {
+        let vault = Vault::from_master_password("key");
+        let (_dir, mut store) = temp_store();
+        // What older versions have stored for the same.
+        let anonymous = SessionConfig {
+            name: "Old".into(),
+            auth: AuthMethod::Anonymous,
+            ..Default::default()
+        };
+        for defaults in [LoginFormState::new_open().template_config(), anonymous.clone()] {
+            store.set_default_site_template(Some(defaults));
+            let mut form = LoginFormState::new_open();
+            form.reset_new_site_with_store(&store);
+            assert!(!form.is_anonymous() && !form.has_unsaved_edit());
+            form.username = "me".into();
+            form.password = "pw".into();
+            let cfg = form.build_config();
+            assert_eq!(cfg.username, "me");
+            assert!(matches!(cfg.auth, AuthMethod::Password(pw) if pw == "pw"));
+        }
+
+        let mut form = LoginFormState::new_open();
+        form.load_site(&SiteEntry::from_config(&anonymous, "", &vault).unwrap(), &vault);
+        assert!(!form.is_anonymous());
+        form.load_from_session_config(&parse_session_url("sftp://host/").unwrap());
+        assert!(!form.is_anonymous());
+
+        // There it is a way to log in, but not one that was chosen for all new sites.
+        form.reset_new_site();
+        form.protocol = Protocol::Ftp;
+        assert!(matches!(form.build_config().auth, AuthMethod::Anonymous));
+        store.set_default_site_template(Some(form.template_config()));
+        form.reset_new_site_with_store(&store);
+        assert!(form.protocol == Protocol::Ftp && !form.is_anonymous());
+        form.anonymous = true;
+        store.set_default_site_template(Some(form.template_config()));
+        form.reset_new_site_with_store(&store);
+        assert!(form.is_anonymous());
+    }
+
+    #[test]
+    fn anonymous_of_ftp_does_not_follow_to_sftp() {
+        let mut form = LoginFormState::new_open();
+        form.protocol = Protocol::Ftp;
+        form.username = "me".into();
+        form.anonymous = true;
+        assert!(matches!(form.build_config().auth, AuthMethod::Anonymous));
+        form.protocol = Protocol::Sftp;
+        assert!(!form.is_anonymous());
+        let cfg = form.build_config();
+        assert!(cfg.username == "me" && matches!(cfg.auth, AuthMethod::Password(_)));
+        form.protocol = Protocol::Ftp;
+        assert!(form.is_anonymous() && form.build_config().username.is_empty());
+    }
+
+    #[test]
+    fn aws_environment_leaves_the_typed_keys_out() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key");
+        let (_dir, mut store) = temp_store();
+        let config = SessionConfig {
+            name: "Bucket".into(),
+            protocol: Protocol::S3,
+            host: "s3.local".into(),
+            username: "AKIA".into(),
+            auth: AuthMethod::AwsCredentials {
+                access_key: "AKIA".into(),
+                secret_key: "secret".into(),
+                session_token: Some("token".into()),
+            },
+            ..Default::default()
+        };
+        let site = SiteEntry::from_config(&config, "", &vault).unwrap();
+        store.upsert(site.clone()).unwrap();
+        // The user name, both keys and the token.
+        let keys = |cfg: &SessionConfig| match &cfg.auth {
+            AuthMethod::AwsCredentials {
+                access_key,
+                secret_key,
+                session_token,
+            } => {
+                let token = session_token.clone().unwrap_or_default();
+                [cfg.username.clone(), access_key.clone(), secret_key.clone(), token]
+            }
+            other => panic!("unexpected auth {other:?}"),
+        };
+
+        let mut form = LoginFormState::new_open();
+        form.load_site(&site, &vault);
+        form.use_aws_env = true;
+        let cfg = form.build_config();
+        assert_eq!((keys(&cfg), cfg.aws_profile.as_deref()), (Default::default(), Some("env")));
+        // The fields still have them, also the name of a profile that is not wanted any more.
+        form.aws_profile = "work".into();
+        form.use_aws_env = false;
+        let cfg = form.build_config();
+        assert_eq!(keys(&cfg), ["AKIA", "AKIA", "secret", "token"]);
+        assert_eq!(cfg.aws_profile, None);
+
+        // Older versions have stored both.
+        let both = SiteEntry {
+            aws_profile: Some("work".into()),
+            ..site
+        };
+        store.upsert(both.clone()).unwrap();
+        let mut locked = Vault::new_locked();
+        form.load_site(&both, &locked);
+        let action = run_login_task(LoginTask::Connect, &mut form, &mut store, &mut locked, txt);
+        assert!(form.vault_request.is_none());
+        let LoginAction::Connect(cfg) = action else {
+            panic!("the keys are not needed");
+        };
+        assert_eq!((keys(&cfg), cfg.aws_profile.as_deref()), (Default::default(), Some("work")));
+
+        // Another change of the site leaves them alone.
+        form.load_site(&both, &vault);
+        form.editing_saved_site = true;
+        form.note = "typed".into();
+        assert!(save_form_site(&mut form, &mut store, &mut vault, &LoginTask::Save, txt));
+        assert_eq!(store.list()[0].note, "typed");
+        assert_eq!(store.list()[0].encrypted_s3_secret, both.encrypted_s3_secret);
+
+        store.upsert(SiteEntry { aws_profile: None, ..both }).unwrap();
+        form.load_site(&store.list()[0].clone(), &vault);
+        form.editing_saved_site = true;
+        form.use_aws_env = true;
+        assert!(save_form_site(&mut form, &mut store, &mut vault, &LoginTask::Save, txt));
+        let saved = &store.list()[0];
+        assert_eq!(saved.aws_profile.as_deref(), Some("env"));
+        assert!(saved.encrypted_s3_secret.is_none() && saved.username.is_empty());
+        assert!(saved.encrypted_s3_session_token.is_none());
+    }
+
+    #[test]
+    fn locked_keys_next_to_a_profile_outlive_two_changes() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key of the computer");
+        let (_dir, mut store) = temp_store();
+        let config = SessionConfig {
+            name: "Bucket".into(),
+            protocol: Protocol::S3,
+            host: "s3.local".into(),
+            username: "AKIA".into(),
+            auth: AuthMethod::AwsCredentials {
+                access_key: "AKIA".into(),
+                secret_key: "secret".into(),
+                session_token: Some("token".into()),
+            },
+            ..Default::default()
+        };
+        // Older versions have stored both.
+        let both = SiteEntry {
+            aws_profile: Some("work".into()),
+            ..SiteEntry::from_config(&config, "", &vault).unwrap()
+        };
+        store.upsert(both).unwrap();
+        store.change_master_password(&mut vault, "", "master").unwrap();
+        let mut locked = store.initial_vault();
+        assert!(!locked.is_unlocked());
+
+        let mut form = LoginFormState::new_open();
+        form.load_site(&store.list()[0].clone(), &locked);
+        // First the note, and then the profile is given up.
+        for use_aws_env in [true, false] {
+            form.editing_saved_site = true;
+            form.note = "typed".into();
+            form.use_aws_env = use_aws_env;
+            assert!(save_form_site(&mut form, &mut store, &mut locked, &LoginTask::Save, txt));
+            form.follow_store(&store, &locked);
+            assert!(form.vault_request.is_none(), "{use_aws_env}");
+            let saved = &store.list()[0];
+            assert_eq!((saved.note.as_str(), saved.aws_profile.is_some()), ("typed", use_aws_env));
+            let secrets = [&saved.encrypted_s3_secret, &saved.encrypted_s3_session_token]
+                .map(|blob| vault.decrypt(blob.as_ref().expect("still stored")).unwrap());
+            assert_eq!(secrets, ["secret", "token"], "{use_aws_env}");
+        }
+    }
+
+    #[test]
+    fn ticking_agent_or_key_keeps_the_saved_password() {
+        let txt = UiText::for_lang(EN);
+        type Tick = fn(&mut LoginFormState);
+        let ticks: [Tick; 2] = [
+            |form| form.use_agent = true,
+            |form| {
+                form.use_private_key = true;
+                form.private_key_path = "C:/keys/id".into();
+            },
+        ];
+        let key = Vault::from_master_password("key");
+        for tick in ticks {
+            for mut vault in [Vault::from_master_password("key"), Vault::new_locked()] {
+                let is_locked = !vault.is_unlocked();
+                let (_dir, mut store) = temp_store();
+                let site = add_site(&mut store, &key, "Web", AuthMethod::Password("pw".into()));
+                let mut form = LoginFormState::new_open();
+                form.load_site(&site, &vault);
+                form.editing_saved_site = true;
+                tick(&mut form);
+                assert!(save_form_site(&mut form, &mut store, &mut vault, &LoginTask::Save, txt));
+                assert!(form.vault_request.is_none());
+
+                let saved = store.list()[0].clone();
+                let password = saved.encrypted_password.clone().expect("the password is kept");
+                assert_eq!(key.decrypt(&password).unwrap(), "pw");
+                assert!(!is_locked || Some(password) == site.encrypted_password);
+                form.load_site(&saved, &key);
+                assert_eq!(form.password, "pw");
+                let ways = [form.use_agent, form.use_private_key];
+                tick(&mut form);
+                assert_eq!([form.use_agent, form.use_private_key], ways, "it was stored");
+                assert_eq!(form.build_config().login_password(), Some("pw"));
+            }
+        }
+    }
+
+    /// A site with a private key and a password for servers that do not take the key.
+    fn key_site(password: &str, vault: &Vault) -> SiteEntry {
+        let config = SessionConfig {
+            name: "Web".into(),
+            host: "web.local".into(),
+            username: "deploy".into(),
+            auth: AuthMethod::PrivateKey {
+                path: "C:/keys/id".into(),
+                passphrase: None,
+            },
+            extra_password: Some(password.into()),
+            ..Default::default()
+        };
+        SiteEntry::from_config(&config, "", vault).unwrap()
+    }
+
+    #[test]
+    fn password_next_to_a_key_can_be_changed_and_removed() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key");
+        let (_dir, mut store) = temp_store();
+        let site = key_site("old", &vault);
+        store.upsert(site.clone()).unwrap();
+        let mut form = LoginFormState::new_open();
+        form.load_site(&site, &vault);
+        assert_eq!(form.password, "old");
+        for typed in ["new", ""] {
+            form.editing_saved_site = true;
+            form.password = typed.into();
+            assert!(form.has_unsaved_edit());
+            assert!(save_form_site(&mut form, &mut store, &mut vault, &LoginTask::Save, txt));
+            let stored = store.list()[0].encrypted_password.as_ref();
+            let stored = stored.map(|blob| vault.decrypt(blob).unwrap()).unwrap_or_default();
+            assert_eq!(stored, typed);
+        }
+
+        // The key belongs to SSH, so the password is the only way there.
+        form.password = "ftp-pw".into();
+        form.protocol = Protocol::Ftp;
+        let cfg = form.build_config();
+        assert!(matches!(cfg.auth, AuthMethod::Password(pw) if pw == "ftp-pw"));
+        assert_eq!(cfg.extra_password, None);
+        // So does the agent, and neither is stored with the site.
+        form.use_agent = true;
+        assert!(matches!(form.build_config().auth, AuthMethod::Password(pw) if pw == "ftp-pw"));
+        form.editing_saved_site = true;
+        assert!(save_form_site(&mut form, &mut store, &mut vault, &LoginTask::Save, txt));
+        let saved = &store.list()[0];
+        assert_eq!(saved.auth_kind, rscp_storage::sites::StoredAuthKind::Password);
+        assert_eq!((saved.use_agent, saved.private_key_path.as_ref()), (false, None));
+    }
+
+    #[test]
+    fn unreadable_extra_password_does_not_block_the_key() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key");
+        let (_dir, mut store) = temp_store();
+        let site = key_site("pw", &Vault::from_master_password("another"));
+        store.upsert(site.clone()).unwrap();
+        let mut form = LoginFormState::new_open();
+        form.load_site(&site, &vault);
+        let action = run_login_task(LoginTask::Connect, &mut form, &mut store, &mut vault, txt);
+        assert!(form.vault_request.is_none());
+        let LoginAction::Connect(cfg) = action else {
+            panic!("the key may do");
+        };
+        assert!(matches!(cfg.auth, AuthMethod::PrivateKey { .. }));
+        assert_eq!(cfg.extra_password, None);
+        assert!(form.locked_secrets.password.is_some(), "it is not lost");
+    }
+
+    #[test]
+    fn shortcut_opens_the_site_it_was_made_for() {
+        let vault = Vault::from_master_password("key");
+        let (_dir, mut store) = temp_store();
+        for (name, folder) in
+            [("Web", "Prod"), ("Web", "Staging/EU"), ("The \"old\" one", "Prod"), ("web", "")]
+        {
+            let config = SessionConfig {
+                name: name.into(),
+                host: "web.local".into(),
+                ..Default::default()
+            };
+            store.upsert(SiteEntry::from_config(&config, folder, &vault).unwrap()).unwrap();
+        }
+        let expected = [
+            ("Web (Prod)", r#"--site "Prod/Web""#),
+            ("Web (Staging/EU)", r#"--site "Staging/EU/Web""#),
+            (r#"The "old" one"#, r#"--site "Prod/The \"old\" one""#),
+            ("web", r#"--site "web""#),
+        ];
+        for (site, (name, args)) in store.list().iter().zip(expected) {
+            let shortcut = site_shortcut(site, store.list());
+            assert_eq!((shortcut.0.as_str(), shortcut.1.as_str()), (name, args));
+            assert_eq!(shortcut.2, format!("RustSCP - {}", site.full_name()));
+            assert_eq!(store.find_by_name(&site.full_name()).unwrap().id, site.id);
+        }
+        let names: BTreeSet<_> = store
+            .list()
+            .iter()
+            .map(|site| site_shortcut(site, store.list()).0)
+            .map(|name| rscp_win_shell::sanitize_shortcut_name(&name).to_lowercase())
+            .collect();
+        assert_eq!(names.len(), 4, "each has a file of its own");
+    }
+
+    /// Saved sites `One` and `Two`, and a form where the host of the first one was changed.
+    fn edited_form(vault: &Vault) -> (tempfile::TempDir, SiteStore, LoginFormState) {
+        let (dir, mut store) = temp_store();
+        for name in ["One", "Two"] {
+            let config = SessionConfig {
+                name: name.into(),
+                host: format!("{name}.local"),
+                username: "me".into(),
+                auth: AuthMethod::Password("pw".into()),
+                ..Default::default()
+            };
+            store.upsert(SiteEntry::from_config(&config, "", vault).unwrap()).unwrap();
+        }
+        store.save().unwrap();
+        let mut form = LoginFormState::new_open();
+        form.load_site(&store.list()[0].clone(), vault);
+        form.editing_saved_site = true;
+        assert!(!form.has_unsaved_edit());
+        form.host = "typed".into();
+        (dir, store, form)
+    }
+
+    #[test]
+    fn nothing_takes_the_place_of_changes_without_a_decision() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key");
+        type Step = fn(Uuid) -> SiteStep;
+        // What the form shows afterwards, unless there is another decision.
+        let steps: [(Step, &str); 9] = [
+            (SiteStep::Show, "Two.local"),
+            (SiteStep::Login, "Two.local"),
+            (SiteStep::Edit, "Two.local"),
+            (SiteStep::Duplicate, "Two.local"),
+            (SiteStep::CloneNew, "Two.local"),
+            (|_| SiteStep::NewSite { folder: "Prod".into() }, ""),
+            (
+                |_| {
+                    let config = parse_session_url("sftp://me@pasted/").unwrap();
+                    SiteStep::Fill(Box::new(config), None)
+                },
+                "pasted",
+            ),
+            (|_| SiteStep::Close, "One.local"),
+            // Changes that were made to the same site.
+            (SiteStep::Duplicate, "typed"),
+        ];
+        for (index, (step, host)) in steps.into_iter().enumerate() {
+            for save in [true, false] {
+                let (_dir, mut store, mut form) = edited_form(&vault);
+                let (one, two) = (store.list()[0].id, store.list()[1].id);
+                let stored_host =
+                    |store: &SiteStore| find_site(store, one).map(|site| site.host.clone());
+                let step = step(if host == "typed" { one } else { two });
+                let next = go_to(step, &mut form, &mut store, &mut vault, txt);
+                assert!(next.is_none() && form.leaving.is_some(), "{index}");
+                assert!(form.host == "typed" && form.editing_saved_site && form.open, "{index}");
+                assert_eq!(store.list().len(), 2, "{index}");
+
+                let next = leave_site(save, &mut form, &mut store, &mut vault, txt);
+                let connects = index == 1;
+                assert_eq!(next, connects.then_some(LoginTask::Connect), "{index}");
+                assert!(form.leaving.is_none() && !form.status_is_error, "{index}");
+                let expected = if save { "typed" } else { "One.local" };
+                assert_eq!(stored_host(&store).as_deref(), Some(expected), "{index}");
+                let is_closed = index == 7;
+                assert_eq!(form.open, !is_closed, "{index}");
+                let host = if is_closed || host == "typed" { expected } else { host };
+                assert_eq!(form.host, host, "{index}");
+                assert_eq!(form.editing_saved_site, index == 2, "{index}");
+                // Pasted settings are not stored anywhere yet.
+                assert_eq!(form.has_unsaved_edit(), index == 6, "{index}");
+            }
+        }
+
+        // The site is already there.
+        let (_dir, mut store, mut form) = edited_form(&vault);
+        let one = store.list()[0].id;
+        for step in [SiteStep::Show(one), SiteStep::Edit(one)] {
+            assert!(go_to(step, &mut form, &mut store, &mut vault, txt).is_none());
+            assert!(form.leaving.is_none() && form.editing_saved_site && form.host == "typed");
+        }
+    }
+
+    #[test]
+    fn new_site_that_is_typed_counts_as_a_change() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key");
+        let (_dir, mut store, _) = edited_form(&vault);
+        let (one, two) = (store.list()[0].id, store.list()[1].id);
+        store.set_default_site_template(Some(SessionConfig {
+            keepalive_secs: 77,
+            ..Default::default()
+        }));
+
+        // The defaults, the folder and a copy come from the program.
+        let mut form = LoginFormState::new_open();
+        assert!(!form.has_unsaved_edit());
+        let new_site = SiteStep::NewSite { folder: "Prod".into() };
+        for step in [new_site, SiteStep::CloneNew(one), SiteStep::Show(two)] {
+            assert!(go_to(step, &mut form, &mut store, &mut vault, txt).is_none());
+            assert!(form.leaving.is_none() && !form.has_unsaved_edit());
+        }
+        assert_eq!(form.selected_site_id, Some(two));
+
+        form.reset_new_site_with_store(&store);
+        form.host = "typed".into();
+        go_to(SiteStep::Show(two), &mut form, &mut store, &mut vault, txt);
+        assert!(form.leaving.take().is_some() && form.host == "typed");
+        // The form keeps it until the dialog is opened again.
+        let folder = LoginTask::FolderConnect("Prod".into());
+        let next = go_to(SiteStep::Task(folder.clone()), &mut form, &mut store, &mut vault, txt);
+        assert!(next == Some(folder) && form.leaving.is_none() && form.host == "typed");
+        go_to(SiteStep::Close, &mut form, &mut store, &mut vault, txt);
+        assert!(form.leaving.is_none() && !form.open && form.host == "typed");
+        // Once it was used for a login, the tab has it.
+        let action = run_login_task(LoginTask::Connect, &mut form, &mut store, &mut vault, txt);
+        assert!(matches!(action, LoginAction::Connect(_)) && !form.has_unsaved_edit());
+        form.password = "another one".into();
+        assert!(form.has_unsaved_edit());
+
+        // A copy of what is being edited has the changes.
+        let (_dir, mut store, mut form) = edited_form(&vault);
+        form.clone_to_new_site();
+        assert_eq!((form.name.as_str(), form.host.as_str()), ("One (Copy)", "typed"));
+        go_to(SiteStep::Show(two), &mut form, &mut store, &mut vault, txt);
+        assert!(form.leaving.is_some());
+
+        // Renamed and moved in the list while it is edited: that is not typed in the form.
+        let (_dir, _, mut form) = edited_form(&vault);
+        form.host = "One.local".into();
+        form.fill_in(|form| form.name = "Renamed".into());
+        assert!(!form.has_unsaved_edit());
+    }
+
+    #[test]
+    fn changes_stay_when_they_cannot_be_saved() {
+        let txt = UiText::for_lang(EN);
+        let mut vault = Vault::from_master_password("key");
+        let (_dir, mut store, mut form) = edited_form(&vault);
+        let (one, two) = (store.list()[0].id, store.list()[1].id);
+        // Another site has this name.
+        form.name = "Two".into();
+        go_to(SiteStep::Show(two), &mut form, &mut store, &mut vault, txt);
+        assert!(leave_site(true, &mut form, &mut store, &mut vault, txt).is_none());
+        assert!(form.status_is_error && form.leaving.is_none());
+        assert!(form.editing_saved_site && form.selected_site_id == Some(one));
+        assert_eq!((form.name.as_str(), form.host.as_str()), ("Two", "typed"));
+
+        // The site that was wanted is deleted meanwhile, as in another window.
+        form.name = "One".into();
+        go_to(SiteStep::Show(two), &mut form, &mut store, &mut vault, txt);
+        store.remove_by_id(two);
+        assert!(leave_site(true, &mut form, &mut store, &mut vault, txt).is_none());
+        assert_eq!(form.status_msg.as_deref(), Some(txt.err_site_gone));
+        assert_eq!(find_site(&store, one).unwrap().host, "typed");
+        assert_eq!(form.selected_site_id, Some(one));
+    }
+
+    fn file_with_mode(name: &str, mode: Option<u32>) -> RemoteEntry {
+        RemoteEntry {
+            name: name.into(),
+            full_path: format!("/{name}"),
+            kind: rscp_core::EntryKind::File,
+            size: 1,
+            modified: None,
+            permissions: mode.map(FilePermissions::new),
+            owner: None,
+            group: None,
+            symlink_target: None,
+            time_precision: Default::default(),
+        }
+    }
+
+    #[test]
+    fn properties_of_several_files_show_only_what_is_common() {
+        let mut state = PropertiesDialogState::default();
+        let (private, public) =
+            (file_with_mode("a", Some(0o600)), file_with_mode("b", Some(0o644)));
+        state.open_for_entries(true, &[&private, &public]);
+        let common = ModeChange {
+            set: 0o600,
+            clear: 0o7133,
+        };
+        assert_eq!(state.change, common);
+        assert_eq!(state.modes, [Some(0o600), Some(0o644)]);
+        assert_eq!(mode_change_text(state.change), "rw-?--?--");
+        assert!(state.octal_input.is_empty() && !state.add_x_to_dirs && state.can_change_mode());
+
+        // Nothing is made up for a file whose permissions are not known.
+        state.open_for_entries(true, &[&public, &file_with_mode("c", None)]);
+        assert_eq!(state.change, ModeChange::default());
+        assert!(mode_change_text(state.change) == "?????????" && !state.can_change_mode());
+
+        state.open_for_entries(true, &[&public]);
+        assert_eq!((state.change, state.octal_input.as_str()), (ModeChange::exact(0o644), "0644"));
+        assert_eq!(mode_change_text(state.change), "rw-r--r--");
+    }
+
+    #[test]
+    fn permission_can_be_left_open_where_items_can_differ() {
+        let mut state = PropertiesDialogState::default();
+        let (private, public) =
+            (file_with_mode("a", Some(0o600)), file_with_mode("b", Some(0o644)));
+        let group_reads = |state: &PropertiesDialogState| {
+            (state.change.set & 0o040 != 0, state.change.clear & 0o040 != 0)
+        };
+        state.open_for_entries(true, &[&private, &public]);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(group_reads(&state));
+            state.cycle_bit(0o040);
+        }
+        assert_eq!(seen, [(false, false), (true, false), (false, true), (false, false)]);
+
+        state.open_for_entries(true, &[&public]);
+        state.cycle_bit(0o040);
+        assert_eq!((group_reads(&state), state.octal_input.as_str()), ((false, true), "0604"));
+        state.cycle_bit(0o040);
+        assert_eq!((group_reads(&state), state.octal_input.as_str()), ((true, false), "0644"));
+
+        // With the content of a directory there are other items.
+        state.recursive = true;
+        state.recursive_changed();
+        state.cycle_bit(0o040);
+        state.cycle_bit(0o040);
+        assert!(group_reads(&state) == (false, false) && state.octal_input.is_empty());
+        state.recursive = false;
+        state.recursive_changed();
+        assert_eq!((group_reads(&state), state.octal_input.as_str()), ((true, false), "0644"));
+
+        for (typed, expected) in [
+            ("08", None),
+            ("99999", None),
+            ("640", Some(ModeChange::exact(0o640))),
+            ("", Some(state.initial)),
+        ] {
+            state.octal_input = typed.into();
+            state.octal_typed();
+            assert_eq!(state.can_change_mode().then_some(state.change), expected, "{typed}");
+        }
+    }
+
+    const EN: Lang = Lang::En;
+
+    fn server(host: &str) -> ServerIdentity {
+        let config = SessionConfig {
+            host: host.into(),
+            ..Default::default()
+        };
+        ServerIdentity::new(&config, None)
+    }
+
+    fn scope(tab_id: Uuid, local: &str, remote: &str) -> SyncScope {
+        SyncScope {
+            tab_id,
+            local_root: local.into(),
+            remote_root: remote.into(),
+            options: SyncOptions::default(),
+        }
+    }
+
+    fn left(
+        state: &mut SyncDialogState,
+        id: Uuid,
+        undone: Vec<SyncChecklistItem>,
+        status: &str,
+    ) {
+        let undone = undone.into_iter().map(|item| UndoneSyncItem {
+            path: item.relative_path.clone(),
+            item,
+            reason: rscp_core::UndoneReason::NotReached,
+            half_written: false,
+        });
+        let undone: Vec<_> = undone.collect();
+        state.execution_ended(id, server("s"), &undone, TransferRest::default(), status.into());
+    }
+
+    fn found(checklist: Vec<SyncChecklistItem>) -> SyncComparison {
+        SyncComparison {
+            checklist,
+            incomplete: Vec::new(),
+        }
+    }
+
+    fn compare(state: &mut SyncDialogState, scope: SyncScope) -> Uuid {
+        let UiCommand::SyncPreview { id, .. } = state.begin_comparison(scope, UiText::for_lang(EN))
+        else {
+            panic!("comparison expected");
+        };
+        id
+    }
+
+    fn execute(state: &mut SyncDialogState) -> Option<(Uuid, SyncScope, ServerIdentity)> {
+        match state.begin_execution(true, UiText::for_lang(EN))? {
+            UiCommand::SyncExecute { id, run, .. } => {
+                assert!(run.use_trash);
+                Some((id, run.scope, run.server))
+            }
+            _ => panic!("execution expected"),
+        }
+    }
+
+    #[test]
+    fn checklist_is_executed_only_where_it_was_made() {
+        let txt = UiText::for_lang(EN);
+        let tab = Uuid::new_v4();
+        let mut state = SyncDialogState::default();
+        assert!(execute(&mut state).is_none());
+
+        // An answer to an older request says nothing about the last one.
+        let old = compare(&mut state, scope(tab, "a", "/a"));
+        let new = compare(&mut state, scope(tab, "b", "/b"));
+        state.comparison_finished(old, server("s"), found(Vec::new()), txt);
+        assert!(state.checklist.is_none() && execute(&mut state).is_none());
+        state.comparison_finished(new, server("s"), found(Vec::new()), txt);
+
+        // Opened again in the same place.
+        state.show_for(tab, Path::new("b"), "/b/");
+        let (id, used, on) = execute(&mut state).unwrap();
+        assert_eq!((used.local_root, used.remote_root), (PathBuf::from("b"), "/b".to_string()));
+        assert_eq!(on, server("s"));
+        assert!(execute(&mut state).is_none(), "not twice at once");
+        assert!(state.work_failed(id, "failed".into()));
+        assert!(execute(&mut state).is_some(), "can be tried again");
+
+        for (tab_id, local, remote) in [
+            (tab, "b", "/other"),
+            (tab, "other", "/b"),
+            (Uuid::new_v4(), "b", "/b"),
+        ] {
+            state.clear();
+            let id = compare(&mut state, scope(tab, "b", "/b"));
+            state.comparison_finished(id, server("s"), found(Vec::new()), txt);
+            let late = compare(&mut state, scope(tab, "b", "/b"));
+            assert!(state.checklist.is_none(), "a new comparison replaces the old list");
+            state.show_for(tab_id, Path::new(local), remote);
+            state.comparison_finished(late, server("s"), found(Vec::new()), txt);
+            assert!(state.checklist.is_none() && execute(&mut state).is_none());
+        }
+    }
+
+    #[test]
+    fn checklist_keeps_only_what_was_not_done() {
+        let txt = UiText::for_lang(EN);
+        let tab = Uuid::new_v4();
+        let mut state = SyncDialogState::default();
+        let item = |name: &str| SyncChecklistItem {
+            relative_path: name.into(),
+            is_dir: false,
+            kind: SyncActionKind::UploadNew,
+            local_size: None,
+            remote_size: None,
+            local_mtime: None,
+            remote_mtime: None,
+            selected: true,
+        };
+        let names = |state: &SyncDialogState| -> Vec<String> {
+            let list = state.checklist.iter().flat_map(|list| &list.items);
+            list.map(|item| item.relative_path.clone()).collect()
+        };
+        let id = compare(&mut state, scope(tab, "a", "/a"));
+        let mut items = vec![item("done"), item("locked"), item("not wanted")];
+        items[2].selected = false;
+        state.comparison_finished(id, server("s"), found(items), txt);
+        let (id, scope, on) = execute(&mut state).unwrap();
+        assert!(state.is_executing(tab));
+        let lost = SyncProgress {
+            reconnecting: Some("gone".into()),
+            ..Default::default()
+        };
+        state.progress_changed(id, lost, txt);
+        assert!(state.status.as_ref().unwrap().contains("gone"));
+        left(&mut state, id, vec![item("locked")], "1 left");
+        assert!(!state.is_executing(tab));
+        assert_eq!(names(&state), ["locked"]);
+
+        // From the message about it. The list shows that it is running.
+        let run = SyncRun {
+            scope,
+            server: on,
+            use_trash: true,
+        };
+        let rest = TransferRest::default();
+        let UiCommand::SyncExecute { id, items, .. } =
+            state.retry(run.clone(), vec![item("locked")], rest.clone(), txt)
+        else {
+            panic!("execution expected");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(execute(&mut state).is_none(), "not twice at once");
+        left(&mut state, id, Vec::new(), "done");
+        assert!(state.checklist.is_none() && !state.is_executing(tab));
+
+        // The dialog may have been used for other directories meanwhile.
+        state.retry(run, vec![item("locked")], rest, txt);
+        assert!(state.is_executing(tab) && state.checklist.is_none());
+        state.clear();
+        assert!(state.is_executing(tab), "it runs although it is not shown");
+    }
+
+    #[test]
+    fn files_that_were_left_out_are_known_until_the_next_comparison() {
+        let txt = UiText::for_lang(EN);
+        let tab = Uuid::new_v4();
+        let mut state = SyncDialogState::default();
+        let comparison = |checklist| SyncComparison {
+            checklist,
+            incomplete: vec![IncompleteFile {
+                relative_path: "cut".into(),
+                side: IncompleteSide::Remote,
+            }],
+        };
+        let item = SyncChecklistItem {
+            relative_path: "x".into(),
+            is_dir: false,
+            kind: SyncActionKind::DownloadNew,
+            local_size: None,
+            remote_size: None,
+            local_mtime: None,
+            remote_mtime: None,
+            selected: true,
+        };
+        let left_out = |state: &SyncDialogState| {
+            state.checklist.as_ref().map_or(0, |list| list.incomplete.len())
+        };
+        let id = compare(&mut state, scope(tab, "a", "/a"));
+        state.comparison_finished(id, server("s"), comparison(vec![item.clone()]), txt);
+        assert_eq!(left_out(&state), 1);
+        let (id, ..) = execute(&mut state).unwrap();
+        left(&mut state, id, vec![item], "1 left");
+        assert_eq!(left_out(&state), 1);
+
+        // They are still incomplete when everything else is done, whatever the panels show.
+        let (id, ..) = execute(&mut state).unwrap();
+        state.open_for(tab, Path::new("b"), "/b");
+        left(&mut state, id, Vec::new(), "done");
+        assert!(state.show_for(tab, Path::new("b"), "/b").is_none());
+        assert_eq!(state.status.as_deref(), Some("done"));
+        assert_eq!(left_out(&state), 1);
+        let id = compare(&mut state, scope(tab, "a", "/a"));
+        state.comparison_finished(id, server("s"), found(Vec::new()), txt);
+        assert_eq!(left_out(&state), 0);
+    }
+
+    #[test]
+    fn dialog_stays_with_an_execution_until_it_is_opened_again() {
+        let txt = UiText::for_lang(EN);
+        let (tab, other_tab) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut state = SyncDialogState::default();
+        let item = SyncChecklistItem {
+            relative_path: "x".into(),
+            is_dir: false,
+            kind: SyncActionKind::UploadNew,
+            local_size: None,
+            remote_size: None,
+            local_mtime: None,
+            remote_mtime: None,
+            selected: true,
+        };
+        let elsewhere = |state: &mut SyncDialogState| {
+            state.show_for(tab, Path::new("b"), "/b").map(|command| match command {
+                UiCommand::SyncStop { id } => id,
+                _ => panic!("nothing else is sent"),
+            })
+        };
+        let place = |state: &SyncDialogState| state.place().map(|s| s.remote_root.clone());
+        let in_a = || SyncScope {
+            options: SyncOptions {
+                mirror: true,
+                ..Default::default()
+            },
+            ..scope(tab, "a", "/a")
+        };
+        let id = compare(&mut state, in_a());
+        assert_eq!(elsewhere(&mut state), Some(id), "not needed any more");
+        assert!(state.shown_work().is_none());
+
+        let id = compare(&mut state, in_a());
+        state.comparison_finished(id, server("s"), found(vec![item.clone()]), txt);
+        let (id, ..) = execute(&mut state).unwrap();
+        assert_eq!(elsewhere(&mut state), None);
+        // It is found again after the dialog was used for something else.
+        state.open_for(other_tab, Path::new("c"), "/c");
+        assert!(state.shown_work().is_none() && place(&state).is_none());
+        state.mirror = false;
+        assert!(state.open_for(tab, Path::new("b"), "/b").is_none());
+        assert_eq!(place(&state).as_deref(), Some("/a"));
+        assert!(state.mirror, "the options are those of the execution");
+        assert!(matches!(state.stop(txt), Some(UiCommand::SyncStop { id: of }) if of == id));
+        assert!(state.stop(txt).is_none());
+
+        // What is left can be executed, and compared again, where it belongs.
+        left(&mut state, id, vec![item.clone()], "1 left");
+        assert_eq!(elsewhere(&mut state), None);
+        assert_eq!(state.checklist.as_ref().map(|list| list.items.len()), Some(1));
+        let id = compare(&mut state, in_a());
+        assert_eq!(elsewhere(&mut state), None);
+        state.comparison_finished(id, server("s"), found(vec![item]), txt);
+        assert_eq!(elsewhere(&mut state), None);
+        assert_eq!(place(&state).as_deref(), Some("/a"));
+        assert!(state.open_for(tab, Path::new("b"), "/b").is_none());
+        assert!(state.checklist.is_none());
+    }
+
+    #[test]
+    fn checklist_does_not_survive_a_login_elsewhere() {
+        let txt = UiText::for_lang(EN);
+        let tab = Uuid::new_v4();
+        let mut state = SyncDialogState::default();
+        let id = compare(&mut state, scope(tab, "a", "/a"));
+        state.comparison_finished(id, server("s"), found(Vec::new()), txt);
+        state.session_opened(&server("s"));
+        assert!(state.checklist.is_some());
+        state.session_opened(&server("other"));
+        assert!(state.checklist.is_none());
+
+        // It is not known on which of the two servers this comparison runs.
+        let id = compare(&mut state, scope(tab, "a", "/a"));
+        state.session_opened(&server("other"));
+        state.comparison_finished(id, server("s"), found(Vec::new()), txt);
+        assert!(state.checklist.is_none());
+    }
+
+    #[test]
+    fn changed_options_make_a_checklist_outdated() {
+        let transfer = TransferOptions::default();
+        let mut state = SyncDialogState::default();
+        let made_with = state.options(&transfer);
+        assert!(same_sync_options(&made_with, &state.options(&transfer)));
+        state.mirror = true;
+        assert!(!same_sync_options(&made_with, &state.options(&transfer)));
+        state.mirror = false;
+        state.mask = "*.txt".into();
+        assert!(!same_sync_options(&made_with, &state.options(&transfer)));
+        state.mask.clear();
+        let text_mode = TransferOptions {
+            mode: TransferMode::Ascii,
+            ..Default::default()
+        };
+        assert!(!same_sync_options(&made_with, &state.options(&text_mode)));
+        assert!(same_sync_options(&made_with, &state.options(&transfer)));
+    }
+
+    #[test]
+    fn summary_names_every_setting_that_differs_from_the_default() {
+        type Change = fn(&mut TransferOptions);
+        let changes: [(Change, &str); 15] = [
+            (|o| o.mode = TransferMode::Ascii, "Text (ASCII)"),
+            (|o| o.resume = ResumeSupport::Off, "Off"),
+            (|o| o.resume = ResumeSupport::Smart(512 * 1024), "512 KB"),
+            (|o| o.overwrite = OverwritePolicy::Skip, "Skip"),
+            (|o| o.speed_limit_bps = Some(50 * 1024), "Speed limit (KB/s): 50"),
+            (|o| o.preserve_timestamp = false, "Timestamp not preserved"),
+            (|o| o.preserve_permissions = true, "Preserve permissions"),
+            (|o| o.mask = FileMask::parse("*.txt | tmp/"), "\"*.txt | tmp/\""),
+            (|o| o.filename_case = FilenameCaseMode::Lower, "Lower case"),
+            (|o| o.exclude_hidden = true, "Exclude hidden files"),
+            (|o| o.exclude_empty_dirs = true, "Exclude empty directories"),
+            (|o| o.upload_chmod = Some(0o640), "0640"),
+            (|o| o.remove_bom = true, "Remove UTF-8 BOM"),
+            (
+                |o| {
+                    o.mode = TransferMode::Automatic;
+                    o.text_mask = FileMask::parse("*.log");
+                },
+                "\"*.log\"",
+            ),
+            (|o| o.mask = FileMask::parse(&"x".repeat(500)), "x\u{2026}\""),
+        ];
+        let default = transfer_summary_text(&TransferOptions::default(), UiText::for_lang(EN));
+        assert_eq!(default, "Binary | Automatic (>= 100 KB) | Preserve timestamp");
+        for (change, expected) in changes {
+            let mut options = TransferOptions::default();
+            change(&mut options);
+            let summary = transfer_summary_text(&options, UiText::for_lang(EN));
+            assert!(summary.contains(expected) && !default.contains(expected), "{summary}");
+        }
+        // The number is put into the translated text.
+        let options = TransferOptions {
+            resume: ResumeSupport::Smart(512 * 1024),
+            ..Default::default()
+        };
+        let summary = transfer_summary_text(&options, UiText::for_lang(Lang::Vi));
+        assert!(summary.contains("512 KB") && !summary.contains("100 KB"), "{summary}");
+    }
+
+    #[test]
+    fn transfer_settings_show_what_is_in_effect() {
+        let mut options = TransferOptions {
+            resume: ResumeSupport::Smart(512 * 1024),
+            speed_limit_bps: Some(50 * 1024),
+            mask: FileMask::parse("*.txt"),
+            text_mask: FileMask::parse("*.log"),
+            upload_chmod: Some(0o640),
+            ..Default::default()
+        };
+        let mut state = TransferOptionsDialogState::default();
+        let shown = |state: &TransferOptionsDialogState| {
+            [
+                &state.resume_kb_input,
+                &state.speed_kb_input,
+                &state.mask_input,
+                &state.text_mask_input,
+                &state.upload_chmod_input,
+            ]
+            .map(String::clone)
+        };
+        state.open_for(&options, true);
+        assert!(state.open && state.for_transfer);
+        assert_eq!(shown(&state), ["512", "50", "*.txt", "*.log", "0640"]);
+
+        // Nothing of another transfer stays in the fields.
+        options = TransferOptions::default();
+        state.open_for(&options, false);
+        assert!(!state.for_transfer);
+        assert_eq!(shown(&state), ["100", "0", "", &options.text_mask.raw, ""]);
     }
 }

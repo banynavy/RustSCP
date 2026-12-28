@@ -1,34 +1,59 @@
-use crate::connector::connect_session;
+use crate::connector::{connect_session_with_known_hosts, VerifierPair};
 use crate::url::{
-    apply_raw_settings, has_explicit_port, mask_session_url, normalize_fingerprint,
+    apply_raw_settings, can_be_logged, has_explicit_port, mask_session_url, normalize_fingerprint,
     parse_session_url, percent_decode, Credentials,
 };
 use crate::xmllog::XmlSessionLogger;
 use chrono::{Datelike, Duration, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use rscp_core::{
-    apply_dir_execute_bits, apply_filename_case, find_remote_files, format_size, join_remote_path,
-    sanitize_windows_filename, AcceptAllHostKeyVerifier, AuthMethod, ChecksumAlg, CoreError,
-    CoreResult, EntryKind, FileMask, FilePermissions, FileTransferOutcome, FilenameCaseMode,
-    FindOptions, FsCapabilities, HostKeyVerifier, KeepUpToDateWatcher, OverwriteChoice,
+    apply_dir_execute_bits, apply_filename_case, expand_local_path, find_remote_files, format_size,
+    join_remote_path, normalize_remote_path, sanitize_windows_filename, AcceptAllHostKeyVerifier,
+    AuthMethod, CertificatePins, ChecksumAlg, CoreError, CoreResult, EntryKind, FileErrorPolicy, FileMask,
+    FilePermissions, FileTransferOutcome, FilenameCaseMode, FindOptions, FsCapabilities,
+    HostKeyVerifier, ItemAction, ItemReport, KeepUpToDateWatcher, OverwriteChoice,
     OverwritePolicy, OverwritePromptFn, OverwriteQuery, Protocol, ProxyConfig,
-    ReconnectingFileSystem, RemoteEntry, RemoteFileSystem, ResumeSupport, SessionConfig, SyncActionKind, SyncChecklistItem,
-    SyncCriterion, SyncDirection, SyncEngine, SyncOptions, TransferEngine, TransferHooks,
-    TransferMode, TransferOptions,
+    ReconnectingFileSystem, RemainingTransfer, RemoteEntry, RemoteFileSystem, ResumeSupport,
+    SessionConfig, SyncActionKind, SyncChecklistItem, SyncCriterion, SyncDirection, SyncEngine,
+    SyncHooks, SyncOptions, SyncSummary, TimePrecision, TransferEngine, TransferHooks,
+    TransferMode, TransferOptions, TransferProgress, TransferRest, TransferSummary, WatchLog,
 };
+use rscp_core::sync::{SyncOutcome, UndoneReason};
 use rscp_storage::{
     import_filezilla_xml, KnownHostsStore, SiteEntry, SiteStore, StoreHostKeyVerifier, Vault,
     VerifyPolicy,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const AMBIGUOUS_SLASH: &str = "Selecting files using a path ending with slash is ambiguous. Remove the slash to select the folder. Append * mask to select all files in the folder.";
 
 /// Raw site settings whose value is a password (`TSessionData::MaskPasswordInOptionParameter`).
+/// Switches of `open` whose values can be logged. Another one can be a password with a wrong name.
+const OPEN_SWITCHES: &[&str] = &[
+    "username",
+    "privatekey",
+    "passwordsfromfiles",
+    "hostkey",
+    "certificate",
+    "clientcert",
+    "timeout",
+    "passive",
+    "implicit",
+    "explicit",
+    "explicittls",
+    "explicitssl",
+    "sessionname",
+    "filezilla",
+    "rawsettings",
+];
+
 const SECRET_RAW_SETTINGS: &[&str] = &[
     "Password",
     "PasswordPlain",
@@ -65,8 +90,12 @@ const OPTION_NAMES: &[&str] = &[
 /// What happens after an error, as set by `option batch`.
 ///
 /// - `Abort`: the script ends.
-/// - `On`, `Off`: the failed command ends, the script goes on with the next one.
-/// - `Continue`: like `On`, and a file that fails is skipped without failing its command.
+/// - `On`: the failed command ends, the script goes on with the next one.
+/// - `Off`: like `On`, but if there is somebody to ask, see [`ScriptEngine::set_error_prompt`], a
+///   file that fails can be skipped or tried again.
+/// - `Continue`: like `On`, and the command goes on with its other files after one that fails. As in
+///   the original, that file is skipped, so the command succeeds all the same. The same applies to a
+///   directory that cannot be created or listed, and to a link that cannot be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchMode {
     On,
@@ -75,8 +104,25 @@ pub enum BatchMode {
     Continue,
 }
 
-/// Receives output lines as soon as they are produced.
+/// Receives output lines as soon as they are produced. Names of files and outputs of commands that
+/// are not UTF-8 are in them as [`rscp_core::decode_name`] has made them, and
+/// [`rscp_core::encode_name`] gives their bytes back.
 pub type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What to do after a file has failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorChoice {
+    Retry,
+    Skip,
+    /// Like `Skip`, also for all other files of the command.
+    SkipAll,
+    /// End the command.
+    Abort,
+}
+
+/// Asks the user what to do. The error it gets has been printed already.
+pub type ErrorPromptFn =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ErrorChoice> + Send>> + Send + Sync>;
 
 /// Stops a running `keepuptodate` from another task, for example on Ctrl-C.
 #[derive(Clone, Default)]
@@ -415,7 +461,7 @@ const COMMANDS: &[CommandSpec] = &[
     command("mkdir", Cmd::Mkdir, 1, Some(1), false, "mkdir <directory>"),
     command("mput", Cmd::Put, 0, None, true, PUT_USAGE),
     command("mv", Cmd::Mv, 2, None, false, MV_USAGE),
-    command("open", Cmd::Open, 0, None, true, "open <site>|<url> [-username=] [-password=] [-privatekey=] [-passphrase=] [-passwordsfromfiles] [-hostkey=<fingerprint>|*|acceptnew] [-certificate=*] [-timeout=<sec>] [-passive=on|off] [-implicit] [-explicit] [-sessionname=] [-filezilla] [-rawsettings setting=value ...]"),
+    command("open", Cmd::Open, 0, None, true, "open <site>|<url> [-username=] [-password=] [-privatekey=] [-passphrase=] [-passwordsfromfiles] [-hostkey=<fingerprint>|*|acceptnew] [-certificate=<fingerprint>|*] [-timeout=<sec>] [-passive=on|off] [-implicit] [-explicit] [-sessionname=] [-filezilla] [-rawsettings setting=value ...]"),
     command("option", Cmd::Option, 0, Some(2), false, "option [ <option> [ <value> ] ]"),
     command("put", Cmd::Put, 0, None, true, PUT_USAGE),
     command("pwd", Cmd::Pwd, 0, Some(0), false, "pwd"),
@@ -474,12 +520,32 @@ fn quote_arg(value: &str) -> String {
     }
 }
 
-/// Replaces passwords of a script command by `***`, so that it can be logged.
+/// Whether there is another parameter besides switches and settings.
+fn has_parameter(mut rest: &str) -> bool {
+    while let Some(token) = cut_token(rest) {
+        let text = token.value.as_str();
+        if split_switch(text, &['-']).is_none() && (text.contains("://") || !text.contains('=')) {
+            return true;
+        }
+        rest = token.rest;
+    }
+    false
+}
+
+fn is_secret_switch(name: &str) -> bool {
+    ["password", "newpassword", "passphrase"].iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// Replaces passwords of a script command by `***`, so that it can be logged. That includes wrong
+/// commands: what is no command can be a misspelled `open`.
 pub fn mask_command_secrets(line: &str) -> String {
     let Some(name) = cut_token(line) else {
         return line.to_string();
     };
-    let is_open = resolve_command(&name.value).is_ok_and(|c| c.cmd == Cmd::Open);
+    let is_open = match resolve_command(&name.value) {
+        Ok(command) => command.cmd == Cmd::Open,
+        Err(_) => !name.value.starts_with(['#', ';']),
+    };
     if !is_open && !line.contains("://") {
         return line.to_string();
     }
@@ -487,32 +553,65 @@ pub fn mask_command_secrets(line: &str) -> String {
     let mut rest = name.rest;
     let mut raw_settings = false;
     let mut target_seen = false;
+    // After a password, or true after `-password` without one.
+    let mut after_secret = None;
     while let Some(token) = cut_token(rest) {
-        let mut masked = None;
-        if let Some((switch, value)) = split_switch(&token.value, &['-']).filter(|_| is_open) {
-            raw_settings = switch.eq_ignore_ascii_case("rawsettings");
-            let is = |name: &str| switch.eq_ignore_ascii_case(name);
-            let secret = is("password")
-                || is("newpassword")
-                || is("passphrase")
-                // The key itself instead of a file name.
-                || (is("privatekey") && value.as_deref().is_some_and(|v| v.starts_with('@')));
-            if secret && value.is_some() {
-                masked = Some(format!("-{switch}=***"));
+        // One with spaces and without quotes goes on up to the last parameter.
+        let is_secret_value =
+            after_secret.take().is_some_and(|is_missing| is_missing || has_parameter(token.rest));
+        let text = token.value.as_str();
+        let has_login = text.contains("://") && text.contains('@');
+        let setting = text.split_once('=').map(|(name, _)| name);
+        let url = mask_session_url(text);
+        let url = (url != text).then(|| quote_arg(&url));
+        // Those of the command line can begin with a slash.
+        let switch = split_switch(text, &['-']).or_else(|| {
+            split_switch(text, &['/'])
+                .filter(|(name, value)| value.is_some() && is_secret_switch(name))
+        });
+        let masked = if !is_open {
+            url.filter(|_| has_login)
+        } else if let Some((switch, value)) = switch {
+            let name = switch.trim_start_matches('-');
+            let is = |known: &str| name.eq_ignore_ascii_case(known);
+            raw_settings = is("rawsettings");
+            after_secret =
+                is_secret_switch(name).then(|| value.as_deref().is_none_or(str::is_empty));
+            let is_secret = value.is_some_and(|value| {
+                !OPEN_SWITCHES.iter().any(|known| is(known))
+                    // The key itself instead of a file name.
+                    || (is("privatekey") && value.starts_with('@'))
+                    // A setting instead of the number of settings.
+                    || (raw_settings && value.contains('='))
+            });
+            if is_secret {
+                Some(format!("{}{switch}=***", &text[..1]))
+            } else {
+                url.filter(|_| has_login)
             }
-        } else if raw_settings {
-            if let Some((key, _)) = token.value.split_once('=') {
-                if SECRET_RAW_SETTINGS.iter().any(|s| s.eq_ignore_ascii_case(key)) {
-                    masked = Some(format!("{key}=***"));
-                }
+        } else if is_secret_value && !text.contains("://") {
+            after_secret = Some(false);
+            Some("***".to_string())
+        } else if let Some(name) =
+            setting.filter(|name| SECRET_RAW_SETTINGS.iter().any(|s| s.eq_ignore_ascii_case(name)))
+        {
+            Some(format!("{name}=***"))
+        } else if raw_settings
+            && setting.is_some_and(|name| name.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            match setting.filter(|name| !can_be_logged(name)) {
+                // It can be a password with a wrong name.
+                Some(name) => Some(format!("{name}=***")),
+                // Not only passwords have a colon before them, but also paths and fingerprints.
+                None => url.filter(|_| text.contains('@')),
             }
-        } else if token.value.contains("://") || (is_open && !target_seen) {
+        } else if target_seen {
+            // Only one parameter is allowed. This can be the rest of a password with a space.
+            Some("***".to_string())
+        } else {
             target_seen = true;
-            let url = mask_session_url(&token.value);
-            if url != token.value {
-                masked = Some(quote_arg(&url));
-            }
-        }
+            url
+        };
         out.push(' ');
         out.push_str(masked.as_deref().unwrap_or(token.raw));
         rest = token.rest;
@@ -567,37 +666,7 @@ pub fn expand_command(command: &str, parameters: &[String], now: NaiveDateTime) 
             offset = start + text.len();
         }
     }
-    Ok(expand_environment(&out))
-}
-
-/// Expands `%NAME%` like `ExpandEnvironmentStrings`: an unknown name is left as it is.
-fn expand_environment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let Some(end) = rest[1..].find('%').map(|p| p + 1) else {
-            break;
-        };
-        let name = &rest[1..end];
-        let value = (!name.is_empty() && !name.contains(['=', '\0']))
-            .then(|| std::env::var_os(name))
-            .flatten();
-        match value {
-            Some(value) => {
-                out.push_str(&value.to_string_lossy());
-                rest = &rest[end + 1..];
-            }
-            None => {
-                // The closing percent sign can start another name.
-                out.push_str(&rest[..end]);
-                rest = &rest[end..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    Ok(rscp_core::expand_environment(&out))
 }
 
 /// `<number><unit>`, `today` or `yesterday`; the units are S, N (minute), H, D and Y, a second
@@ -759,6 +828,17 @@ fn absolute_remote(cwd: &str, path: &str, is_local: bool) -> String {
         path.to_string()
     } else {
         join_remote(cwd, path, is_local)
+    }
+}
+
+/// Full path for messages and for the XML log. As it was given if the server does not tell the
+/// current directory.
+async fn full_remote_path(fs: &dyn RemoteFileSystem, path: &str) -> String {
+    let is_local = fs.protocol() == Protocol::Local;
+    match fs.pwd().await {
+        Ok(cwd) if is_local => absolute_remote(&cwd, path, is_local),
+        Ok(cwd) => normalize_remote_path(&absolute_remote(&cwd, path, is_local)),
+        Err(_) => path.to_string(),
     }
 }
 
@@ -941,7 +1021,7 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 struct ScriptSession {
     name: String,
     fs: Arc<dyn RemoteFileSystem>,
-    /// Directory for `cd` without parameters, when it is known.
+    /// Directory for `cd` without parameters. The server is asked for it when it is not known.
     home: Option<String>,
 }
 
@@ -982,6 +1062,86 @@ impl OverwriteRules {
     }
 }
 
+/// What all files of one `get` or `put` have in common.
+struct TransferCommand {
+    fs: Arc<dyn RemoteFileSystem>,
+    opts: TransferOptions,
+    flags: TransferFlags,
+    rules: OverwriteRules,
+}
+
+/// New directories of an upload that have not got their permissions yet.
+#[derive(Default)]
+struct NewDirs {
+    paths: Vec<String>,
+    /// All files are uploaded, so that nothing else is left to do.
+    files_done: bool,
+}
+
+impl NewDirs {
+    fn add(&mut self, dirs: Vec<String>) {
+        let known: HashSet<String> = self.paths.iter().cloned().collect();
+        self.paths.extend(dirs.into_iter().filter(|dir| !known.contains(dir)));
+    }
+
+    /// Sets the permissions and returns the directories where it was refused.
+    async fn chmod(
+        &mut self,
+        fs: &dyn RemoteFileSystem,
+        mode: u32,
+        opts: &TransferOptions,
+        on_file_error: FileErrorPolicy,
+    ) -> CoreResult<Vec<(String, String)>> {
+        let refused = chmod_directories(fs, &self.paths, mode, opts, on_file_error).await?;
+        self.paths = refused.iter().map(|(dir, _)| dir.clone()).collect();
+        Ok(refused)
+    }
+}
+
+/// One attempt to transfer a file or directory.
+struct Attempt<'a> {
+    command: &'a TransferCommand,
+    hooks: TransferHooks,
+    /// What the attempt before has left, `None` to do all.
+    remaining: Option<RemainingTransfer>,
+    /// Those of the attempts before are kept there.
+    new_dirs: &'a mut NewDirs,
+    progress_tx: &'a mpsc::UnboundedSender<TransferProgress>,
+}
+
+/// A parameter of `get` or `put`, or one of the files it stands for.
+enum TransferItem<'a> {
+    Upload { local: &'a Path, remote: &'a str },
+    Download { item: &'a RemoteItem, local: &'a Path },
+}
+
+impl TransferItem<'_> {
+    fn paths(&self) -> (String, String) {
+        match self {
+            Self::Upload { local, remote } => {
+                (local.to_string_lossy().into_owned(), remote.to_string())
+            }
+            Self::Download { item, local } => {
+                (item.path.clone(), local.to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    fn action(&self) -> ItemAction {
+        match self {
+            Self::Upload { .. } => ItemAction::Upload,
+            Self::Download { .. } => ItemAction::Download,
+        }
+    }
+
+    async fn transfer(&self, attempt: Attempt<'_>) -> CoreResult<Option<TransferSummary>> {
+        match self {
+            Self::Upload { local, remote } => upload_item(attempt, local, remote).await,
+            Self::Download { item, local } => download_item(attempt, item, local).await,
+        }
+    }
+}
+
 pub struct ScriptEngine {
     sessions: Vec<ScriptSession>,
     active: Option<usize>,
@@ -1002,13 +1162,26 @@ pub struct ScriptEngine {
     known_hosts: Option<Arc<KnownHostsStore>>,
     can_store_host_keys: bool,
     sites: Option<SiteStore>,
+    /// Why the saved sites are not known.
+    unreadable_sites: Option<String>,
     vault: Vault,
     xml_log: XmlSessionLogger,
     output_lines: Vec<String>,
     output_sink: Option<OutputSink>,
     overwrite_prompt: Option<OverwritePromptFn>,
+    error_prompt: Option<ErrorPromptFn>,
     watch: WatchInterrupt,
     exited: bool,
+
+    // For one command:
+    /// Files that were skipped after an error, and the errors. These were printed.
+    failed: Vec<(String, String)>,
+    /// Number of files transferred.
+    transferred: u64,
+    /// The user does not want to be asked about other files.
+    skip_all: bool,
+    /// The error the command ends with was printed.
+    error_printed: bool,
 }
 
 impl ScriptEngine {
@@ -1037,17 +1210,25 @@ impl ScriptEngine {
             known_hosts: None,
             can_store_host_keys: true,
             sites,
+            unreadable_sites: None,
             vault,
             xml_log: XmlSessionLogger::new(xml_log_path),
             output_lines: Vec::new(),
             output_sink: None,
             overwrite_prompt: None,
+            error_prompt: None,
             watch: WatchInterrupt::default(),
             exited: false,
+            failed: Vec::new(),
+            transferred: 0,
+            skip_all: false,
+            error_printed: false,
         }
     }
 
-    /// Store that `-hostkey=acceptnew` saves new keys to; the default one when not set.
+    /// Store that the verifier compares host keys with. A server with several keys is asked for one
+    /// of those stored here, and `-hostkey=acceptnew` saves new keys to it, or to the default one
+    /// when not set.
     pub fn set_known_hosts(&mut self, store: Arc<KnownHostsStore>) {
         self.known_hosts = Some(store);
     }
@@ -1056,6 +1237,12 @@ impl ScriptEngine {
     /// because the key could not be verified the next time.
     pub fn forbid_storing_host_keys(&mut self) {
         self.can_store_host_keys = false;
+    }
+
+    /// The saved sites could not be loaded. Opening anything that can be one of them is an error
+    /// then, with this reason, because its name must not be taken for the name of a server.
+    pub fn set_unreadable_sites(&mut self, reason: String) {
+        self.unreadable_sites = Some(reason);
     }
 
     /// Changes the default transfer settings by `name=value` pairs of `rawtransfersettings`.
@@ -1079,6 +1266,12 @@ impl ScriptEngine {
     /// Asks the user about overwriting while `option batch` is off and `option confirm` is on.
     pub fn set_overwrite_prompt(&mut self, prompt: OverwritePromptFn) {
         self.overwrite_prompt = Some(prompt);
+    }
+
+    /// Asks the user what to do after a file has failed while `option batch` is off. Without it the
+    /// command ends.
+    pub fn set_error_prompt(&mut self, prompt: ErrorPromptFn) {
+        self.error_prompt = Some(prompt);
     }
 
     /// Switches to commands typed by the user: batch mode off and confirmations on,
@@ -1128,17 +1321,17 @@ impl ScriptEngine {
         self.active.is_some()
     }
 
-    pub fn record_xml_op(&mut self, tag: &str, target: &str, ok: bool, err: Option<&str>) {
-        self.xml_log.record_op(tag, target, ok, err);
-    }
-
     pub async fn open_target(&mut self, target: &str) -> CoreResult<()> {
         self.open_with_switches(vec![target.to_string()]).await
     }
 
     /// Opens a session by the parameters and switches of the `open` command.
     pub async fn open_with_switches(&mut self, args: Vec<String>) -> CoreResult<()> {
-        self.cmd_open(CommandArgs::new(args)).await
+        let res = self.cmd_open(CommandArgs::new(args)).await;
+        if let Err(e) = &res {
+            self.xml_log.record_failure(&e.to_string());
+        }
+        res
     }
 
     fn print(&mut self, line: impl Into<String>) {
@@ -1155,7 +1348,14 @@ impl ScriptEngine {
         let mut first_err: Option<CoreError> = None;
         for line in script.trim_start_matches('\u{feff}').lines() {
             if let Err(e) = self.execute_line(line).await {
-                self.print(format!("Error: {e}"));
+                let message = match &e {
+                    CoreError::SomeFilesFailed { failed, .. } => describe_failed_count(failed),
+                    e => e.to_string(),
+                };
+                if !self.error_printed {
+                    self.print(format!("Error: {message}"));
+                }
+                self.xml_log.record_failure(&message);
                 if self.batch_mode == BatchMode::Abort {
                     let _ = self.xml_log.flush();
                     return Err(e);
@@ -1173,7 +1373,38 @@ impl ScriptEngine {
         }
     }
 
+    /// Runs one command. When it went on after files that have failed, these were printed. In the
+    /// batch mode `continue` their number is printed as well and the command succeeds, otherwise
+    /// the result is [`CoreError::SomeFilesFailed`].
     pub async fn execute_line(&mut self, line: &str) -> CoreResult<()> {
+        self.failed.clear();
+        self.transferred = 0;
+        self.skip_all = false;
+        self.error_printed = false;
+        let res = self.execute_command(line).await;
+        match res.and_then(|()| self.check_failed()) {
+            Err(CoreError::SomeFilesFailed { failed, .. })
+                if self.batch_mode == BatchMode::Continue =>
+            {
+                self.print(format!("Error: {}", describe_failed_count(&failed)));
+                Ok(())
+            }
+            res => res,
+        }
+    }
+
+    /// Ends a command that went on after files that have failed.
+    fn check_failed(&mut self) -> CoreResult<()> {
+        if self.failed.is_empty() {
+            return Ok(());
+        }
+        Err(CoreError::SomeFilesFailed {
+            transferred: self.transferred,
+            failed: std::mem::take(&mut self.failed),
+        })
+    }
+
+    async fn execute_command(&mut self, line: &str) -> CoreResult<()> {
         let is_comment = |l: &str| l.trim().is_empty() || l.trim_start().starts_with(['#', ';']);
         if is_comment(line) {
             return Ok(());
@@ -1234,31 +1465,20 @@ impl ScriptEngine {
             Cmd::Lls => self.cmd_lls(params.first()),
             Cmd::Pwd => {
                 let cwd = self.require_fs()?.pwd().await?;
+                self.xml_log.record_cwd(&cwd);
                 self.print(cwd);
                 Ok(())
             }
             Cmd::Cd => self.cmd_cd(params.first()).await,
             Cmd::Ls => self.cmd_ls(params.first()).await,
-            Cmd::Mkdir => {
-                let fs = self.require_fs()?;
-                let res = fs.mkdir(&params[0]).await;
-                self.record("mkdir", &params[0], &res);
-                res
-            }
+            Cmd::Mkdir => self.cmd_mkdir(&params[0]).await,
             Cmd::Rm => self.cmd_rm(args).await,
             Cmd::Rmdir => self.cmd_rmdir(&params).await,
             Cmd::Mv => self.cmd_move_or_copy(&params, false).await,
             Cmd::Cp => self.cmd_move_or_copy(&params, true).await,
             Cmd::Chmod => self.cmd_chmod(&params).await,
-            Cmd::Ln => self.require_fs()?.symlink(&params[0], &params[1]).await,
-            Cmd::Stat => {
-                let st = self.require_fs()?.stat(&params[0]).await?;
-                self.print(format!(
-                    "{} ({:?}, {} bytes)",
-                    st.full_path, st.kind, st.size
-                ));
-                Ok(())
-            }
+            Cmd::Ln => self.cmd_ln(&params[0], &params[1]).await,
+            Cmd::Stat => self.cmd_stat(&params[0]).await,
             Cmd::Checksum => self.cmd_checksum(&params).await,
             Cmd::Call => self.cmd_call(text).await,
             Cmd::Put => self.cmd_put(args).await,
@@ -1277,22 +1497,143 @@ impl ScriptEngine {
             .ok_or_else(|| CoreError::ConnectionLost("No active session; run `open` first".into()))
     }
 
-    fn record<T>(&mut self, tag: &str, target: &str, res: &CoreResult<T>) {
-        let error = res.as_ref().err().map(|e| e.to_string());
-        self.xml_log
-            .record_op(tag, target, res.is_ok(), error.as_deref());
+    /// Whether a command goes on with its other files when one fails. If the user is asked, then
+    /// for a directory only after the rest of it is done.
+    fn file_error_policy(&self) -> FileErrorPolicy {
+        match self.batch_mode {
+            BatchMode::Continue => FileErrorPolicy::GoOn,
+            BatchMode::Off if self.error_prompt.is_some() => FileErrorPolicy::GoOn,
+            _ => FileErrorPolicy::Stop,
+        }
     }
 
-    /// Handles a file that failed: in the batch mode `continue` it is reported and skipped,
-    /// otherwise the error ends the command.
-    fn file_failed(&mut self, error: CoreError) -> CoreResult<()> {
-        if self.batch_mode == BatchMode::Continue
-            && !matches!(error, CoreError::ConnectionLost(_) | CoreError::Cancelled)
-        {
-            self.print(format!("Error: {error}"));
-            Ok(())
-        } else {
-            Err(error)
+    async fn ask_after_error(&mut self, message: String) -> ErrorChoice {
+        let asks = self.batch_mode == BatchMode::Off && !self.skip_all;
+        let Some(prompt) = self.error_prompt.clone().filter(|_| asks) else {
+            return ErrorChoice::Skip;
+        };
+        let choice = prompt(message).await;
+        self.skip_all = choice == ErrorChoice::SkipAll;
+        choice
+    }
+
+    /// Handles a file that failed. Returns whether to try it again, `false` when it is skipped. An
+    /// error ends the command.
+    async fn file_failed(&mut self, path: &str, error: CoreError) -> CoreResult<bool> {
+        if self.file_error_policy() == FileErrorPolicy::Stop || error.ends_transfer() {
+            return Err(error.about(path));
+        }
+        let message = describe_failure(path, &error.to_string());
+        self.print(format!("Error: {message}"));
+        match self.ask_after_error(message).await {
+            ErrorChoice::Retry => Ok(true),
+            ErrorChoice::Skip | ErrorChoice::SkipAll => {
+                self.failed.push((path.to_string(), error.to_string()));
+                Ok(false)
+            }
+            ErrorChoice::Abort => {
+                self.error_printed = true;
+                Err(error.about(path))
+            }
+        }
+    }
+
+    /// Prints `message` or handles the error. `false` when the file is to be tried again.
+    async fn is_done(&mut self, path: &str, message: &str, res: CoreResult<()>) -> CoreResult<bool> {
+        if res.is_ok() {
+            self.print(message);
+        }
+        self.is_handled(path, res).await
+    }
+
+    /// Handles the error if there is one. `false` when it is to be tried again.
+    async fn is_handled(&mut self, path: &str, res: CoreResult<()>) -> CoreResult<bool> {
+        match res {
+            Ok(()) => Ok(true),
+            // The server can do it with no file at all, so the whole command fails.
+            Err(e @ CoreError::UnsupportedCapability(_)) => Err(e),
+            Err(e) => self.file_failed(path, e).await.map(|again| !again),
+        }
+    }
+
+    /// Like [`Self::file_failed`] for some of the files in `dir`, when the rest is done.
+    async fn files_failed(&mut self, dir: &str, failed: Vec<(String, String)>) -> CoreResult<bool> {
+        for (path, reason) in &failed {
+            self.print(format!("Error: {}", describe_failure(path, reason)));
+        }
+        let message = format!("{} item(s) in '{dir}' failed", failed.len());
+        let choice = self.ask_after_error(message).await;
+        if choice == ErrorChoice::Retry {
+            return Ok(true);
+        }
+        self.failed.extend(failed);
+        if choice == ErrorChoice::Abort {
+            self.check_failed()?;
+        }
+        Ok(false)
+    }
+
+    /// Waits for a transfer. Meanwhile it prints and records what is done, and prints when the
+    /// connection is lost and when it works again. The caller tells about `whole` itself. Returns
+    /// also the reports of what has failed.
+    async fn with_messages<T>(
+        &mut self,
+        mut progress: mpsc::UnboundedReceiver<TransferProgress>,
+        mut reports: mpsc::UnboundedReceiver<ItemReport>,
+        whole: Option<&str>,
+        transfer: impl Future<Output = T>,
+    ) -> (T, Vec<ItemReport>) {
+        tokio::pin!(transfer);
+        let mut lost = false;
+        let mut failed = Vec::new();
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some(progress) = progress.recv() => self.print_connection(&progress, &mut lost),
+                Some(report) = reports.recv() => failed.extend(self.item_done(report, whole)),
+                result = &mut transfer => break result,
+            }
+        };
+        while let Ok(progress) = progress.try_recv() {
+            self.print_connection(&progress, &mut lost);
+        }
+        while let Ok(report) = reports.try_recv() {
+            failed.extend(self.item_done(report, whole));
+        }
+        (result, failed)
+    }
+
+    /// Returns the report if it is about a failure.
+    fn item_done(&mut self, report: ItemReport, whole: Option<&str>) -> Option<ItemReport> {
+        let Some(line) = describe_item(&report) else {
+            return Some(report);
+        };
+        self.xml_log.record_item(&report);
+        // A transfer deletes only what it has moved.
+        let is_moved = whole.is_some() && report.action == ItemAction::DeleteRemote;
+        if !is_moved && whole != Some(report.path.as_str()) {
+            self.print(line);
+        }
+        None
+    }
+
+    fn print_connection(&mut self, progress: &TransferProgress, lost: &mut bool) {
+        match &progress.reconnecting {
+            Some(reason) if !*lost => {
+                self.print(format!(
+                    "Connection lost while transferring '{}': {reason}. Reconnecting...",
+                    progress.source
+                ));
+                *lost = true;
+            }
+            None if *lost => {
+                self.print(format!(
+                    "Connection restored, going on with '{}'.",
+                    progress.source
+                ));
+                *lost = false;
+            }
+            _ => {}
         }
     }
 
@@ -1330,10 +1671,22 @@ impl ScriptEngine {
     // -- sessions ------------------------------------------------------------------------------
 
     /// Finds the session for the parameter of `open`: a URL, a site (with an optional remote
-    /// directory after its name), or `[user[:password]@]host[:port][/path]` for SFTP.
-    fn resolve_target(&mut self, target: &str) -> CoreResult<SessionConfig> {
+    /// directory after its name), or `[user[:password]@]host[:port][/path]` for SFTP. The vault is
+    /// not opened for secrets of a site that are `given`. Also tells whether the remote directory has
+    /// to exist, which is not so for the one saved in a site.
+    fn resolve_target(
+        &mut self,
+        target: &str,
+        given: &Credentials,
+    ) -> CoreResult<(SessionConfig, bool)> {
         if target.contains("://") {
-            return parse_session_url(target);
+            return Ok((parse_session_url(target)?, true));
+        }
+        if let Some(reason) = &self.unreadable_sites {
+            return Err(invalid(format!(
+                "'{}' may be a saved site, but the saved sites could not be loaded: {reason}",
+                mask_session_url(target)
+            )));
         }
         let decoded = percent_decode(target);
         if let Some(store) = &self.sites {
@@ -1358,13 +1711,22 @@ impl ScriptEngine {
                     matches.then_some((site, rest))
                 });
             if let Some((site, remote_dir)) = found {
-                let mut cfg = site
-                    .to_session_config(&self.vault)
-                    .map_err(|e| CoreError::AuthFailed(e.to_string()))?;
-                if !remote_dir.is_empty() && remote_dir != "/" {
+                let (cfg, locked) = site.to_session_config_partial(&Vault::new_locked());
+                let mut with_given = cfg.clone();
+                given.clone().apply(&mut with_given)?;
+                let mut cfg = if !locked.missing_in(&cfg).is_empty()
+                    && locked.missing_in(&with_given).is_empty()
+                {
+                    cfg
+                } else {
+                    site.to_session_config(&self.vault)
+                        .map_err(|e| CoreError::AuthFailed(e.to_string()))?
+                };
+                let has_dir = !remote_dir.is_empty() && remote_dir != "/";
+                if has_dir {
                     cfg.initial_remote_dir = Some(remote_dir.to_string());
                 }
-                return Ok(cfg);
+                return Ok((cfg, has_dir));
             }
             let is_group = store.folders().iter().any(|f| f.eq_ignore_ascii_case(&decoded))
                 || store
@@ -1380,10 +1742,10 @@ impl ScriptEngine {
             "'{}' is not a saved site, connecting to it as an SFTP host.",
             mask_session_url(target)
         ));
-        Ok(cfg)
+        Ok((cfg, true))
     }
 
-    fn filezilla_site(&self, name: &str) -> CoreResult<SessionConfig> {
+    fn filezilla_site(name: &str) -> CoreResult<SessionConfig> {
         let path = match std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir).join("FileZilla"),
             None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -1394,20 +1756,27 @@ impl ScriptEngine {
         let xml = std::fs::read_to_string(&path).map_err(|_| {
             CoreError::NotFound(format!("FileZilla site manager file {}", path.display()))
         })?;
-        import_filezilla_xml(&xml, &self.vault)
+        // The passwords are encrypted only until they are read below. That must not need the vault of
+        // the sites, which can be locked by the Master Password.
+        let key = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
+        let vault = Vault::from_master_password(key);
+        import_filezilla_xml(&xml, &vault)
             .map_err(|e| invalid(e.to_string()))?
             .iter()
             .find(|site| {
                 site.name.eq_ignore_ascii_case(name)
                     || format!("{}/{}", site.folder, site.name).eq_ignore_ascii_case(name)
             })
-            .ok_or_else(|| invalid(format!("FileZilla site \"{name}\" was not found.")))?
-            .to_session_config(&self.vault)
+            .ok_or_else(|| {
+                let name = mask_session_url(name);
+                invalid(format!("FileZilla site \"{name}\" was not found."))
+            })?
+            .to_session_config(&vault)
             .map_err(|e| CoreError::AuthFailed(e.to_string()))
     }
 
-    /// Session configuration by the parameters and switches of `open`. Every switch is followed or
-    /// is an error. The flag tells that a password was given, but only the private key will be used.
+    /// Session configuration by the parameters and switches of `open`, and whether its remote
+    /// directory has to exist. Every switch is followed or is an error.
     fn session_config(&mut self, mut args: CommandArgs) -> CoreResult<(SessionConfig, bool)> {
         let raw_settings = args.settings("rawsettings")?;
         let params = args.params();
@@ -1418,13 +1787,6 @@ impl ScriptEngine {
             .first()
             .filter(|t| !t.is_empty())
             .ok_or_else(|| invalid("open requires a session URL or site name"))?;
-
-        let mut cfg = if args.has("filezilla") {
-            self.filezilla_site(target)?
-        } else {
-            self.resolve_target(target)?
-        };
-        let password_in_url = matches!(&cfg.auth, AuthMethod::Password(p) if !p.is_empty());
 
         for name in ["newpassword", "clientcert", "explicitssl"] {
             if args.has(name) {
@@ -1447,7 +1809,11 @@ impl ScriptEngine {
         {
             return Err(unsupported("Private key given directly instead of a file"));
         }
-        let password_given = password_in_url || credentials.password.is_some();
+        let (mut cfg, needs_dir) = if args.has("filezilla") {
+            (Self::filezilla_site(target)?, false)
+        } else {
+            self.resolve_target(target, &credentials)?
+        };
         credentials.apply(&mut cfg)?;
         if let Some(name) = args.switch("sessionname") {
             cfg.name = name;
@@ -1493,23 +1859,27 @@ impl ScriptEngine {
         if let Some(key) = host_key {
             cfg.expected_hostkey = Some(key);
         }
-        let password_unused = password_given && matches!(cfg.auth, AuthMethod::PrivateKey { .. });
-        Ok((cfg, password_unused))
+        Ok((cfg, needs_dir))
     }
 
     async fn cmd_open(&mut self, args: CommandArgs) -> CoreResult<()> {
-        let (mut cfg, password_unused) = self.session_config(args)?;
+        let (mut cfg, needs_dir) = self.session_config(args)?;
         let verifier = self.host_key_verifier(&mut cfg)?;
-        let fs = connect_session(&cfg, verifier).await.map_err(|e| match e {
-            CoreError::AuthFailed(reason) if password_unused => CoreError::AuthFailed(format!(
-                "{reason} (the private key was tried only, not the password)"
-            )),
-            other => other,
-        })?;
+        // The key given for the server says nothing about the host that its tunnel goes through.
+        let has_tunnel = cfg.ssh_tunnel.as_ref().is_some_and(|tunnel| tunnel.enabled);
+        let known_hosts = self
+            .known_hosts
+            .clone()
+            .filter(|_| cfg.expected_hostkey.is_none() || has_tunnel);
+        let fs = connect_session_with_known_hosts(&cfg, verifier, known_hosts).await?;
+        self.xml_log.set_session_name(&cfg.name);
 
-        let home = match cfg.initial_remote_dir {
-            Some(_) if cfg.protocol != Protocol::Local => None,
-            _ => fs.pwd().await.ok(),
+        let home = match self.enter_initial_dir(fs.as_ref(), &cfg, needs_dir).await {
+            Ok(home) => home,
+            Err(e) => {
+                let _ = fs.close().await;
+                return Err(e);
+            }
         };
         self.sessions.push(ScriptSession {
             name: cfg.name.clone(),
@@ -1520,14 +1890,67 @@ impl ScriptEngine {
         self.print_active_session();
         match &cfg.initial_local_dir {
             Some(dir) if !dir.as_os_str().is_empty() => {
-                self.change_local_dir(&dir.to_string_lossy())
+                self.change_local_dir(&expand_local_path(dir).to_string_lossy())
             }
             _ => Ok(()),
         }
     }
 
-    /// Turns the host key policy of `cfg` into a verifier. Only fingerprints of SSH host keys stay
-    /// in `cfg`, nothing else can be checked by the protocols.
+    /// Checks the remote directory of a session just connected, which not every protocol does
+    /// itself. One that does not have to exist is left for the home directory, as in the original.
+    /// Returns the home directory if it is known then.
+    async fn enter_initial_dir(
+        &mut self,
+        fs: &dyn RemoteFileSystem,
+        cfg: &SessionConfig,
+        needs_dir: bool,
+    ) -> CoreResult<Option<String>> {
+        let dir = cfg.initial_remote_dir.as_deref().map(str::trim).unwrap_or_default();
+        if dir.is_empty() || cfg.protocol == Protocol::Local {
+            return Ok(fs.pwd().await.ok());
+        }
+        let entered = match cfg.protocol {
+            // The server has entered it already.
+            protocol if is_ftp(protocol) => Ok(()),
+            // Its `cd` does not ask the server.
+            Protocol::S3 => match fs.stat(".").await {
+                Ok(entry) if !entry.is_dir() => {
+                    Err(CoreError::InvalidPath(format!("Not a directory: {}", entry.full_path)))
+                }
+                // The account can be one that may only write.
+                Err(CoreError::PermissionDenied(_)) => Ok(()),
+                // The answer is about an object. Whether there is a directory, only a list can tell.
+                Err(missing @ CoreError::NotFound(_)) => match fs.list_dir(".").await {
+                    Err(CoreError::PermissionDenied(_)) => Ok(()),
+                    Err(lost @ CoreError::ConnectionLost(_)) => Err(lost),
+                    _ => Err(missing),
+                },
+                res => res.map(drop),
+            },
+            _ => fs.cd(".").await.map(drop),
+        };
+        let error = match entered {
+            Ok(()) => return Ok(None),
+            Err(lost @ CoreError::ConnectionLost(_)) => return Err(lost),
+            Err(e) => e,
+        };
+        // A directory of S3 is not created by a command, so whatever the script stores next would
+        // get to the home directory without an error. That needs a directory that is missing.
+        let is_missing = matches!(error, CoreError::NotFound(_) | CoreError::InvalidPath(_));
+        let leaves = !needs_dir && (cfg.protocol != Protocol::S3 || is_missing);
+        let home = if leaves { fs.home_dir().await? } else { None };
+        let Some(home) = home else {
+            return Err(CoreError::InvalidPath(format!("Cannot open the directory '{dir}': {error}")));
+        };
+        let home = fs.cd(&home).await?;
+        self.print(format!(
+            "Warning: The directory '{dir}' of the site cannot be opened, staying in the home directory '{home}'. {error}"
+        ));
+        Ok(Some(home))
+    }
+
+    /// Turns the host key policy of `cfg` into a verifier. Only fingerprints stay in `cfg`, of an SSH
+    /// host key or of a TLS certificate. The user is asked for passwords whatever the policy is.
     fn host_key_verifier(&mut self, cfg: &mut SessionConfig) -> CoreResult<Arc<dyn HostKeyVerifier>> {
         let Some(spec) = cfg.expected_hostkey.take().filter(|s| !s.trim().is_empty()) else {
             return Ok(self.verifier.clone());
@@ -1537,7 +1960,10 @@ impl ScriptEngine {
             self.print("Warning: any host key or certificate is accepted, the identity of the server is not verified.");
         }
         match cfg.protocol {
-            Protocol::Sftp | Protocol::Scp if accept_any => Ok(Arc::new(AcceptAllHostKeyVerifier)),
+            Protocol::Sftp | Protocol::Scp if accept_any => Ok(Arc::new(VerifierPair {
+                keys: Arc::new(AcceptAllHostKeyVerifier),
+                user: self.verifier.clone(),
+            })),
             Protocol::Sftp | Protocol::Scp => {
                 let key = normalize_fingerprint(&spec)?;
                 if key != "acceptnew" {
@@ -1557,25 +1983,29 @@ impl ScriptEngine {
                         self.known_hosts.insert(Arc::new(store)).clone()
                     }
                 };
-                Ok(Arc::new(StoreHostKeyVerifier::new(
-                    store,
-                    VerifyPolicy::AcceptNew,
-                    None,
-                )))
-            }
-            Protocol::FtpsExplicit | Protocol::FtpsImplicit | Protocol::WebDavs | Protocol::S3 => {
-                if !accept_any {
-                    return Err(unsupported(
-                        "Verifying a TLS certificate by its fingerprint (-certificate, -hostkey)",
-                    ));
-                }
-                cfg.accept_invalid_certs = true;
-                Ok(self.verifier.clone())
+                Ok(Arc::new(VerifierPair {
+                    keys: Arc::new(StoreHostKeyVerifier::new(store, VerifyPolicy::AcceptNew, None)),
+                    user: self.verifier.clone(),
+                }))
             }
             Protocol::Ftp | Protocol::WebDav | Protocol::Local => Err(invalid(format!(
                 "Host key or certificate (-hostkey, -certificate) cannot be verified with {}",
                 cfg.protocol
             ))),
+            _ if accept_any => {
+                cfg.accept_invalid_certs = true;
+                Ok(self.verifier.clone())
+            }
+            Protocol::S3 if is_plain_http(cfg) => {
+                Err(invalid("A certificate (-certificate, -hostkey) cannot be verified without TLS"))
+            }
+            Protocol::FtpsExplicit | Protocol::FtpsImplicit | Protocol::WebDavs | Protocol::S3 => {
+                CertificatePins::parse(&spec)?;
+                cfg.expected_hostkey = Some(spec);
+                // Otherwise the fingerprint would not matter.
+                cfg.accept_invalid_certs = false;
+                Ok(self.verifier.clone())
+            }
         }
     }
 
@@ -1807,12 +2237,21 @@ impl ScriptEngine {
             }
             let name_mask = parse_mask(mask)?;
             let dir = absolute_remote(&cwd, dir, is_local);
-            let entries = match fs.list_dir(&dir).await {
-                Ok(entries) => entries,
-                Err(e) => {
-                    self.file_failed(e)?;
-                    Vec::new()
+            let entries = loop {
+                let error = match fs.list_dir(&dir).await {
+                    Ok(entries) => break Some(entries),
+                    Err(e) => e,
+                };
+                let message = describe_failure(&dir, &error.to_string());
+                if !self.file_failed(&dir, error).await? {
+                    // The command goes on, so it does not tell it itself.
+                    self.xml_log.record_failure(&message);
+                    break None;
                 }
+            };
+            let Some(entries) = entries else {
+                self.no_match(mask, None)?;
+                continue;
             };
             let count = items.len();
             items.extend(
@@ -1837,12 +2276,14 @@ impl ScriptEngine {
         let dir = match target {
             Some(target) => fs.cd(target).await?,
             None => {
-                let home = self
-                    .active
-                    .and_then(|index| self.sessions[index].home.clone())
-                    .ok_or_else(|| {
-                        invalid("The home directory is not known, because the session was opened in a specific directory. Use cd with the directory.")
-                    })?;
+                let known = self.active.and_then(|index| self.sessions[index].home.clone());
+                let home = match known {
+                    Some(home) => Some(home),
+                    None => fs.home_dir().await?,
+                };
+                let home = home.ok_or_else(|| {
+                    invalid("The home directory is not known, because the session was opened in a specific directory. Use cd with the directory.")
+                })?;
                 fs.cd(&home).await?
             }
         };
@@ -1859,27 +2300,48 @@ impl ScriptEngine {
             (dir, name) if is_mask(name) => (strip_remote_slash(dir, is_local), name),
             _ => (target, ""),
         };
-        let mut entries = fs.list_dir(dir).await?;
+        let path = full_remote_path(fs.as_ref(), dir).await;
+        let mut entries = loop {
+            let res = match fs.list_dir(dir).await {
+                Ok(entries) => break entries,
+                Err(e) => Err(e),
+            };
+            if let Some(error) = failure_text(&path, &res) {
+                self.xml_log.record_ls(&path, Err(&error));
+            }
+            if self.is_handled(&path, res).await? {
+                return Ok(());
+            }
+        };
         if !mask.is_empty() {
             let name_mask = parse_mask(mask)?;
             entries.retain(|entry| entry_matches(&name_mask, entry));
         }
-        self.xml_log.record_op("ls", target, true, None);
+        self.xml_log.record_ls(&path, Ok(&entries));
         if entries.is_empty() && !mask.is_empty() {
             return self.no_match(mask, None);
         }
-        for e in &entries {
-            let perms = e
-                .permissions
-                .map(|p| p.to_rwx_string())
-                .unwrap_or_else(|| "---------".into());
-            let k = if e.is_dir() { 'd' } else { '-' };
-            self.print(format!(
-                "{k}{perms} {:>10} {}",
-                format_size(e.size),
-                e.name
-            ));
+        for entry in &entries {
+            self.print(listing_line(entry, has_unix_listing(fs.protocol())));
         }
+        Ok(())
+    }
+
+    /// As in the original, its error is never skipped.
+    async fn cmd_stat(&mut self, path: &str) -> CoreResult<()> {
+        let fs = self.require_fs()?;
+        let full_path = full_remote_path(fs.as_ref(), path).await;
+        let path = strip_remote_slash(path, fs.protocol() == Protocol::Local);
+        let entry = match fs.lstat(path).await {
+            Ok(entry) => entry,
+            Err(e) => {
+                let e = e.about(&full_path);
+                self.xml_log.record_stat(&full_path, Err(&e.to_string()));
+                return Err(e);
+            }
+        };
+        self.xml_log.record_stat(&full_path, Ok(&entry));
+        self.print(listing_line(&entry, has_unix_listing(fs.protocol())));
         Ok(())
     }
 
@@ -1908,32 +2370,58 @@ impl ScriptEngine {
         Ok(())
     }
 
+    async fn cmd_mkdir(&mut self, path: &str) -> CoreResult<()> {
+        let fs = self.require_fs()?;
+        let full_path = full_remote_path(fs.as_ref(), path).await;
+        loop {
+            let res = fs.mkdir(path).await;
+            let error = failure_text(&full_path, &res);
+            self.xml_log.record_op("mkdir", &full_path, res.is_ok(), error.as_deref());
+            if self.is_handled(&full_path, res).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn cmd_ln(&mut self, target: &str, link: &str) -> CoreResult<()> {
+        let fs = self.require_fs()?;
+        let full_path = full_remote_path(fs.as_ref(), link).await;
+        loop {
+            let res = fs.symlink(target, link).await;
+            let error = failure_text(&full_path, &res);
+            if self.is_handled(&full_path, res).await? {
+                // The XML log has nothing for links, and the command does not tell it itself.
+                if let Some(error) = error {
+                    self.xml_log.record_failure(&error);
+                }
+                return Ok(());
+            }
+        }
+    }
+
     async fn cmd_call(&mut self, command: &str) -> CoreResult<()> {
         let command = command.trim();
         let fs = self.require_fs()?;
+        let cwd = fs.pwd().await.unwrap_or_default();
         let out = match fs.exec(command).await {
             Ok(o) => o,
             Err(e) => {
-                self.xml_log
-                    .record_call_details(command, "", &e.to_string(), None, false);
+                self.xml_log.record_call_details(command, &cwd, Err(&e.to_string()));
                 return Err(e);
             }
         };
-        let code = out.exit_code.unwrap_or(0);
-        let ok = code == 0;
-        self.xml_log
-            .record_call_details(command, &out.stdout, &out.stderr, out.exit_code, ok);
+        self.xml_log.record_call_details(command, &cwd, Ok(&out));
         for text in [&out.stdout, &out.stderr] {
             if !text.is_empty() {
                 self.print(text.trim_end());
             }
         }
-        if !ok {
-            return Err(CoreError::Protocol(format!(
+        match out.exit_code {
+            Some(code) if code != 0 => Err(CoreError::Protocol(format!(
                 "Remote command exited with code {code}"
-            )));
+            ))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     async fn cmd_checksum(&mut self, params: &[String]) -> CoreResult<()> {
@@ -1943,7 +2431,16 @@ impl ScriptEngine {
         if fs.stat(&params[1]).await?.is_dir() {
             return Err(CoreError::InvalidPath(format!("'{}' is not file!", params[1])));
         }
-        let digest = fs.checksum(&params[1], alg).await?;
+        let path = full_remote_path(fs.as_ref(), &params[1]).await;
+        let digest = match fs.checksum(&params[1], alg).await {
+            Ok(digest) => digest,
+            Err(e) => {
+                let e = e.about(&path);
+                self.xml_log.record_checksum(&path, &params[0], Err(&e.to_string()));
+                return Err(e);
+            }
+        };
+        self.xml_log.record_checksum(&path, &params[0], Ok(&digest));
         let name = split_remote(&params[1], fs.protocol() == Protocol::Local).1;
         self.print(format!("{digest} {name}"));
         Ok(())
@@ -1961,16 +2458,18 @@ impl ScriptEngine {
             }
         }
         for item in items {
-            // A link to a directory is deleted as a file, the directory stays.
-            let res = if item.is_dir() {
-                fs.remove_dir(&item.path, true).await
-            } else {
-                fs.remove_file(&item.path).await
-            };
-            self.record("rm", &item.path, &res);
-            match res {
-                Ok(()) => self.print(item.path),
-                Err(e) => self.file_failed(e)?,
+            loop {
+                // A link to a directory is deleted as a file, the directory stays.
+                let res = if item.is_dir() {
+                    fs.remove_dir(&item.path, true).await
+                } else {
+                    fs.remove_file(&item.path).await
+                };
+                let error = failure_text(&item.path, &res);
+                self.xml_log.record_rm(&item.path, item.is_dir(), error.as_deref());
+                if self.is_done(&item.path, &item.path, res).await? {
+                    break;
+                }
             }
         }
         Ok(())
@@ -1985,21 +2484,25 @@ impl ScriptEngine {
         }
         for param in params {
             let path = absolute_remote(&cwd, param, is_local);
-            let res = match fs.lstat(&path).await {
-                // Its files would be deleted from the directory the link points to.
-                Ok(entry) if entry.kind == EntryKind::Symlink => Err(CoreError::InvalidPath(
-                    format!("'{param}' is a symbolic link; use rm to delete the link"),
-                )),
-                Ok(entry) if !entry.is_dir() => Err(CoreError::InvalidPath(format!(
-                    "'{param}' is not a directory"
-                ))),
-                Ok(_) => fs.remove_dir(&path, true).await,
-                Err(e) => Err(e),
-            };
-            self.record("rmdir", &path, &res);
-            match res {
-                Ok(()) => self.print(path),
-                Err(e) => self.file_failed(e)?,
+            loop {
+                let entry = fs.lstat(&path).await;
+                let is_dir = entry.as_ref().is_ok_and(RemoteEntry::is_dir);
+                let res = match entry {
+                    // Its files would be deleted from the directory the link points to.
+                    Ok(entry) if entry.kind == EntryKind::Symlink => Err(CoreError::InvalidPath(
+                        format!("'{param}' is a symbolic link; use rm to delete the link"),
+                    )),
+                    Ok(entry) if !entry.is_dir() => Err(CoreError::InvalidPath(format!(
+                        "'{param}' is not a directory"
+                    ))),
+                    Ok(_) => fs.remove_dir(&path, true).await,
+                    Err(e) => Err(e),
+                };
+                let error = failure_text(&path, &res);
+                self.xml_log.record_rm(&path, is_dir, error.as_deref());
+                if self.is_done(&path, &path, res).await? {
+                    break;
+                }
             }
         }
         Ok(())
@@ -2009,11 +2512,13 @@ impl ScriptEngine {
         let fs = self.require_fs()?;
         let mode = parse_octal(&params[0])?;
         for item in self.remote_items(fs.as_ref(), &params[1..], false).await? {
-            let res = fs.chmod(&item.path, mode).await;
-            self.record("chmod", &item.path, &res);
-            match res {
-                Ok(()) => self.print(item.path),
-                Err(e) => self.file_failed(e)?,
+            loop {
+                let res = fs.chmod(&item.path, mode).await;
+                let error = failure_text(&item.path, &res);
+                self.xml_log.record_chmod(&item.path, mode, error.as_deref());
+                if self.is_done(&item.path, &item.path, res).await? {
+                    break;
+                }
             }
         }
         Ok(())
@@ -2059,26 +2564,28 @@ impl ScriptEngine {
                 ));
                 continue;
             }
-            let res = if item.path.starts_with(&format!("{destination}/")) {
-                Err(CoreError::InvalidPath(format!(
-                    "Target '{destination}' is a parent directory of '{}'",
-                    item.path
-                )))
-            } else if copy {
-                copy_to_new(fs.as_ref(), &item.path, &destination).await
-            } else {
-                fs.rename(&item.path, &destination, false).await
-            };
-            self.xml_log.record_move(
-                tag,
-                &item.path,
-                &destination,
-                res.is_ok(),
-                res.as_ref().err().map(|e| e.to_string()).as_deref(),
-            );
-            match res {
-                Ok(()) => self.print(format!("{} -> {destination}", item.path)),
-                Err(e) => self.file_failed(e)?,
+            let done = format!("{} -> {destination}", item.path);
+            let onto_parent = item.path.starts_with(&format!("{destination}/"));
+            loop {
+                let res = if onto_parent {
+                    Err(CoreError::InvalidPath(format!(
+                        "Target '{destination}' is a parent directory of '{}'",
+                        item.path
+                    )))
+                } else if copy {
+                    copy_to_new(fs.as_ref(), &item.path, &destination).await
+                } else {
+                    fs.rename(&item.path, &destination, false).await
+                };
+                let error = failure_text(&item.path, &res);
+                self.xml_log.record_move(tag, &item.path, &destination, error.as_deref());
+                if onto_parent {
+                    // As in the original, an error of the whole command, not of one file.
+                    return res;
+                }
+                if self.is_done(&item.path, &done, res).await? {
+                    break;
+                }
             }
         }
         Ok(())
@@ -2194,35 +2701,86 @@ impl ScriptEngine {
         OverwriteRules { hooks, refused }
     }
 
-    /// Reports the result of one transferred file or directory. The returned error does not end
-    /// the command, but it has to fail in the end.
-    fn transfer_done(
-        &mut self,
-        verb: &str,
-        source: &str,
-        target: &str,
-        is_dir: bool,
-        res: CoreResult<Option<u64>>,
-    ) -> CoreResult<Option<CoreError>> {
-        match res {
-            Ok(Some(bytes)) => {
-                self.print(format!(
-                    "{verb} {source} -> {target} ({})",
-                    format_size(bytes)
-                ));
-                Ok(None)
+    /// Transfers one file or directory, again as long as the user wants it.
+    async fn transfer(&mut self, command: &TransferCommand, item: TransferItem<'_>) -> CoreResult<()> {
+        let (source, target) = item.paths();
+        let rest = TransferRest::default();
+        let mut new_dirs = NewDirs::default();
+        loop {
+            let (progress_tx, progress) = mpsc::unbounded_channel();
+            let (report_tx, reports) = mpsc::unbounded_channel();
+            let mut hooks = command.rules.hooks.clone();
+            hooks.on_file_error = self.file_error_policy();
+            hooks.rest = Some(rest.clone());
+            hooks.report = Some(report_tx);
+            let attempt = Attempt {
+                command,
+                hooks,
+                remaining: rest.take_remaining(),
+                new_dirs: &mut new_dirs,
+                progress_tx: &progress_tx,
+            };
+            let transfer = Box::pin(item.transfer(attempt));
+            let (res, mut failures) =
+                self.with_messages(progress, reports, Some(&source), transfer).await;
+            let whole = |result| ItemReport {
+                action: item.action(),
+                path: source.clone(),
+                target: Some(target.clone()),
+                result,
+            };
+            let res = res.map_err(|error| match error {
+                CoreError::SomeFilesFailed { .. } => error,
+                error => {
+                    let ended = error.to_string();
+                    let error = command.rules.explain(error);
+                    let reason = Err(error.to_string());
+                    match failures.iter_mut().find(|report| is_error_of(&ended, report)) {
+                        Some(report) => report.result = reason,
+                        None => failures.push(whole(reason)),
+                    }
+                    error
+                }
+            });
+            for report in &failures {
+                self.xml_log.record_item(report);
             }
-            Ok(None) => {
-                self.print(format!("Skipped {source}"));
-                Ok(None)
+            if let Err(CoreError::SomeFilesFailed { failed, .. }) = &res {
+                let mode = command.opts.upload_chmod.map(apply_dir_execute_bits);
+                for (path, reason) in without_report(failed, &failures) {
+                    match mode.filter(|_| new_dirs.paths.contains(path)) {
+                        Some(mode) => self.xml_log.record_chmod(path, mode, Some(reason)),
+                        None => self.xml_log.record_item(&ItemReport {
+                            path: path.clone(),
+                            target: None,
+                            ..whole(Err(reason.clone()))
+                        }),
+                    }
+                }
             }
-            Err(e) if is_dir && self.batch_mode == BatchMode::Continue => {
-                // The rest of the directory was not transferred, that cannot pass as a success.
-                let message = format!("'{source}' was transferred only partially: {e}");
-                self.file_failed(e)?;
-                Ok(Some(CoreError::Protocol(message)))
+            let again = match res {
+                Ok(Some(summary)) => {
+                    self.transferred += summary.files_transferred;
+                    let line = describe_item(&whole(Ok(summary.bytes_transferred)));
+                    self.print(line.unwrap_or_default());
+                    false
+                }
+                Ok(None) => {
+                    self.print(format!("Skipped {source}"));
+                    false
+                }
+                Err(CoreError::SomeFilesFailed {
+                    transferred,
+                    failed,
+                }) => {
+                    self.transferred += transferred;
+                    self.files_failed(&source, failed).await?
+                }
+                Err(e) => self.file_failed(&source, e).await?,
+            };
+            if !again {
+                return Ok(());
             }
-            Err(e) => self.file_failed(e).map(|()| None),
         }
     }
 
@@ -2310,21 +2868,17 @@ impl ScriptEngine {
         )?;
 
         let rules = self.overwrite_rules(&mut opts, flags);
-        let mut failed = None;
-        for (source, (path, remote)) in sources.iter().zip(&jobs) {
-            let res = upload_item(&fs, path, remote, &opts, flags, &rules.hooks)
-                .await
-                .map_err(|e| rules.explain(e));
-            self.xml_log.record_upload(
-                source,
-                remote,
-                res.is_ok(),
-                res.as_ref().err().map(|e| e.to_string()).as_deref(),
-            );
-            let error = self.transfer_done("Uploaded", source, remote, path.is_dir(), res)?;
-            failed = failed.or(error);
+        let command = TransferCommand {
+            fs,
+            opts,
+            flags,
+            rules,
+        };
+        for (local, remote) in &jobs {
+            self.transfer(&command, TransferItem::Upload { local, remote })
+                .await?;
         }
-        failed.map_or(Ok(()), Err)
+        Ok(())
     }
 
     async fn cmd_get(&mut self, mut args: CommandArgs) -> CoreResult<()> {
@@ -2376,22 +2930,17 @@ impl ScriptEngine {
         )?;
 
         let rules = self.overwrite_rules(&mut opts, flags);
-        let mut failed = None;
+        let command = TransferCommand {
+            fs,
+            opts,
+            flags,
+            rules,
+        };
         for (item, local) in &jobs {
-            let res = download_item(&fs, item, local, &opts, flags, &rules.hooks)
-                .await
-                .map_err(|e| rules.explain(e));
-            let target = local.to_string_lossy();
-            self.xml_log.record_download(
-                &item.path,
-                &target,
-                res.is_ok(),
-                res.as_ref().err().map(|e| e.to_string()).as_deref(),
-            );
-            let error = self.transfer_done("Downloaded", &item.path, &target, item.is_dir(), res)?;
-            failed = failed.or(error);
+            self.transfer(&command, TransferItem::Download { item, local })
+                .await?;
         }
-        failed.map_or(Ok(()), Err)
+        Ok(())
     }
 
     async fn cmd_find(&mut self, mut args: CommandArgs) -> CoreResult<()> {
@@ -2441,7 +2990,6 @@ impl ScriptEngine {
                 entry.full_path
             ));
         }
-        self.xml_log.record_op("find", &root, true, None);
         Ok(())
     }
 
@@ -2503,6 +3051,7 @@ impl ScriptEngine {
             mirror,
             mask: transfer_options.mask.clone(),
             transfer_options,
+            newer_only,
             ..Default::default()
         };
 
@@ -2510,12 +3059,9 @@ impl ScriptEngine {
         let mut checklist =
             SyncEngine::compute_checklist(fs.as_ref(), &local_dir, &remote_dir, &opts).await?;
         checklist.retain(|item| {
-            let (source, target) = match item.kind {
-                SyncActionKind::UploadUpdate => (item.local_mtime, item.remote_mtime),
-                SyncActionKind::DownloadUpdate => (item.remote_mtime, item.local_mtime),
-                _ => return true,
-            };
-            criteria.compares_files() && (!newer_only || source > target)
+            let is_update =
+                matches!(item.kind, SyncActionKind::UploadUpdate | SyncActionKind::DownloadUpdate);
+            criteria.compares_files() || !is_update
         });
         if checklist.is_empty() {
             return self.nothing_to_do("Nothing to synchronize.".into());
@@ -2523,39 +3069,123 @@ impl ScriptEngine {
         if preview {
             self.print("Differences found:");
             for item in &checklist {
+                self.xml_log.record_difference(item, &local_dir, &remote_dir);
                 self.print(describe_sync_item(item));
             }
             return Ok(());
         }
 
         self.print("Synchronizing...");
-        let mut res = SyncEngine::execute_checklist(
-            fs.as_ref(),
-            &local_dir,
-            &remote_dir,
-            &checklist,
-            &opts,
-            None,
-            CancellationToken::new(),
-        )
-        .await;
-        if let (Ok(_), Some(mode)) = (&res, opts.transfer_options.upload_chmod) {
-            let new_dirs: Vec<String> = checklist
-                .iter()
-                .filter(|i| i.kind == SyncActionKind::MkDirRemote)
-                .map(|i| join_remote_path(&remote_dir, &i.relative_path))
-                .collect();
-            if let Err(e) = chmod_directories(fs.as_ref(), &new_dirs, mode).await {
-                res = Err(e);
-            }
+        let mut summary = SyncSummary::default();
+        let res = self
+            .run_checklist(fs.as_ref(), &local_dir, &remote_dir, checklist, &opts, &mut summary)
+            .await;
+        self.transferred = summary.uploaded + summary.downloaded;
+        let res = res.and_then(|()| self.check_failed());
+        let is_any_done = summary.uploaded
+            + summary.downloaded
+            + summary.deleted_remote
+            + summary.deleted_local
+            + summary.dirs_created
+            > 0;
+        if is_any_done || matches!(res, Ok(()) | Err(CoreError::SomeFilesFailed { .. })) {
+            self.print(format!(
+                "Synchronized: {} uploaded, {} downloaded, {} deleted remote, {} deleted local",
+                summary.uploaded, summary.downloaded, summary.deleted_remote, summary.deleted_local
+            ));
         }
-        self.record("synchronize", &remote_dir, &res);
-        let summary = res?;
-        self.print(format!(
-            "Synchronized: {} uploaded, {} downloaded, {} deleted remote, {} deleted local",
-            summary.uploaded, summary.downloaded, summary.deleted_remote, summary.deleted_local
-        ));
-        Ok(())
+        res
+    }
+
+    /// Does what the comparison has found, and what has failed again as long as the user wants it.
+    async fn run_checklist(
+        &mut self,
+        fs: &dyn RemoteFileSystem,
+        local_dir: &Path,
+        remote_dir: &str,
+        mut checklist: Vec<SyncChecklistItem>,
+        opts: &SyncOptions,
+        summary: &mut SyncSummary,
+    ) -> CoreResult<()> {
+        // New directories that have not got their permissions yet.
+        let mut new_dirs: Vec<String> = Vec::new();
+        let mut rest = None;
+        loop {
+            let (progress_tx, progress) = mpsc::unbounded_channel();
+            let (report_tx, reports) = mpsc::unbounded_channel();
+            let hooks = SyncHooks {
+                on_file_error: self.file_error_policy(),
+                rest: rest.take(),
+                report: Some(report_tx),
+                ..Default::default()
+            };
+            let run = SyncEngine::run_checklist(
+                fs,
+                local_dir,
+                remote_dir,
+                &checklist,
+                opts,
+                Some(&progress_tx),
+                CancellationToken::new(),
+                hooks,
+            );
+            let (mut outcome, failures) =
+                self.with_messages(progress, reports, None, Box::pin(run)).await;
+            summary.uploaded += outcome.summary.uploaded;
+            summary.downloaded += outcome.summary.downloaded;
+            summary.deleted_remote += outcome.summary.deleted_remote;
+            summary.deleted_local += outcome.summary.deleted_local;
+            summary.dirs_created += outcome.summary.dirs_created;
+            // The error it has ended with is reported by the caller.
+            let (mut failed, kept) = sync_failures(&outcome);
+            let mut end = sync_end_error(&mut outcome);
+            for report in &failures {
+                self.xml_log.record_item(report);
+            }
+            if let (None, Some(mode)) = (&end, opts.transfer_options.upload_chmod) {
+                let undone: HashSet<&str> = outcome
+                    .undone
+                    .iter()
+                    .filter(|u| u.item.kind == SyncActionKind::MkDirRemote)
+                    .map(|u| u.item.relative_path.as_str())
+                    .collect();
+                let created = checklist.iter().filter(|i| {
+                    i.kind == SyncActionKind::MkDirRemote
+                        && !undone.contains(i.relative_path.as_str())
+                });
+                new_dirs.extend(created.map(|i| join_remote_path(remote_dir, &i.relative_path)));
+                let policy = self.file_error_policy();
+                let changed =
+                    chmod_directories(fs, &new_dirs, mode, &opts.transfer_options, policy).await;
+                match changed {
+                    Ok(refused) => {
+                        for (dir, reason) in &refused {
+                            let mode = apply_dir_execute_bits(mode);
+                            self.xml_log.record_chmod(dir, mode, Some(reason));
+                        }
+                        new_dirs = refused.iter().map(|(dir, _)| dir.clone()).collect();
+                        failed.extend(refused);
+                    }
+                    Err(e) => end = Some(e),
+                }
+            }
+            if kept > 0 {
+                self.print(format!(
+                    "{kept} item(s) were not deleted, because of the errors below."
+                ));
+            }
+            if let Some(error) = end {
+                for (path, reason) in &failed {
+                    self.print(format!("Error: {}", describe_failure(path, reason)));
+                }
+                return Err(error);
+            }
+            if failed.is_empty() || !self.files_failed(remote_dir, failed).await? {
+                return Ok(());
+            }
+            checklist = outcome.undone.into_iter().map(|u| u.item).collect();
+            rest = Some(outcome.rest);
+        }
     }
 
     /// Uploads changes of a local directory until [`WatchInterrupt::stop`] is called.
@@ -2584,14 +3214,16 @@ impl ScriptEngine {
         let res = loop {
             tokio::select! {
                 _ = stopped.cancelled() => break Ok(()),
-                line = log_rx.recv() => match line {
+                entry = log_rx.recv() => match entry {
                     None => break Err(CoreError::Protocol("Watching for changes has ended".into())),
-                    Some(line) if line.contains("] Error ") => {
-                        if let Err(e) = self.file_failed(CoreError::Protocol(line)) {
-                            break Err(e);
+                    Some(WatchLog::Error(line)) => {
+                        if self.file_error_policy() == FileErrorPolicy::Stop {
+                            break Err(CoreError::Protocol(line));
                         }
+                        // The watcher tries it again on its own.
+                        self.print(format!("Error: {line}"));
                     }
-                    Some(line) => self.print(line),
+                    Some(WatchLog::Info(line) | WatchLog::Changed(line)) => self.print(line),
                 },
             }
         };
@@ -2671,8 +3303,9 @@ impl SyncCriteria {
     fn criterion(self) -> SyncCriterion {
         match (self.time, self.size) {
             (true, true) => SyncCriterion::Both,
-            (false, true) => SyncCriterion::Size,
-            _ => SyncCriterion::Time,
+            (true, false) => SyncCriterion::Time,
+            // Only the time makes the transferred files keep theirs.
+            _ => SyncCriterion::Size,
         }
     }
 }
@@ -2714,6 +3347,56 @@ fn describe_sync_item(item: &SyncChecklistItem) -> String {
     }
 }
 
+/// With these, the original shows the type of a file as the server has written it.
+fn has_unix_listing(protocol: Protocol) -> bool {
+    matches!(protocol, Protocol::Sftp | Protocol::Scp)
+}
+
+/// Line of `ls` and `stat`, see `TRemoteFile::GetListingStr`. The number of blocks is not known.
+fn listing_line(entry: &RemoteEntry, unix_letters: bool) -> String {
+    let kind = match (entry.kind, unix_letters) {
+        (EntryKind::Directory, true) => 'd',
+        (EntryKind::Directory, false) => 'D',
+        (EntryKind::Symlink, true) => 'l',
+        (EntryKind::Symlink, false) => 'L',
+        _ => '-',
+    };
+    let rights = entry
+        .permissions
+        .map_or_else(|| "---------".to_string(), FilePermissions::to_rwx_string);
+    let link = match entry.kind {
+        EntryKind::Symlink => {
+            format!(" -> {}", entry.symlink_target.as_deref().unwrap_or_default())
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{kind}{rights} {:>3} {:<8} {:<8} {:>9} {:<12} {}{link}",
+        0,
+        entry.owner.as_deref().unwrap_or_default(),
+        entry.group.as_deref().unwrap_or_default(),
+        entry.size,
+        listing_time(entry.modified, entry.time_precision),
+        entry.name
+    )
+}
+
+/// `ModificationStr`
+fn listing_time(modified: Option<SystemTime>, precision: TimePrecision) -> String {
+    let format = match precision {
+        TimePrecision::Day => "%b %e %Y",
+        TimePrecision::Minute => "%b %e %k:%M",
+        TimePrecision::Second => "%b %e %k:%M:%S %Y",
+    };
+    modified.map_or_else(String::new, |time| {
+        chrono::DateTime::<Local>::from(time).format(format).to_string()
+    })
+}
+
+fn is_plain_http(cfg: &SessionConfig) -> bool {
+    cfg.s3_endpoint.as_deref().is_some_and(|url| url.starts_with("http://"))
+}
+
 fn is_ftp(protocol: Protocol) -> bool {
     matches!(
         protocol,
@@ -2748,6 +3431,9 @@ fn read_passwords_from_files(cfg: &mut SessionConfig) -> CoreResult<()> {
         }
     }
     read_auth(&mut cfg.auth)?;
+    if let Some(password) = &mut cfg.extra_password {
+        read(password)?;
+    }
     if let Some(tunnel) = &mut cfg.ssh_tunnel {
         read_auth(&mut tunnel.auth)?;
     }
@@ -2823,15 +3509,142 @@ async fn copy_to_new(fs: &dyn RemoteFileSystem, from: &str, to: &str) -> CoreRes
     }
 }
 
+/// Message about a file that failed. Not every error tells which file it is about.
+pub fn describe_failure(path: &str, reason: &str) -> String {
+    if reason.contains(path) {
+        reason.to_string()
+    } else {
+        format!("{path}: {reason}")
+    }
+}
+
+/// Error text about `path` for the XML log, `None` for a success.
+fn failure_text<T>(path: &str, res: &CoreResult<T>) -> Option<String> {
+    res.as_ref().err().map(|e| describe_failure(path, &e.to_string()))
+}
+
+/// Each of them was printed when it failed.
+fn describe_failed_count(failed: &[(String, String)]) -> String {
+    format!("{} item(s) failed.", failed.len())
+}
+
+/// Line about an item that was done, `None` for one that has failed.
+pub fn describe_item(report: &ItemReport) -> Option<String> {
+    let bytes = *report.result.as_ref().ok()?;
+    let path = &report.path;
+    let transferred = |verb: &str| {
+        let target = report.target.as_deref().unwrap_or_default();
+        format!("{verb} {path} -> {target} ({})", format_size(bytes))
+    };
+    Some(match report.action {
+        ItemAction::Upload => transferred("Uploaded"),
+        ItemAction::Download => transferred("Downloaded"),
+        ItemAction::MkDirRemote | ItemAction::MkDirLocal => format!("Created directory {path}"),
+        ItemAction::DeleteRemote | ItemAction::DeleteLocal => format!("'{path}' deleted"),
+        ItemAction::SetTimeRemote | ItemAction::SetTimeLocal => format!("Set time of {path}"),
+    })
+}
+
+/// Whether a transfer has ended with the error of this file. A path may have been added to it since
+/// then, see [`CoreError::about`].
+fn is_error_of(error: &str, report: &ItemReport) -> bool {
+    report.result.as_ref().is_err_and(|reason| {
+        let (kind, text) = reason.split_once(": ").unwrap_or(("", reason));
+        error.starts_with(kind) && error.ends_with(text)
+    })
+}
+
+/// Those of the failed items that no report is about, for example a directory that cannot be read.
+fn without_report<'a>(
+    failed: &'a [(String, String)],
+    reports: &'a [ItemReport],
+) -> impl Iterator<Item = &'a (String, String)> {
+    // The report of a link is about the file it leads to.
+    let is_listed = |report: &ItemReport| failed.iter().any(|(path, _)| *path == report.path);
+    failed.iter().filter(move |(path, reason)| {
+        !reports.iter().any(|report| {
+            report.path == *path
+                || (report.result.as_ref() == Err(reason) && !is_listed(report))
+        })
+    })
+}
+
+/// The error that has ended a synchronization, with the item it is about. `None` when all was at
+/// least tried. As it is taken out of the outcome, [`sync_failures`] has to be asked before.
+pub fn sync_end_error(outcome: &mut SyncOutcome) -> Option<CoreError> {
+    let error = outcome.error.take_if(|e| !matches!(e, CoreError::SomeFilesFailed { .. }))?;
+    let reason = UndoneReason::Failed(error.to_string());
+    match outcome.undone.iter().find(|undone| undone.reason == reason) {
+        Some(undone) => Some(error.about(&undone.path)),
+        None => Some(error),
+    }
+}
+
+/// Paths and reasons of what has failed in a synchronization, and the number of items that were not
+/// deleted because of that. The error that has ended it is not among them.
+pub fn sync_failures(outcome: &SyncOutcome) -> (Vec<(String, String)>, usize) {
+    let end = outcome
+        .error
+        .as_ref()
+        .filter(|e| !matches!(e, CoreError::SomeFilesFailed { .. }))
+        .map(|e| e.to_string());
+    let mut failed = Vec::new();
+    let mut kept = 0;
+    for undone in &outcome.undone {
+        match &undone.reason {
+            UndoneReason::NotTransferred(_) | UndoneReason::NotEmptied(_) => kept += 1,
+            UndoneReason::NotReached => {}
+            UndoneReason::Failed(error) if Some(error) == end.as_ref() => {}
+            UndoneReason::Failed(_) | UndoneReason::NoDirectory(_) => {
+                failed.push((undone.path.clone(), undone.reason.to_string()));
+            }
+        }
+    }
+    (failed, kept)
+}
+
+/// Result of the transfer of one file, `None` when it was skipped.
+fn file_summary(outcome: FileTransferOutcome) -> Option<TransferSummary> {
+    match outcome {
+        FileTransferOutcome::Transferred(bytes) => Some(TransferSummary {
+            files_transferred: 1,
+            bytes_transferred: bytes,
+            ..Default::default()
+        }),
+        FileTransferOutcome::Skipped => None,
+    }
+}
+
 /// Uploads one file or directory. Returns `None` when it was skipped.
 async fn upload_item(
-    fs: &Arc<dyn RemoteFileSystem>,
+    attempt: Attempt<'_>,
     local: &Path,
     remote: &str,
-    opts: &TransferOptions,
-    flags: TransferFlags,
-    hooks: &TransferHooks,
-) -> CoreResult<Option<u64>> {
+) -> CoreResult<Option<TransferSummary>> {
+    let Attempt {
+        command,
+        hooks,
+        remaining,
+        new_dirs,
+        progress_tx,
+    } = attempt;
+    let TransferCommand {
+        fs, opts, flags, ..
+    } = command;
+    let dir_mode = opts
+        .upload_chmod
+        .filter(|_| fs.capabilities().contains(FsCapabilities::CHMOD));
+    if let Some(mode) = dir_mode.filter(|_| new_dirs.files_done) {
+        // The source is not needed any more, and with `-delete` it is gone.
+        let failed = new_dirs.chmod(fs.as_ref(), mode, opts, hooks.on_file_error).await?;
+        if failed.is_empty() {
+            return Ok(Some(TransferSummary::default()));
+        }
+        return Err(CoreError::SomeFilesFailed {
+            transferred: 0,
+            failed,
+        });
+    }
     let meta = std::fs::metadata(local)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
@@ -2855,44 +3668,62 @@ async fn upload_item(
     }
 
     if meta.is_dir() {
-        let mode = opts
-            .upload_chmod
-            .filter(|_| fs.capabilities().contains(FsCapabilities::CHMOD));
-        let new_dirs = match mode {
-            Some(_) => missing_remote_dirs(fs.as_ref(), local, remote, opts).await?,
-            None => Vec::new(),
-        };
+        if dir_mode.is_some() {
+            new_dirs.add(missing_remote_dirs(fs.as_ref(), local, remote, opts).await);
+        }
         let cancel = CancellationToken::new();
-        let hooks = hooks.clone();
-        let summary = if flags.delete {
+        let on_file_error = hooks.on_file_error;
+        let result = if let Some(remaining) = remaining {
+            continue_transfer(command, hooks, remaining, progress_tx).await
+        } else if flags.delete {
             TransferEngine::move_dir_local_to_remote_with_hooks(
                 fs.clone(),
                 local,
                 remote,
                 opts,
-                None,
+                Some(progress_tx),
                 cancel,
                 hooks,
             )
-            .await?
+            .await
         } else {
             TransferEngine::upload_dir_recursive_with_hooks(
                 fs.clone(),
                 local,
                 remote,
                 opts,
-                None,
+                Some(progress_tx),
                 cancel,
                 hooks,
             )
-            .await?
+            .await
         };
-        if let Some(mode) = mode {
-            chmod_directories(fs.as_ref(), &new_dirs, mode).await?;
+        let (transferred, mut failed) = match &result {
+            Ok(summary) => (summary.files_transferred, Vec::new()),
+            Err(CoreError::SomeFilesFailed {
+                transferred,
+                failed,
+            }) => (*transferred, failed.clone()),
+            Err(_) => return result.map(Some),
+        };
+        new_dirs.files_done = result.is_ok();
+        if let Some(mode) = dir_mode {
+            let refused = new_dirs.chmod(fs.as_ref(), mode, opts, on_file_error).await?;
+            if !refused.is_empty() {
+                failed.extend(refused);
+                return Err(CoreError::SomeFilesFailed {
+                    transferred,
+                    failed,
+                });
+            }
         }
-        return Ok(Some(summary.bytes_transferred));
+        return result.map(Some);
     }
 
+    if let Some(remaining) = remaining {
+        let summary = continue_transfer(command, hooks, remaining, progress_tx).await?;
+        return Ok(Some(summary));
+    }
     let mut opts = opts.clone();
     match fs.stat(remote).await {
         Ok(entry) if entry.is_dir() => return Err(directory_target_error(remote)),
@@ -2900,37 +3731,75 @@ async fn upload_item(
         Err(CoreError::NotFound(_)) if flags.resume => opts.overwrite = OverwritePolicy::Resume,
         _ => {}
     }
-    let outcome = TransferEngine::upload_file_with_hooks(
-        fs.as_ref(),
-        local,
-        remote,
-        &opts,
+    let (id, cancel) = (Uuid::new_v4(), CancellationToken::new());
+    let progress_tx = Some(progress_tx);
+    let outcome = if flags.delete {
+        TransferEngine::move_file_local_to_remote_with_hooks(
+            fs.as_ref(),
+            local,
+            remote,
+            &opts,
+            id,
+            progress_tx,
+            cancel,
+            hooks,
+        )
+        .await?
+    } else {
+        TransferEngine::upload_file_with_hooks(
+            fs.as_ref(),
+            local,
+            remote,
+            &opts,
+            id,
+            progress_tx,
+            cancel,
+            hooks,
+        )
+        .await?
+    };
+    Ok(file_summary(outcome))
+}
+
+/// Does only what an earlier attempt has left.
+async fn continue_transfer(
+    command: &TransferCommand,
+    hooks: TransferHooks,
+    remaining: RemainingTransfer,
+    progress_tx: &mpsc::UnboundedSender<TransferProgress>,
+) -> CoreResult<TransferSummary> {
+    TransferEngine::continue_transfer(
+        command.fs.clone(),
+        remaining,
+        &command.opts,
         Uuid::new_v4(),
-        None,
+        Some(progress_tx),
         CancellationToken::new(),
-        hooks.clone(),
+        hooks,
     )
-    .await?;
-    match outcome {
-        FileTransferOutcome::Transferred(bytes) => {
-            if flags.delete {
-                std::fs::remove_file(local)?;
-            }
-            Ok(Some(bytes))
-        }
-        FileTransferOutcome::Skipped => Ok(None),
-    }
+    .await
 }
 
 /// Downloads one file or directory. Returns `None` when it was skipped.
 async fn download_item(
-    fs: &Arc<dyn RemoteFileSystem>,
+    attempt: Attempt<'_>,
     item: &RemoteItem,
     local: &Path,
-    opts: &TransferOptions,
-    flags: TransferFlags,
-    hooks: &TransferHooks,
-) -> CoreResult<Option<u64>> {
+) -> CoreResult<Option<TransferSummary>> {
+    let Attempt {
+        command,
+        hooks,
+        remaining,
+        progress_tx,
+        ..
+    } = attempt;
+    if let Some(remaining) = remaining {
+        let summary = continue_transfer(command, hooks, remaining, progress_tx).await?;
+        return Ok(Some(summary));
+    }
+    let TransferCommand {
+        fs, opts, flags, ..
+    } = command;
     let entry = match &item.entry {
         Some(entry) if entry.kind != EntryKind::Symlink => entry.clone(),
         Some(_) => {
@@ -2960,14 +3829,13 @@ async fn download_item(
 
     if entry.is_dir() {
         let cancel = CancellationToken::new();
-        let hooks = hooks.clone();
         let summary = if flags.delete {
             TransferEngine::move_dir_remote_to_local_with_hooks(
                 fs.clone(),
                 &item.path,
                 local,
                 opts,
-                None,
+                Some(progress_tx),
                 cancel,
                 hooks,
             )
@@ -2978,13 +3846,13 @@ async fn download_item(
                 &item.path,
                 local,
                 opts,
-                None,
+                Some(progress_tx),
                 cancel,
                 hooks,
             )
             .await?
         };
-        return Ok(Some(summary.bytes_transferred));
+        return Ok(Some(summary));
     }
 
     if local.is_dir() {
@@ -2995,35 +3863,44 @@ async fn download_item(
         // Completes a partial transfer, there is no target file to decide about.
         opts.overwrite = OverwritePolicy::Resume;
     }
-    let outcome = TransferEngine::download_file_with_hooks(
-        fs.as_ref(),
-        &item.path,
-        local,
-        &opts,
-        Uuid::new_v4(),
-        None,
-        CancellationToken::new(),
-        hooks.clone(),
-    )
-    .await?;
-    match outcome {
-        FileTransferOutcome::Transferred(bytes) => {
-            if flags.delete {
-                fs.remove_file(&item.path).await?;
-            }
-            Ok(Some(bytes))
-        }
-        FileTransferOutcome::Skipped => Ok(None),
-    }
+    let (id, cancel) = (Uuid::new_v4(), CancellationToken::new());
+    let progress_tx = Some(progress_tx);
+    let outcome = if flags.delete {
+        TransferEngine::move_file_remote_to_local_with_hooks(
+            fs.as_ref(),
+            &item.path,
+            local,
+            &opts,
+            id,
+            progress_tx,
+            cancel,
+            hooks,
+        )
+        .await?
+    } else {
+        TransferEngine::download_file_with_hooks(
+            fs.as_ref(),
+            &item.path,
+            local,
+            &opts,
+            id,
+            progress_tx,
+            cancel,
+            hooks,
+        )
+        .await?
+    };
+    Ok(file_summary(outcome))
 }
 
-/// Remote directories that the upload of `local` to `remote` is going to create.
+/// Remote directories that the upload of `local` to `remote` is going to create. What cannot be
+/// read is left out here, the upload reports it.
 async fn missing_remote_dirs(
     fs: &dyn RemoteFileSystem,
     local: &Path,
     remote: &str,
     opts: &TransferOptions,
-) -> CoreResult<Vec<String>> {
+) -> Vec<String> {
     let is_local = fs.protocol() == Protocol::Local;
     let mut missing = Vec::new();
     let mut stack = vec![(local.to_path_buf(), remote.to_string(), String::new())];
@@ -3031,9 +3908,8 @@ async fn missing_remote_dirs(
         if matches!(fs.stat(&remote).await, Err(CoreError::NotFound(_))) {
             missing.push(remote.clone());
         }
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -3048,25 +3924,43 @@ async fn missing_remote_dirs(
             }
         }
     }
-    Ok(missing)
+    missing
 }
 
 /// Sets permissions of new directories, adding the right to enter them (`AddXToDirectories`).
+/// Returns those where it was refused, unless that ends it or is to be ignored.
 async fn chmod_directories(
     fs: &dyn RemoteFileSystem,
     dirs: &[String],
     mode: u32,
-) -> CoreResult<()> {
+    opts: &TransferOptions,
+    on_file_error: FileErrorPolicy,
+) -> CoreResult<Vec<(String, String)>> {
+    let mode = apply_dir_execute_bits(mode);
+    let mut refused = Vec::new();
     if !fs.capabilities().contains(FsCapabilities::CHMOD) {
-        return Ok(());
+        return Ok(refused);
     }
     for dir in dirs {
         // A directory excluded by the mask or as an empty one was not created.
-        if fs.stat(dir).await.is_ok() {
-            fs.chmod(dir, apply_dir_execute_bits(mode)).await?;
+        if matches!(fs.stat(dir).await, Err(CoreError::NotFound(_))) {
+            continue;
         }
+        let error = match fs.chmod(dir, mode).await {
+            Err(e) if e.ends_transfer() => return Err(e),
+            Err(e) if !opts.ignore_permission_errors => CoreError::PermissionsNotSet {
+                path: dir.clone(),
+                mode,
+                reason: e.to_string(),
+            },
+            _ => continue,
+        };
+        if on_file_error == FileErrorPolicy::Stop {
+            return Err(error);
+        }
+        refused.push((dir.clone(), error.to_string()));
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// Applies `-rawtransfersettings`, with names as in `WinSCP.ini`. A setting that cannot be
@@ -3133,8 +4027,9 @@ fn apply_raw_transfer_settings(
             "includefilemask" => include_mask = Some(value.clone()),
             "excludefilemask" => exclude_mask = Some(value.clone()),
             "negativeexclude" => negative_exclude = flag()?,
+            "ignorepermerrors" => opts.ignore_permission_errors = flag()?,
             // No effect on the result of a script.
-            "calculatesize" | "encryptnewfiles" | "ignorepermerrors" => {}
+            "calculatesize" | "encryptnewfiles" => {}
             // Accepted only with the value that matches what RustSCP does anyway.
             "addxtodirectories" if flag()? => {}
             "preservetimedirs" | "preservereadonly" | "cleararchive" | "removectrlz"
@@ -3264,7 +4159,23 @@ mod tests {
     struct MemFs {
         nodes: Nodes,
         cwd: Mutex<String>,
-        protocol: Protocol,
+        protocol: Mutex<Protocol>,
+        /// Paths where everything except `stat` is refused.
+        broken: Mutex<HashSet<String>>,
+        /// Paths of files that were written.
+        writes: Mutex<Vec<String>>,
+        /// Number of bytes after which writing fails, once.
+        write_quota: Arc<Mutex<Option<usize>>>,
+        /// How it fails. The connection is lost by default.
+        write_error: Arc<Mutex<std::io::ErrorKind>>,
+        /// The server can neither copy files nor change their permissions, nor create links.
+        basic: Mutex<bool>,
+        /// Nothing may be listed.
+        no_lists: Mutex<bool>,
+        /// Paths where only changes of the permissions are refused.
+        fixed_modes: Mutex<HashSet<String>>,
+        /// What the server tells about the home directory.
+        home: Mutex<Option<String>>,
     }
 
     impl MemFs {
@@ -3272,7 +4183,15 @@ mod tests {
             let fs = Self {
                 nodes: Arc::default(),
                 cwd: Mutex::new("/home".into()),
-                protocol: Protocol::Sftp,
+                protocol: Mutex::new(Protocol::Sftp),
+                broken: Mutex::default(),
+                writes: Mutex::default(),
+                write_quota: Arc::default(),
+                write_error: Arc::new(Mutex::new(std::io::ErrorKind::ConnectionReset)),
+                basic: Mutex::default(),
+                no_lists: Mutex::default(),
+                fixed_modes: Mutex::default(),
+                home: Mutex::default(),
             };
             fs.dir("/");
             fs.dir("/home");
@@ -3320,6 +4239,36 @@ mod tests {
             self.nodes.lock().unwrap().keys().cloned().collect()
         }
 
+        fn set_broken(&self, paths: &[&str]) {
+            *self.broken.lock().unwrap() = paths.iter().map(|p| p.to_string()).collect();
+        }
+
+        fn set_fixed_modes(&self, paths: &[&str]) {
+            *self.fixed_modes.lock().unwrap() = paths.iter().map(|p| p.to_string()).collect();
+        }
+
+        fn check_mode(&self, path: &str) -> CoreResult<()> {
+            match self.fixed_modes.lock().unwrap().contains(&self.absolute(path)) {
+                true => Err(CoreError::PermissionDenied("fixed mode".into())),
+                false => Ok(()),
+            }
+        }
+
+        /// The message does not tell the path, as with some servers.
+        fn check(&self, path: &str) -> CoreResult<()> {
+            if self.broken.lock().unwrap().contains(&self.absolute(path)) {
+                return Err(CoreError::PermissionDenied("simulated".into()));
+            }
+            Ok(())
+        }
+
+        fn check_extra(&self, command: &str) -> CoreResult<()> {
+            match *self.basic.lock().unwrap() {
+                true => Err(CoreError::UnsupportedCapability(command.into())),
+                false => Ok(()),
+            }
+        }
+
         fn absolute(&self, path: &str) -> String {
             rscp_core::normalize_remote_path(&join_remote_path(&self.cwd.lock().unwrap(), path))
         }
@@ -3346,12 +4295,16 @@ mod tests {
                 permissions: Some(FilePermissions::new(node.mode)),
                 owner: None,
                 group: None,
-                symlink_target: None,
+                symlink_target: (node.kind == EntryKind::Symlink).then(|| node.target.clone()),
                 time_precision: Default::default(),
             })
         }
 
         fn list(&self, path: &str) -> CoreResult<Vec<RemoteEntry>> {
+            if *self.no_lists.lock().unwrap() {
+                return Err(CoreError::PermissionDenied("no lists".into()));
+            }
+            self.check(path)?;
             let dir = self.entry(path, true)?;
             if !dir.is_dir() {
                 return Err(CoreError::InvalidPath(dir.full_path));
@@ -3375,6 +4328,7 @@ mod tests {
         }
 
         fn remove(&self, path: &str, dir: bool, recursive: bool) -> CoreResult<()> {
+            self.check(path)?;
             let entry = self.entry(path, false)?;
             if entry.is_dir() != dir {
                 return Err(CoreError::InvalidPath(entry.full_path));
@@ -3389,6 +4343,7 @@ mod tests {
         }
 
         fn transfer(&self, from: &str, to: &str, keep: bool) -> CoreResult<()> {
+            self.check(from)?;
             let (from, to) = (self.entry(from, false)?.full_path, self.absolute(to));
             let mut nodes = self.nodes.lock().unwrap();
             let moved: Vec<(String, Node)> = nodes
@@ -3407,6 +4362,8 @@ mod tests {
     struct MemWriter {
         nodes: Nodes,
         path: String,
+        quota: Arc<Mutex<Option<usize>>>,
+        error: Arc<Mutex<std::io::ErrorKind>>,
     }
 
     impl AsyncWrite for MemWriter {
@@ -3415,9 +4372,16 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
+            let mut quota = self.quota.lock().unwrap();
+            let n = buf.len().min(quota.unwrap_or(usize::MAX));
+            if n == 0 && !buf.is_empty() {
+                *quota = None;
+                return Poll::Ready(Err((*self.error.lock().unwrap()).into()));
+            }
+            *quota = quota.map(|left| left - n);
             let mut nodes = self.nodes.lock().unwrap();
-            nodes.get_mut(&self.path).unwrap().data.extend(buf);
-            Poll::Ready(Ok(buf.len()))
+            nodes.get_mut(&self.path).unwrap().data.extend(&buf[..n]);
+            Poll::Ready(Ok(n))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -3429,7 +4393,7 @@ mod tests {
         }
     }
 
-    /// `async fn` of the trait written without the `async_trait` macro, which is not a dependency.
+    /// `async fn` of the trait that has its result at once.
     macro_rules! mem_fn {
         ($name:ident($($arg:ident: &str),* $(; $value:ident: $ty:ty)*) -> $out:ty, |$fs:ident| $body:expr) => {
             #[allow(clippy::type_complexity)]
@@ -3448,7 +4412,7 @@ mod tests {
 
     impl RemoteFileSystem for MemFs {
         fn protocol(&self) -> Protocol {
-            self.protocol
+            *self.protocol.lock().unwrap()
         }
 
         fn capabilities(&self) -> FsCapabilities {
@@ -3466,6 +4430,14 @@ mod tests {
             Box::pin(std::future::ready(Ok(self.cwd.lock().unwrap().clone())))
         }
 
+        fn home_dir<'a, 't>(&'a self) -> Fut<'t, Option<String>>
+        where
+            'a: 't,
+            Self: 't,
+        {
+            Box::pin(std::future::ready(Ok(self.home.lock().unwrap().clone())))
+        }
+
         mem_fn!(cd(path: &str) -> String, |fs| fs.entry(path, true).map(|e| {
             fs.cwd.lock().unwrap().clone_from(&e.full_path);
             e.full_path
@@ -3474,17 +4446,25 @@ mod tests {
         mem_fn!(stat(path: &str) -> RemoteEntry, |fs| fs.entry(path, true));
         mem_fn!(lstat(path: &str) -> RemoteEntry, |fs| fs.entry(path, false));
         mem_fn!(mkdir(path: &str) -> (), |fs| {
+            let refused = fs.check(path);
             let path = fs.absolute(path);
-            if fs.data(&path).is_some() {
+            if refused.is_err() {
+                refused
+            } else if fs.data(&path).is_some() {
                 Err(CoreError::AlreadyExists(path))
             } else {
                 fs.dir(&path);
                 Ok(())
             }
         });
+        mem_fn!(exec(command: &str) -> rscp_core::CommandOutput, |_fs| Ok(rscp_core::CommandOutput {
+            stdout: rscp_core::decode_name(b"caf\xe9\r\n"),
+            stderr: String::new(),
+            exit_code: Some(i32::from(command == "false")),
+        }));
         mem_fn!(remove_file(path: &str) -> (), |fs| fs.remove(path, false, false));
         mem_fn!(remove_dir(path: &str; recursive: bool) -> (), |fs| fs.remove(path, true, recursive));
-        mem_fn!(chmod(path: &str; mode: u32) -> (), |fs| fs.entry(path, true).map(|e| {
+        mem_fn!(chmod(path: &str; mode: u32) -> (), |fs| fs.check_extra("chmod").and_then(|()| fs.check(path)).and_then(|()| fs.check_mode(path)).and_then(|()| fs.entry(path, true)).map(|e| {
             fs.nodes.lock().unwrap().get_mut(&e.full_path).unwrap().mode = mode;
         }));
         mem_fn!(set_modified(path: &str; mtime: SystemTime) -> (), |fs| fs.entry(path, true).map(|e| {
@@ -3511,6 +4491,18 @@ mod tests {
             }))
         }
 
+        fn symlink<'a, 'b, 'c, 't>(&'a self, target: &'b str, link: &'c str) -> Fut<'t, ()>
+        where
+            'a: 't,
+            'b: 't,
+            'c: 't,
+            Self: 't,
+        {
+            let allowed = self.check_extra("symlink").and_then(|()| self.check(link));
+            let created = allowed.map(|()| self.link(&self.absolute(link), target));
+            Box::pin(std::future::ready(created))
+        }
+
         fn copy_remote<'a, 'b, 'c, 't>(&'a self, from: &'b str, to: &'c str) -> Fut<'t, ()>
         where
             'a: 't,
@@ -3518,7 +4510,8 @@ mod tests {
             'c: 't,
             Self: 't,
         {
-            Box::pin(std::future::ready(self.transfer(from, to, true)))
+            let copied = self.check_extra("copy").and_then(|()| self.transfer(from, to, true));
+            Box::pin(std::future::ready(copied))
         }
 
         fn open_read<'a, 'b, 't>(
@@ -3531,7 +4524,7 @@ mod tests {
             'b: 't,
             Self: 't,
         {
-            let res = self.entry(path, true).map(|e| {
+            let res = self.check(path).and_then(|()| self.entry(path, true)).map(|e| {
                 let data = self.nodes.lock().unwrap()[&e.full_path].data[offset as usize..].to_vec();
                 Box::new(std::io::Cursor::new(data)) as Box<dyn AsyncRead + Unpin + Send>
             });
@@ -3549,13 +4542,22 @@ mod tests {
             'b: 't,
             Self: 't,
         {
+            if let Err(e) = self.check(path) {
+                return Box::pin(std::future::ready(Err(e)));
+            }
             let path = self.absolute(path);
+            self.writes.lock().unwrap().push(path.clone());
             if truncate || self.data(&path).is_none() {
                 self.file(&path, "");
             }
-            let nodes = self.nodes.clone();
+            let writer = MemWriter {
+                nodes: self.nodes.clone(),
+                path,
+                quota: self.write_quota.clone(),
+                error: self.write_error.clone(),
+            };
             Box::pin(std::future::ready(Ok(
-                Box::new(MemWriter { nodes, path }) as Box<dyn AsyncWrite + Unpin + Send>
+                Box::new(writer) as Box<dyn AsyncWrite + Unpin + Send>
             )))
         }
     }
@@ -3591,8 +4593,12 @@ mod tests {
         }
     }
 
-    fn config(line: &str) -> CoreResult<(SessionConfig, bool)> {
-        new_engine().session_config(CommandArgs::new(split_args(line)))
+    fn session_config(engine: &mut ScriptEngine, line: &str) -> CoreResult<SessionConfig> {
+        Ok(engine.session_config(CommandArgs::new(split_args(line)))?.0)
+    }
+
+    fn config(line: &str) -> CoreResult<SessionConfig> {
+        session_config(&mut new_engine(), line)
     }
 
     fn config_error(line: &str) -> String {
@@ -3684,6 +4690,63 @@ mod tests {
         assert!(!mask_command_secrets("sftp://joe:pw@host").contains("pw"));
     }
 
+    #[test]
+    fn secrets_are_masked_in_every_order_and_in_mistakes() {
+        for (line, masked) in [
+            (
+                "open -rawsettings[1] Timeout=5 sftp://joe:pw@h/dir -hostkey=*",
+                "open -rawsettings[1] Timeout=5 sftp://joe:***@h/dir -hostkey=*",
+            ),
+            (
+                "open -rawsettings Timeout=5 sftp://joe:p=w@h ProxyPassword=pw",
+                "open -rawsettings Timeout=5 sftp://joe:***@h ProxyPassword=***",
+            ),
+            (
+                "open -rawsettings[1] Color=1 TunnelPassword=pw joe:p=w@h",
+                "open -rawsettings[1] Color=1 TunnelPassword=*** joe:***@h",
+            ),
+            (
+                r"open h -rawsettings LocalDirectory=C:\d HostName=joe:pw@x UserName=a@b",
+                r"open h -rawsettings LocalDirectory=C:\d HostName=joe:***@x UserName=a@b",
+            ),
+            ("open -rawsettings=PasswordPlain=pw h", "open -rawsettings=*** h"),
+            ("open -rawsettings[PasswordPlain=pw] h", "open -rawsettings=*** h"),
+            ("open sftp:/joe:pw@h", "open sftp:***@h"),
+            ("open sftp:joe:pw@h", "open sftp:***@h"),
+            ("open joe:p/w@h -username=ann", "open joe:***@h -username=ann"),
+            (r#"open "sftp://joe:p/w@h/my dir""#, r#"open "sftp://joe:***@h/my dir""#),
+            ("open joe:p w@h", "open joe:*** ***"),
+            ("open sftp://joe@h -password pw", "open sftp://joe@h -password ***"),
+            ("open sftp://joe@h --password=pw", "open sftp://joe@h --password=***"),
+            ("open h -sessionname=sftp://joe:pw@h", "open h -sessionname=sftp://joe:***@h"),
+            ("open -password pw sftp://joe@h", "open -password *** sftp://joe@h"),
+            ("open -password= pw sftp://joe@h", "open -password=*** *** sftp://joe@h"),
+            ("open -password sftp://joe@h/dir", "open -password sftp://joe@h/dir"),
+            ("open sftp://joe@h -passwd=pw", "open sftp://joe@h -passwd=***"),
+            (
+                "open -passphrase=correct horse battery sftp://joe@h -privatekey=k.ppk",
+                "open -passphrase=*** *** *** sftp://joe@h -privatekey=k.ppk",
+            ),
+            ("open -password my pass sftp://joe@h", "open -password *** *** sftp://joe@h"),
+            ("open -password=pw site -timeout=5", "open -password=*** site -timeout=5"),
+            (
+                "open sftp://joe@h -rawsettings ProxyPasword=pw ProxyMethod=2",
+                "open sftp://joe@h -rawsettings ProxyPasword=*** ProxyMethod=2",
+            ),
+            ("open /password=pw sftp://joe@h", "open /password=*** sftp://joe@h"),
+            ("open h -timeout=5 -UserName=ann", "open h -timeout=5 -UserName=ann"),
+            ("opne joe:pw@h -password=pw", "opne joe:***@h -password=***"),
+            ("sftp://joe:p/w@h -password=pw", "sftp://joe:***@h -password=***"),
+            ("call curl http://joe:p/w@h/a", "call curl http://joe:***@h/a"),
+            // Nothing to mask.
+            ("open -rawsettings[1] Color=1 site/dir", "open -rawsettings[1] Color=1 site/dir"),
+            ("echo  Done: see http://h:80x/", "echo Done: see http://h:80x/"),
+            ("# upload  a:b c", "# upload  a:b c"),
+        ] {
+            assert_eq!(mask_command_secrets(line), masked);
+        }
+    }
+
     // -- expansion -----------------------------------------------------------------------------
 
     #[test]
@@ -3767,7 +4830,7 @@ mod tests {
 
     #[test]
     fn open_switches_map_to_the_session() {
-        let (cfg, _) = config("joe@example.com:2222/dir -password=pw -timeout=99 -sessionname=Prod").unwrap();
+        let cfg = config("joe@example.com:2222/dir -password=pw -timeout=99 -sessionname=Prod").unwrap();
         assert_eq!(cfg.protocol, Protocol::Sftp);
         assert_eq!((cfg.host.as_str(), cfg.port), ("example.com", 2222));
         assert_eq!((cfg.username.as_str(), cfg.name.as_str()), ("joe", "Prod"));
@@ -3775,27 +4838,27 @@ mod tests {
         assert_eq!(cfg.initial_remote_dir.as_deref(), Some("/dir"));
         assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p == "pw"));
 
-        let (cfg, unused) =
+        let cfg =
             config("sftp://joe:pw@h -username=ann -privatekey=C:\\k.ppk -passphrase=pp").unwrap();
         assert_eq!((cfg.username.as_str(), cfg.name.as_str()), ("ann", "ann@h"));
-        assert!(unused);
+        assert_eq!(cfg.extra_password.as_deref(), Some("pw"));
         assert!(matches!(
             &cfg.auth,
             AuthMethod::PrivateKey { path, passphrase: Some(p) }
                 if path == Path::new("C:\\k.ppk") && p == "pp"
         ));
 
-        let (cfg, _) = config("ftp://joe:pw@h -explicit -passive=off").unwrap();
+        let cfg = config("ftp://joe:pw@h -explicit -passive=off").unwrap();
         assert_eq!((cfg.protocol, cfg.port), (Protocol::FtpsExplicit, 21));
         assert!(!cfg.ftp_passive);
-        let (cfg, _) = config("ftp://h -implicit").unwrap();
+        let cfg = config("ftp://h -implicit").unwrap();
         assert_eq!((cfg.protocol, cfg.port), (Protocol::FtpsImplicit, 990));
-        let (cfg, _) = config("ftp://h:21 -implicit").unwrap();
+        let cfg = config("ftp://h:21 -implicit").unwrap();
         assert_eq!(cfg.port, 21);
-        let (cfg, _) = config("ftpes://h -explicittls=off").unwrap();
+        let cfg = config("ftpes://h -explicittls=off").unwrap();
         assert_eq!(cfg.protocol, Protocol::Ftp);
 
-        let (cfg, _) = config(
+        let cfg = config(
             "h -rawsettings ProxyMethod=3 ProxyHost=proxy ProxyPort=8080 ProxyPassword=x%20y Compression=1 SendBuf=0",
         )
         .unwrap();
@@ -3831,7 +4894,7 @@ mod tests {
     fn host_key_switch_selects_the_verification() {
         let check = |line: &str| {
             let mut engine = new_engine();
-            let (mut cfg, _) = engine.session_config(CommandArgs::new(split_args(line)))?;
+            let mut cfg = session_config(&mut engine, line)?;
             engine.host_key_verifier(&mut cfg)?;
             Ok::<_, CoreError>((cfg.expected_hostkey, cfg.accept_invalid_certs))
         };
@@ -3839,16 +4902,75 @@ mod tests {
         assert_eq!(key.as_deref(), Some("ssh-ed25519 SHA256:ab+/cd;ssh-rsa SHA256:xyz"));
         assert_eq!(check("h -hostkey=*").unwrap(), (None, false));
         assert_eq!(check("ftpes://h -certificate=*").unwrap(), (None, true));
-        assert!(check("ftpes://h -certificate=aa:bb").is_err());
+        let pin = "AB:cd:".repeat(16).trim_end_matches(':').to_string();
+        for url in ["ftpes://h", "ftps://h", "davs://h", "s3://k:s@h/bucket"] {
+            let (key, any) = check(&format!("{url} -certificate={pin}")).unwrap();
+            assert_eq!((key.as_deref(), any), (Some(pin.as_str()), false), "{url}");
+            assert!(check(&format!("{url} -hostkey={pin};{pin}")).is_ok(), "{url}");
+            assert!(check(&format!("{url} -certificate=aa:bb")).is_err(), "{url}");
+        }
+        // There is no certificate.
+        for url in ["s3plain://k:s@h/bucket", "dav://h", "ftp://h"] {
+            assert!(check(&format!("{url} -certificate={pin}")).is_err(), "{url}");
+        }
+        assert!(check("s3plain://k:s@h/bucket -certificate=*").is_ok());
         assert!(check("ftp://h -hostkey=*").is_err());
         assert!(check("h -hostkey=00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff").is_err());
 
         let mut engine = new_engine();
         engine.forbid_storing_host_keys();
-        let (mut cfg, _) = engine
-            .session_config(CommandArgs::new(split_args("h -hostkey=acceptnew")))
-            .unwrap();
+        let mut cfg = session_config(&mut engine, "h -hostkey=acceptnew").unwrap();
         assert!(engine.host_key_verifier(&mut cfg).is_err());
+    }
+
+    /// Refuses every key and answers every other question.
+    struct Answering;
+
+    #[async_trait::async_trait]
+    impl HostKeyVerifier for Answering {
+        async fn verify(&self, _: &rscp_core::HostKeyInfo) -> rscp_core::HostKeyDecision {
+            rscp_core::HostKeyDecision::Reject
+        }
+
+        async fn prompt_credentials(
+            &self,
+            request: &rscp_core::AuthPromptRequest,
+        ) -> Option<Vec<String>> {
+            Some(vec![format!("for {}", request.host)])
+        }
+    }
+
+    #[tokio::test]
+    async fn host_key_switch_keeps_the_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rscp_core::HostKeyInfo {
+            host: "h".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            sha256_fingerprint: "SHA256:abc".into(),
+            key_base64: String::new(),
+        };
+        let request = rscp_core::AuthPromptRequest {
+            kind: rscp_core::AuthPromptKind::Password,
+            host: "h".into(),
+            port: 22,
+            username: "joe".into(),
+            instructions: String::new(),
+            fields: Vec::new(),
+            attempt: 0,
+        };
+        for (switch, accepted) in [("", false), ("-hostkey=*", true), ("-hostkey=acceptnew", true)] {
+            let mut engine = new_engine();
+            engine.verifier = Arc::new(Answering);
+            let store = KnownHostsStore::load(dir.path().join("known_hosts.json")).unwrap();
+            engine.set_known_hosts(Arc::new(store));
+            let mut cfg = session_config(&mut engine, &format!("joe@h {switch}")).unwrap();
+            let verifier = engine.host_key_verifier(&mut cfg).unwrap();
+            let decision = verifier.verify(&key).await;
+            assert_eq!(decision != rscp_core::HostKeyDecision::Reject, accepted, "{switch}");
+            let answer = verifier.prompt_credentials(&request).await;
+            assert_eq!(answer.unwrap(), ["for h"], "{switch}");
+        }
     }
 
     #[test]
@@ -3862,14 +4984,83 @@ mod tests {
             .upsert(SiteEntry::from_config(&cfg, "Work", &vault).unwrap())
             .unwrap();
         let mut engine = ScriptEngine::new(Arc::new(AcceptAllHostKeyVerifier), Some(sites), vault, None);
-        let mut open = |target: &str| engine.resolve_target(target);
-        assert_eq!(open("work/site one").unwrap().host, "one.example.com");
-        assert_eq!(
-            open("Site%20One/var/log").unwrap().initial_remote_dir.as_deref(),
-            Some("/var/log")
-        );
+        let mut open = |target: &str| engine.resolve_target(target, &Credentials::default());
+        let (cfg, needs_dir) = open("work/site one").unwrap();
+        assert_eq!((cfg.host.as_str(), needs_dir), ("one.example.com", false));
+        let (cfg, needs_dir) = open("Site%20One/var/log").unwrap();
+        assert_eq!((cfg.initial_remote_dir.as_deref(), needs_dir), (Some("/var/log"), true));
         assert!(open("Work").is_err());
-        assert_eq!(open("other.example.com").unwrap().host, "other.example.com");
+        let (cfg, needs_dir) = open("other.example.com").unwrap();
+        assert_eq!((cfg.host.as_str(), needs_dir), ("other.example.com", true));
+    }
+
+    #[test]
+    fn name_is_no_server_while_the_sites_are_not_known() {
+        let mut engine = new_engine();
+        engine.set_unreadable_sites("File 'sites.json' cannot be read: damaged".into());
+        let mut open = |line: &str| session_config(&mut engine, line);
+        for line in ["web", "joe:s3cret@web"] {
+            let error = open(line).unwrap_err().to_string();
+            assert!(error.contains("sites.json") && !error.contains("s3cret"), "{error}");
+        }
+        assert_eq!(open("sftp://joe@web").unwrap().host, "web");
+        assert!(engine.output_lines().is_empty());
+    }
+
+    #[test]
+    fn given_password_does_not_need_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::from_master_password("master".to_string());
+        let mut sites = SiteStore::load(dir.path().join("sites.json")).unwrap();
+        let mut add = |name: &str, change: fn(&mut SessionConfig)| {
+            let mut cfg = parse_session_url("sftp://joe:saved@h").unwrap();
+            cfg.name = name.into();
+            change(&mut cfg);
+            sites.upsert(SiteEntry::from_config(&cfg, "", &vault).unwrap()).unwrap();
+        };
+        add("plain", |_| {});
+        add("proxied", |cfg| {
+            cfg.proxy = ProxyConfig::Socks5 {
+                host: "proxy".into(),
+                port: 1080,
+                username: Some("joe".into()),
+                password: Some("saved".into()),
+            }
+        });
+        add("key", |cfg| {
+            cfg.auth = AuthMethod::PrivateKey {
+                path: "k.ppk".into(),
+                passphrase: Some("saved".into()),
+            }
+        });
+        let verifier = Arc::new(AcceptAllHostKeyVerifier);
+        let mut engine = ScriptEngine::new(verifier, Some(sites), Vault::new_locked(), None);
+        let mut open = |line: &str| session_config(&mut engine, line);
+
+        let cfg = open("plain -password=x").unwrap();
+        assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p == "x"));
+        for line in [
+            "plain",
+            "plain -username=ann",
+            // Without these, it would connect in another way than the site tells.
+            "proxied",
+            "proxied -password=x",
+            "key -password=x",
+        ] {
+            assert!(open(line).is_err(), "{line}");
+        }
+        let cfg = open("key -passphrase=x").unwrap();
+        assert!(matches!(&cfg.auth, AuthMethod::PrivateKey { passphrase: Some(p), .. } if p == "x"));
+
+        // The other secrets come from the site as before.
+        engine.vault = vault;
+        let mut open = |line: &str| session_config(&mut engine, line);
+        let cfg = open("proxied -password=x").unwrap();
+        assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p == "x"));
+        assert!(matches!(&cfg.proxy, ProxyConfig::Socks5 { password: Some(p), .. } if p == "saved"));
+        let cfg = open("plain -privatekey=k.ppk").unwrap();
+        assert!(matches!(&cfg.auth, AuthMethod::PrivateKey { passphrase: None, .. }));
+        assert_eq!(cfg.extra_password.as_deref(), Some("saved"));
     }
 
     #[test]
@@ -3878,9 +5069,13 @@ mod tests {
         let file = dir.path().join("pw.txt");
         std::fs::write(&file, "\u{feff}t0p\r\nsecond").unwrap();
         let line = format!("joe@h -password=\"{}\" -passwordsfromfiles", file.display());
-        let (cfg, _) = config(&line).unwrap();
+        let cfg = config(&line).unwrap();
         assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p == "t0p"));
         assert!(!config_error("joe@h -password=n3w -passwordsfromfiles").contains("n3w"));
+
+        let cfg = config(&format!("{line} -privatekey=k.ppk")).unwrap();
+        assert!(matches!(&cfg.auth, AuthMethod::PrivateKey { passphrase: None, .. }));
+        assert_eq!(cfg.extra_password.as_deref(), Some("t0p"));
     }
 
     // -- commands ------------------------------------------------------------------------------
@@ -4045,6 +5240,7 @@ mod tests {
             ("abort", false, false, false),
             ("on", false, true, false),
             ("off", false, true, false),
+            // The file is skipped, as in the original.
             ("continue", true, true, true),
         ] {
             let (mut engine, fs, dir) = connected();
@@ -4053,11 +5249,709 @@ mod tests {
             assert_eq!(engine.execute_script(&script).await.is_ok(), ok, "{mode}");
             assert_eq!(fs.data("/home/z.txt").is_some(), uploaded, "{mode}");
             assert_eq!(engine.output_lines().iter().any(|l| l == "done"), echoed, "{mode}");
+            let errors = engine.output_lines().iter().filter(|l| l.starts_with("Error: "));
+            assert!(errors.clone().next().unwrap().contains("missing.txt"), "{mode}");
+            assert_eq!(errors.count(), if mode == "continue" { 2 } else { 1 }, "{mode}");
         }
         let (mut engine, _fs, _dir) = connected();
         let script = "option batch continue\nnonsense\necho done";
         assert!(engine.execute_script(script).await.is_err());
         assert!(engine.output_lines().iter().any(|l| l == "done"));
+    }
+
+    fn write_files(dir: &Path, names: &[&str]) {
+        for name in names {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name).unwrap();
+        }
+    }
+
+    fn errors(engine: &mut ScriptEngine) -> Vec<String> {
+        let output = engine.take_output();
+        output.into_iter().filter(|l| l.starts_with("Error: ")).collect()
+    }
+
+    /// Number of files transferred and paths of the failed ones.
+    async fn partial(engine: &mut ScriptEngine, line: &str) -> (u64, Vec<String>) {
+        match engine.execute_line(line).await {
+            Err(CoreError::SomeFilesFailed {
+                transferred,
+                failed,
+            }) => (transferred, failed.into_iter().map(|(path, _)| path).collect()),
+            other => panic!("'{line}' should fail in part: {other:?}"),
+        }
+    }
+
+    /// Runs a command that succeeds although files have failed, and returns the errors about them.
+    async fn skipped(engine: &mut ScriptEngine, line: &str) -> Vec<String> {
+        engine.take_output();
+        if let Err(e) = engine.execute_line(line).await {
+            panic!("'{line}' should succeed: {e}");
+        }
+        let mut printed = errors(engine);
+        let count = printed.pop().unwrap_or_else(|| panic!("'{line}' should print errors"));
+        assert_eq!(count, format!("Error: {} item(s) failed.", printed.len()), "{line}");
+        printed
+    }
+
+    #[tokio::test]
+    async fn batch_continue_goes_on_after_files_that_failed() {
+        let (mut engine, fs, dir) = connected();
+        let local = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        write_files(dir.path(), &["a.txt", "b.txt", "c.log", "tree/a", "tree/b", "tree/c"]);
+        fs.set_broken(&["/home/b.txt", "/home/tree/b"]);
+        engine.execute_line("option batch continue").await.unwrap();
+
+        let failed = skipped(&mut engine, "mput *.txt *.log ./").await;
+        let expected = format!("Error: {}: Permission denied: simulated", local("b.txt"));
+        assert_eq!(failed, [expected]);
+        assert_eq!(engine.transferred, 2);
+        assert!(fs.data("/home/a.txt").is_some() && fs.data("/home/c.log").is_some());
+
+        // A directory with a file that fails, and what follows it.
+        let failed = skipped(&mut engine, "put tree c.log ./").await;
+        assert!(failed.len() == 1 && failed[0].contains("simulated"), "{failed:?}");
+        assert_eq!(engine.transferred, 3);
+        assert!(fs.data("/home/tree/a").is_some() && fs.data("/home/tree/c").is_some());
+
+        // The same for downloads, also when a directory of a mask cannot be read.
+        fs.dir("/home/secret");
+        fs.file("/home/b.txt", "b");
+        fs.set_broken(&["/home/secret", "/home/b.txt"]);
+        let failed = skipped(&mut engine, r"mget secret/* *.txt *.log got\").await;
+        assert!(failed.len() == 2 && failed[0].contains("/home/secret"), "{failed:?}");
+        assert!(failed[1].contains("/home/b.txt"), "{failed:?}");
+        assert_eq!(engine.transferred, 2);
+        assert!(dir.path().join(r"got").join("a.txt").exists());
+        assert!(dir.path().join(r"got").join("c.log").exists());
+
+        engine.take_output();
+        let script = "rm *.txt *.log\nchmod 600 b.txt tree\necho done";
+        engine.execute_script(script).await.unwrap();
+        assert!(fs.data("/home/a.txt").is_none() && fs.data("/home/c.log").is_none());
+        assert!(fs.data("/home/b.txt").is_some());
+        assert_eq!(fs.mode("/home/tree"), 0o600);
+        assert!(engine.output_lines().iter().any(|l| l == "done"));
+        let printed = errors(&mut engine);
+        assert_eq!(printed.len(), 4, "{printed:?}");
+        assert_eq!(printed[1], "Error: 1 item(s) failed.");
+
+        fs.set_broken(&[]);
+        engine.execute_line("put *.txt *.log tree ./").await.unwrap();
+        assert!(errors(&mut engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_files_fail_the_command_unless_they_are_skipped() {
+        for (command, tag, broken) in [
+            ("put a.txt b.txt ./", "upload", "/home/a.txt"),
+            (r"get *.r got\", "download", "/home/a.r"),
+            ("rm *.r", "rm", "/home/a.r"),
+            ("rmdir one two", "rm recursive=\"true\"", "/home/one"),
+            ("chmod 640 a.r b.r", "chmod", "/home/a.r"),
+            ("mv *.r new/", "mv", "/home/a.r"),
+            ("cp *.r new/", "cp", "/home/a.r"),
+            ("synchronize remote", "upload", "/home/a.txt"),
+            ("mkdir sub", "mkdir", "/home/sub"),
+            ("ln a.r link", "failure", "/home/link"),
+            ("ls", "ls", "/home"),
+            ("ls new/*.r", "ls", "/home/new"),
+        ] {
+            for mode in ["continue", "abort", "on", "off"] {
+                let (mut engine, fs, dir) = connected();
+                write_files(dir.path(), &["a.txt", "b.txt"]);
+                for name in ["a.r", "b.r"] {
+                    fs.file(&format!("/home/{name}"), name);
+                }
+                for name in ["one", "two", "new"] {
+                    fs.dir(&format!("/home/{name}"));
+                }
+                fs.set_broken(&[broken]);
+                let script = format!("option batch {mode}\n{command}");
+                let result = engine.execute_script(&script).await;
+                assert_eq!(result.is_ok(), mode == "continue", "{mode}, {command}: {result:?}");
+
+                let printed = errors(&mut engine);
+                assert!(printed[0].contains("simulated"), "{mode}, {command}: {printed:?}");
+                if mode == "continue" {
+                    assert_eq!(printed[1..], ["Error: 1 item(s) failed."], "{command}");
+                }
+                let xml = engine.render_xml_log();
+                let start = format!("<{tag}>");
+                let entries = xml.split(&start).skip(1);
+                let failures = entries.filter(|e| {
+                    let element = e.split("\n  </").next().unwrap();
+                    element.contains("simulated</message>")
+                });
+                assert_eq!(failures.count(), 1, "{mode}, {command}: {xml}");
+                // The command itself has not failed when the file was skipped.
+                let is_ended = mode != "continue" || tag == "failure";
+                assert_eq!(xml.matches("<failure>").count(), usize::from(is_ended), "{mode}, {command}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_that_fail_leave_a_failure() {
+        for script in ["cd missing", "open local:///no/such/directory", "nonsense"] {
+            for mode in ["abort", "on", "continue"] {
+                let (mut engine, _fs, _dir) = connected();
+                let script = format!("option batch {mode}\n{script}");
+                assert!(engine.execute_script(&script).await.is_err(), "{script}");
+                let printed = errors(&mut engine);
+                let message = printed[0].strip_prefix("Error: ").unwrap().replace('\'', "&apos;");
+                let expected = format!("  <failure>\n    <message>{message}</message>\n  </failure>\n");
+                let xml = engine.render_xml_log();
+                assert_eq!(xml.matches("<failure>").count(), 1, "{script}: {xml}");
+                assert!(xml.contains(&expected), "{script}: {xml}");
+            }
+        }
+        // The session on the command line is not opened by a script.
+        let mut engine = new_engine();
+        assert!(engine.open_target("local:///no/such/directory").await.is_err());
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<failure>").count(), 1, "{xml}");
+        assert!(xml.contains("name=\"nosession\""), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn commands_are_recorded_with_full_paths() {
+        let (mut engine, fs, _dir) = connected();
+        fs.dir("/home/sub");
+        fs.file("/home/sub/a.txt", "abc");
+        fs.link("/home/sub/link", "/home/sub/a.txt");
+        for command in [
+            "cd sub",
+            "pwd",
+            "mkdir ../new",
+            "ls *.txt",
+            "ls *.none",
+            "stat ./link",
+            "checksum md5 a.txt",
+            "chmod 640 a.txt",
+            "call true",
+            "rm a.txt",
+            "rmdir /home/new",
+        ] {
+            engine.execute_line(command).await.unwrap();
+        }
+        assert!(engine.execute_line("call false").await.is_err());
+        let xml = engine.render_xml_log();
+        let element = |tag: &str, number: usize| {
+            let element = xml.split(&format!("  <{tag}>\n")).nth(number).unwrap_or_else(|| panic!("{tag}: {xml}"));
+            element.split(&format!("  </{tag}>\n")).next().unwrap().to_string()
+        };
+        assert!(element("cwd", 1).starts_with("    <cwd value=\"/home/sub\" />\n"));
+        assert!(element("mkdir", 1).starts_with("    <filename value=\"/home/new\" />\n"));
+        let listing = element("ls", 1);
+        assert!(listing.starts_with("    <destination value=\"/home/sub\" />\n    <files>\n"), "{listing}");
+        assert!(listing.contains("<filename value=\"a.txt\" />"), "{listing}");
+        assert!(listing.contains("<size value=\"3\" />") && !listing.contains("link"), "{listing}");
+        assert!(element("ls", 2).contains("    <files>\n    </files>\n"));
+        let entry = element("stat", 1);
+        assert!(entry.starts_with("    <filename value=\"/home/sub/link\" />\n    <file>\n"), "{entry}");
+        assert!(entry.contains("<type value=\"L\" />"), "{entry}");
+        let checksum = element("checksum", 1);
+        assert!(checksum.contains("<checksum value=\"900150983cd24fb0d6963f7d28e17f72\" />"), "{checksum}");
+        assert!(element("chmod", 1).contains("<permissions value=\"rw-r-----\" />"));
+        assert!(element("rm", 1).starts_with("    <filename value=\"/home/sub/a.txt\" />\n"));
+        assert!(xml.contains("  <rm recursive=\"true\">\n    <filename value=\"/home/new\" />"), "{xml}");
+        assert!(element("call", 1).contains("<destination value=\"/home/sub\" />"));
+        assert!(element("call", 2).contains("<message>Exit code 1</message>"));
+
+        // The bytes that the command has printed can be had back.
+        let line = engine.output_lines().iter().find(|line| line.starts_with("caf")).unwrap();
+        assert_eq!(rscp_core::encode_name(line).as_ref(), b"caf\xe9");
+    }
+
+    #[test]
+    fn listing_lines_are_those_of_winscp() {
+        use chrono::TimeZone;
+        let modified = Local.with_ymd_and_hms(2026, 3, 7, 9, 5, 2).unwrap();
+        let mut entry = RemoteEntry {
+            name: "a.txt".into(),
+            full_path: "/home/a.txt".into(),
+            kind: EntryKind::File,
+            size: 1234567,
+            modified: Some(modified.into()),
+            permissions: Some(FilePermissions::new(0o640)),
+            owner: Some("joe".into()),
+            group: Some("administrators".into()),
+            symlink_target: None,
+            time_precision: TimePrecision::Second,
+        };
+        assert_eq!(
+            listing_line(&entry, true),
+            "-rw-r-----   0 joe      administrators   1234567 Mar  7  9:05:02 2026 a.txt"
+        );
+        entry.group = None;
+        entry.time_precision = TimePrecision::Minute;
+        assert_eq!(
+            listing_line(&entry, false),
+            "-rw-r-----   0 joe                 1234567 Mar  7  9:05 a.txt"
+        );
+        entry.time_precision = TimePrecision::Day;
+        (entry.kind, entry.symlink_target) = (EntryKind::Symlink, Some("b/c".into()));
+        let link = "rw-r-----   0 joe                 1234567 Mar  7 2026  a.txt -> b/c";
+        assert_eq!(listing_line(&entry, true), format!("l{link}"));
+        assert_eq!(listing_line(&entry, false), format!("L{link}"));
+        let entry = RemoteEntry {
+            kind: EntryKind::Directory,
+            size: 0,
+            modified: None,
+            permissions: None,
+            owner: None,
+            ..entry
+        };
+        let dir = "---------   0                           0              a.txt";
+        assert_eq!(listing_line(&entry, true), format!("d{dir}"));
+        assert_eq!(listing_line(&entry, false), format!("D{dir}"));
+    }
+
+    #[tokio::test]
+    async fn ls_and_stat_print_exact_sizes() {
+        let (mut engine, fs, _dir) = connected();
+        fs.file("/home/big.bin", &"x".repeat(12345));
+        fs.link("/home/link", "/home/big.bin");
+        engine.execute_line("ls *.bin").await.unwrap();
+        let line = engine.take_output().remove(0);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!((words[0], words[2]), ("-rw-------", "12345"), "{line}");
+        assert!(words[3] == "Nov" && line.ends_with(" 2023 big.bin"), "{line}");
+
+        engine.execute_line("stat link").await.unwrap();
+        let line = engine.take_output().remove(0);
+        assert!(line.starts_with('l') && line.ends_with(" link -> /home/big.bin"), "{line}");
+        *fs.protocol.lock().unwrap() = Protocol::Ftp;
+        engine.execute_line("stat link").await.unwrap();
+        assert!(engine.take_output()[0].starts_with('L'));
+    }
+
+    #[tokio::test]
+    async fn batch_continue_does_not_hide_errors_of_whole_commands() {
+        let (mut engine, fs, _dir) = connected();
+        fs.file("/home/dir/a", "a");
+        fs.file("/home/b", "b");
+        for name in ["dir", "secret"] {
+            fs.dir(&format!("/home/{name}"));
+        }
+        fs.set_broken(&["/home/secret"]);
+        engine.execute_line("option batch continue").await.unwrap();
+        for line in [
+            r"get missing b got\",
+            "rm missing b",
+            "mv missing b dir/",
+            "cp missing b dir/",
+            "mv dir/a /home/dir",
+            "put -bogus a",
+            "synchronize remote . /missing",
+            "nonsense",
+        ] {
+            assert!(engine.execute_script(line).await.is_err(), "{line}");
+            assert_eq!(errors(&mut engine).len(), 1, "{line}");
+        }
+        // No file can be copied or changed there.
+        *fs.basic.lock().unwrap() = true;
+        for line in ["cp b dir/a dir/*.new", "chmod 640 b dir/a"] {
+            let error = run_error(&mut engine, line).await;
+            assert!(error.contains("Unsupported"), "{line}: {error}");
+        }
+        assert_eq!(fs.paths(), ["/", "/home", "/home/b", "/home/dir", "/home/dir/a", "/home/secret"]);
+
+        // Nothing is found in a directory that cannot be read.
+        assert_eq!(skipped(&mut engine, "rm secret/*").await.len(), 1);
+        engine.execute_line("option failonnomatch on").await.unwrap();
+        assert!(run_error(&mut engine, "rm secret/*").await.contains("No file matching"));
+    }
+
+    #[tokio::test]
+    async fn batch_continue_skips_a_directory_that_exists() {
+        let (mut engine, fs, _dir) = connected();
+        fs.dir("/home/x");
+        let script = "option batch continue\nmkdir x\noption batch abort\nmkdir y\necho done";
+        engine.execute_script(script).await.unwrap();
+        assert!(fs.data("/home/y").is_some());
+        assert_eq!(engine.output_lines().last().unwrap(), "done");
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<mkdir>").count(), 2, "{xml}");
+        assert_eq!(xml.matches("success=\"false\"").count(), 1, "{xml}");
+        assert!(engine.execute_script("mkdir x\necho more").await.is_err());
+        assert_eq!(engine.output_lines().last().unwrap(), "Error: Already exists: /home/x");
+
+        // The original never skips these.
+        engine.execute_line("option batch continue").await.unwrap();
+        for line in ["stat missing", "cd missing"] {
+            assert!(run_error(&mut engine, line).await.contains("/home/missing"), "{line}");
+        }
+        assert!(engine.render_xml_log().contains("<stat>"));
+        *fs.basic.lock().unwrap() = true;
+        assert!(run_error(&mut engine, "ln x link").await.contains("Unsupported"));
+        // A listing of nothing is no error.
+        engine.execute_line("ls *.none").await.unwrap();
+
+        // The user can try it again.
+        engine.execute_line("option batch off").await.unwrap();
+        fs.set_broken(&["/home/x", "/home/z"]);
+        let server = fs.clone();
+        let questions = answering(&mut engine, move |asked| {
+            if asked % 2 == 0 {
+                server.set_broken(&[]);
+            }
+            ErrorChoice::Retry
+        });
+        engine.execute_line("mkdir z").await.unwrap();
+        assert!(fs.data("/home/z").is_some());
+        fs.set_broken(&["/home/x"]);
+        engine.execute_line("ls x").await.unwrap();
+        assert_eq!(questions.lock().unwrap().len(), 4);
+        assert!(questions.lock().unwrap()[2].starts_with("/home/x: "));
+    }
+
+    #[tokio::test]
+    async fn lost_connection_is_not_skipped() {
+        let (mut engine, _fs, _dir) = connected();
+        engine.execute_line("option batch continue").await.unwrap();
+        let lost = || Err(CoreError::ConnectionLost("gone".into()));
+        assert!(matches!(engine.is_handled("x", lost()).await, Err(CoreError::ConnectionLost(_))));
+        engine.execute_line("close").await.unwrap();
+        for line in ["mkdir x", "ln x y", "ls", "stat x"] {
+            let result = engine.execute_script(line).await;
+            assert!(matches!(result, Err(CoreError::ConnectionLost(_))), "{line}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_abort_ends_at_the_first_file_that_failed() {
+        for mode in ["abort", "on", "off"] {
+            let (mut engine, fs, dir) = connected();
+            write_files(dir.path(), &["a.txt", "b.txt", "c.txt"]);
+            fs.set_broken(&["/home/b.txt"]);
+            let script = format!("option batch {mode}\nput a.txt b.txt c.txt ./");
+            let result = engine.execute_script(&script).await;
+            assert!(matches!(result, Err(CoreError::PermissionDenied(_))), "{mode}: {result:?}");
+            assert!(fs.data("/home/a.txt").is_some() && fs.data("/home/c.txt").is_none());
+            assert_eq!(errors(&mut engine).len(), 1, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn permissions_of_new_directories_are_set_in_spite_of_a_failed_file() {
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["tree/a", "tree/b", "tree/deep/c"]);
+        engine.execute_line("option batch continue").await.unwrap();
+        for (command, path) in [("put -permissions=640 tree", "tree"), ("sync remote -permissions=640", "synced")] {
+            if path == "synced" {
+                std::fs::rename(dir.path().join("tree"), dir.path().join("synced")).unwrap();
+            }
+            fs.set_broken(&[&format!("/home/{path}/b")]);
+            assert_eq!(skipped(&mut engine, command).await.len(), 1, "{command}");
+            assert_eq!(engine.transferred, 2, "{command}");
+            assert_eq!(fs.mode(&format!("/home/{path}/a")), 0o640);
+            assert_eq!(fs.mode(&format!("/home/{path}")), 0o750);
+            assert_eq!(fs.mode(&format!("/home/{path}/deep")), 0o750);
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_permissions_of_files_are_reported() {
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["a.txt", "tree/a", "tree/b"]);
+        let refused = "/home/a.txt was uploaded, but its permissions could not be set to 0600";
+        fs.set_fixed_modes(&["/home/a.txt", "/home/tree/a"]);
+        let error = run_error(&mut engine, "put -delete -permissions=600 a.txt").await;
+        assert!(error.contains(refused), "{error}");
+        assert_eq!(fs.data("/home/a.txt").unwrap(), "a.txt");
+        assert!(dir.path().join("a.txt").exists());
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<upload>").count(), 1, "{xml}");
+        assert!(xml.contains(refused), "{xml}");
+
+        let ignoring = "put -permissions=600 -rawtransfersettings[1] IgnorePermErrors=1";
+        engine.execute_line(&format!("{ignoring} a.txt")).await.unwrap();
+
+        engine.execute_line("option batch continue").await.unwrap();
+        let failed = skipped(&mut engine, "put -permissions=600 tree").await;
+        assert!(failed.len() == 1 && failed[0].contains("/home/tree/a was uploaded"), "{failed:?}");
+        assert_eq!(fs.data("/home/tree/b").unwrap(), "tree/b");
+        assert_eq!(engine.transferred, 1);
+
+        fs.file("/home/tree/old", "old");
+        fs.remove("/home/tree/a", false, false).unwrap();
+        let line = "synchronize remote -delete -permissions=600 tree tree";
+        assert_eq!(skipped(&mut engine, line).await.len(), 1);
+        assert!(fs.data("/home/tree/old").is_none() && fs.data("/home/tree/a").is_some());
+
+        // Those of new directories are followed and ignored in the same way.
+        engine.execute_line("option batch abort").await.unwrap();
+        fs.set_fixed_modes(&["/home/new", "/home/sub"]);
+        std::fs::create_dir_all(dir.path().join("outer").join("sub")).unwrap();
+        for (command, path) in [
+            ("put -permissions=640 tree new", "/home/new"),
+            ("synchronize remote -permissions=640 outer", "/home/sub"),
+        ] {
+            let error = run_error(&mut engine, command).await;
+            assert!(error.contains(path) && error.contains("0750"), "{command}: {error}");
+            fs.remove(path, true, true).unwrap();
+            let ignoring = format!("{command} -rawtransfersettings IgnorePermErrors=1");
+            engine.execute_line(&ignoring).await.unwrap();
+            assert_eq!(fs.mode(path), 0o600, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_file_has_its_own_record() {
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["tree/a", "tree/b", "tree/deep/c"]);
+        engine.execute_line("put tree").await.unwrap();
+        let output = engine.take_output();
+        let local = |name: &str| dir.path().join("tree").join(name).to_string_lossy().into_owned();
+        for line in [
+            "Created directory /home/tree/deep".to_string(),
+            format!("Uploaded {} -> /home/tree/a (6 B)", local("a")),
+        ] {
+            assert_eq!(output.iter().filter(|l| **l == line).count(), 1, "{line}: {output:?}");
+        }
+        let total = output.last().unwrap();
+        assert!(total.starts_with(&format!("Uploaded {} -> /home/tree (", dir.path().join("tree").display())), "{total}");
+        assert_eq!(output.len(), 6, "{output:?}");
+
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<upload>").count(), 3, "{xml}");
+        assert_eq!(xml.matches("<mkdir>").count(), 2, "{xml}");
+        let record = format!(
+            "  <upload>\n    <filename value=\"{}\" />\n    <destination value=\"/home/tree/a\" />\n    <size value=\"6\" />\n    <result success=\"true\" />\n  </upload>\n",
+            local("a")
+        );
+        assert!(xml.contains(&record), "{xml}");
+
+        fs.set_broken(&["/home/tree/deep"]);
+        engine.execute_line("option batch continue").await.unwrap();
+        assert_eq!(skipped(&mut engine, r"get tree got\").await.len(), 1);
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<download>").count(), 3, "{xml}");
+        assert_eq!(xml.matches("success=\"false\"").count(), 1, "{xml}");
+        assert!(xml.contains("<message>/home/tree/deep: Permission denied: simulated</message>"), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn moved_files_are_recorded_as_removed() {
+        let (mut engine, fs, _dir) = connected();
+        fs.dir("/home/out");
+        fs.file("/home/out/a", "content");
+        engine.execute_line(r"get -delete out in\").await.unwrap();
+        let output = engine.take_output();
+        assert!(!output.iter().any(|line| line.contains("deleted")), "{output:?}");
+        let xml = engine.render_xml_log();
+        let (_, after) = xml.split_once("<download>").expect("the download");
+        assert!(after.contains("<rm>\n    <filename value=\"/home/out/a\" />"), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn skipped_files_are_not_recorded() {
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["a.log", "b.txt"]);
+        fs.file("/home/b.txt", "newer");
+        let newer = SystemTime::now() + StdDuration::from_secs(86_400);
+        fs.nodes.lock().unwrap().get_mut("/home/b.txt").unwrap().modified = newer;
+        for command in ["put -filemask=*.txt a.log", "put -neweronly b.txt"] {
+            engine.execute_line(command).await.unwrap();
+            assert!(engine.take_output()[0].starts_with("Skipped "), "{command}");
+        }
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<upload>").count(), 0, "{xml}");
+
+        // The reason is not only that it was cancelled.
+        engine.execute_line("option confirm on").await.unwrap();
+        assert!(engine.execute_line("put b.txt").await.is_err());
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<upload>").count(), 1, "{xml}");
+        assert!(xml.contains("option confirm off") && !xml.contains("cancelled"), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn first_error_names_the_file() {
+        for (command, done) in [
+            ("put tree", "Uploaded "),
+            ("rm tree/*", "/home/tree/a"),
+            ("synchronize remote tree tree", "Synchronized: 1 uploaded"),
+        ] {
+            let (mut engine, fs, dir) = connected();
+            write_files(dir.path(), &["tree/a", "tree/b", "tree/c"]);
+            fs.set_broken(&["/home/tree/b"]);
+            let mut path = dir.path().join("tree").join("b").display().to_string();
+            if !command.starts_with("put") {
+                fs.dir("/home/tree");
+            }
+            if command.starts_with("rm") {
+                for name in ["a", "b", "c"] {
+                    fs.file(&format!("/home/tree/{name}"), name);
+                }
+                path = "/home/tree/b".into();
+            }
+            assert!(engine.execute_script(command).await.is_err(), "{command}");
+            let output = engine.output_lines().to_vec();
+            assert!(output.iter().any(|line| line.starts_with(done)), "{command}: {output:?}");
+            let printed = errors(&mut engine);
+            assert_eq!(printed.len(), 1, "{command}: {printed:?}");
+            assert_eq!(printed[0].matches(&path).count(), 1, "{command}: {printed:?}");
+        }
+    }
+
+    #[test]
+    fn end_of_a_synchronization_names_its_item() {
+        let undone = |path: &str, reason| rscp_core::UndoneSyncItem {
+            item: SyncChecklistItem {
+                relative_path: String::new(),
+                is_dir: false,
+                kind: SyncActionKind::UploadNew,
+                local_size: None,
+                remote_size: None,
+                local_mtime: None,
+                remote_mtime: None,
+                selected: true,
+            },
+            path: path.into(),
+            reason,
+            half_written: false,
+        };
+        let refused = || CoreError::PermissionDenied("refused".into());
+        let mut outcome = SyncOutcome {
+            undone: vec![
+                undone("/a", UndoneReason::Failed("Path not found: x".into())),
+                undone("/b", UndoneReason::Failed(refused().to_string())),
+                undone("/c", UndoneReason::NotReached),
+            ],
+            error: Some(refused()),
+            ..Default::default()
+        };
+        let (failed, _) = sync_failures(&outcome);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let end = sync_end_error(&mut outcome).unwrap();
+        assert!(matches!(&end, CoreError::PermissionDenied(text) if text == "/b: refused"), "{end}");
+
+        outcome.error = Some(CoreError::SomeFilesFailed { transferred: 0, failed });
+        assert!(sync_end_error(&mut outcome).is_none());
+        assert!(outcome.error.is_some());
+    }
+
+    /// Answers questions about errors and remembers them.
+    fn answering(
+        engine: &mut ScriptEngine,
+        answers: impl Fn(usize) -> ErrorChoice + Send + Sync + 'static,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let questions = Arc::new(Mutex::new(Vec::new()));
+        let asked = questions.clone();
+        engine.set_error_prompt(Arc::new(move |message| {
+            let mut asked = asked.lock().unwrap();
+            asked.push(message);
+            Box::pin(std::future::ready(answers(asked.len())))
+        }));
+        questions
+    }
+
+    #[tokio::test]
+    async fn user_decides_what_follows_an_error() {
+        let start = || {
+            let (mut engine, fs, dir) = connected();
+            write_files(dir.path(), &["a", "b", "c", "d", "tree/a", "tree/b", "tree/c"]);
+            fs.set_broken(&["/home/b", "/home/c", "/home/tree/b"]);
+            engine.start_interactive();
+            engine.confirm = false;
+            (engine, fs, dir)
+        };
+
+        let (mut engine, fs, _dir) = start();
+        let questions = answering(&mut engine, |_| ErrorChoice::Skip);
+        assert_eq!(partial(&mut engine, "put a b c d ./").await.0, 2);
+        assert_eq!(questions.lock().unwrap().len(), 2);
+        assert!(questions.lock().unwrap()[0].contains("simulated"));
+        assert!(fs.data("/home/d").is_some());
+
+        let (mut engine, fs, _dir) = start();
+        let questions = answering(&mut engine, |_| ErrorChoice::SkipAll);
+        for asked in 1..=2 {
+            // It holds for one command only.
+            assert_eq!(partial(&mut engine, "put a b c d ./").await.0, 2);
+            assert_eq!(questions.lock().unwrap().len(), asked);
+        }
+        assert!(fs.data("/home/d").is_some());
+
+        let (mut engine, fs, _dir) = start();
+        answering(&mut engine, |_| ErrorChoice::Abort);
+        let result = engine.execute_script("put a b c d ./").await;
+        assert!(matches!(result, Err(CoreError::PermissionDenied(_))), "{result:?}");
+        assert!(fs.data("/home/a").is_some() && fs.data("/home/d").is_none());
+        assert_eq!(errors(&mut engine).len(), 1);
+
+        // About a directory it is asked in the end, and only what failed is tried again.
+        let (mut engine, fs, _dir) = start();
+        let server = fs.clone();
+        let questions = answering(&mut engine, move |asked| {
+            if asked == 2 {
+                server.set_broken(&[]);
+            }
+            ErrorChoice::Retry
+        });
+        engine.execute_line("put tree").await.unwrap();
+        assert_eq!(questions.lock().unwrap().len(), 2);
+        assert!(questions.lock().unwrap()[0].starts_with("1 item(s) in '"));
+        let mut writes = fs.writes.lock().unwrap().clone();
+        writes.sort();
+        assert_eq!(writes, ["/home/tree/a", "/home/tree/b", "/home/tree/c"]);
+
+        // Not when commands are not typed by the user.
+        let (mut engine, _fs, _dir) = start();
+        let questions = answering(&mut engine, |_| ErrorChoice::Skip);
+        engine.execute_line("option batch on").await.unwrap();
+        assert!(run_error(&mut engine, "put a b c d ./").await.contains("simulated"));
+        assert!(questions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_permissions_of_directories_are_set_when_the_user_tries_again() {
+        for (switch, broken) in [("", ""), ("-delete", ""), ("", "/home/tree/b")] {
+            let (mut engine, fs, dir) = connected();
+            write_files(dir.path(), &["tree/a", "tree/b", "tree/deep/c"]);
+            engine.start_interactive();
+            fs.set_broken(&[broken]);
+            fs.set_fixed_modes(&["/home/tree", "/home/tree/deep"]);
+            let server = fs.clone();
+            let questions = answering(&mut engine, move |asked| {
+                server.set_broken(&[]);
+                let fixed: &[&str] = if asked == 1 { &["/home/tree"] } else { &[] };
+                server.set_fixed_modes(fixed);
+                ErrorChoice::Retry
+            });
+            let command = format!("put {switch} -permissions=640 tree");
+            engine.execute_line(&command).await.unwrap();
+            let first = if broken.is_empty() { "2 item(s)" } else { "3 item(s)" };
+            let questions = questions.lock().unwrap();
+            assert_eq!(questions.len(), 2, "{command}: {questions:?}");
+            for (question, expected) in questions.iter().zip([first, "1 item(s)"]) {
+                assert!(question.starts_with(expected), "{command}: {questions:?}");
+            }
+            assert_eq!(fs.mode("/home/tree"), 0o750, "{command}");
+            assert_eq!(fs.mode("/home/tree/deep"), 0o750, "{command}");
+            // The files are not uploaded again for that.
+            let mut writes = fs.writes.lock().unwrap().clone();
+            writes.sort();
+            assert_eq!(writes, ["/home/tree/a", "/home/tree/b", "/home/tree/deep/c"], "{command}");
+            assert_eq!(dir.path().join("tree").exists(), switch.is_empty());
+        }
+
+        // They are not forgotten either when the user gives up.
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["tree/a"]);
+        engine.start_interactive();
+        fs.set_fixed_modes(&["/home/tree"]);
+        answering(&mut engine, |asked| match asked {
+            1 => ErrorChoice::Retry,
+            _ => ErrorChoice::Skip,
+        });
+        let (transferred, failed) = partial(&mut engine, "put -permissions=640 tree").await;
+        assert_eq!(transferred, 1);
+        assert_eq!(failed, ["/home/tree"]);
     }
 
     #[tokio::test]
@@ -4084,6 +5978,149 @@ mod tests {
         engine.execute_line("close 1").await.unwrap();
         assert!(engine.execute_line("close").await.is_err());
         assert!(engine.execute_line("pwd").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cd_goes_to_the_home_directory_told_by_the_server() {
+        let (mut engine, fs, _dir) = connected();
+        engine.sessions[0].home = None;
+        fs.dir("/users/joe");
+        engine.execute_line("cd /").await.unwrap();
+        *fs.home.lock().unwrap() = Some("/users/joe".into());
+        engine.execute_line("cd").await.unwrap();
+        assert_eq!(engine.output_lines().last().unwrap(), "/users/joe");
+    }
+
+    #[tokio::test]
+    async fn only_a_saved_directory_is_left_for_the_home_directory() {
+        for protocol in [Protocol::Sftp, Protocol::Scp, Protocol::S3] {
+            let (mut engine, fs, _dir) = connected();
+            // Without asking the server, the session is there after it was connected.
+            *fs.cwd.lock().unwrap() = "/missing".into();
+            let cfg = SessionConfig {
+                protocol,
+                initial_remote_dir: Some("/missing".into()),
+                ..Default::default()
+            };
+            // The home directory is not known when a saved one cannot be opened for the first time.
+            for needs_dir in [true, false] {
+                let entered = engine.enter_initial_dir(fs.as_ref(), &cfg, needs_dir).await;
+                let error = entered.unwrap_err().to_string();
+                assert!(error.contains("'/missing'"), "{protocol}: {error}");
+            }
+            *fs.home.lock().unwrap() = Some("/home".into());
+            assert!(engine.enter_initial_dir(fs.as_ref(), &cfg, true).await.is_err());
+            assert!(engine.output_lines().is_empty());
+
+            let home = engine.enter_initial_dir(fs.as_ref(), &cfg, false).await.unwrap();
+            assert_eq!(home.as_deref(), Some("/home"));
+            assert_eq!(*fs.cwd.lock().unwrap(), "/home");
+            let output = engine.take_output().join("\n");
+            assert!(output.starts_with("Warning:") && output.contains("'/missing'"), "{output}");
+
+            fs.dir("/missing");
+            *fs.cwd.lock().unwrap() = "/missing".into();
+            assert_eq!(engine.enter_initial_dir(fs.as_ref(), &cfg, true).await.unwrap(), None);
+            assert_eq!(*fs.cwd.lock().unwrap(), "/missing");
+
+            // Some accounts of S3 may only write. Their files must not get to another directory.
+            fs.set_broken(&["/missing"]);
+            for needs_dir in [true, false].into_iter().filter(|_| protocol == Protocol::S3) {
+                let entered = engine.enter_initial_dir(fs.as_ref(), &cfg, needs_dir).await;
+                assert_eq!(entered.unwrap(), None);
+                assert_eq!(*fs.cwd.lock().unwrap(), "/missing");
+
+                // Others are told that there is no such object, but may not list what is there.
+                fs.set_broken(&[]);
+                *fs.no_lists.lock().unwrap() = true;
+                *fs.cwd.lock().unwrap() = "/server1".into();
+                let entered = engine.enter_initial_dir(fs.as_ref(), &cfg, needs_dir).await;
+                assert_eq!(entered.unwrap(), None);
+                assert_eq!(*fs.cwd.lock().unwrap(), "/server1");
+                *fs.no_lists.lock().unwrap() = false;
+                *fs.cwd.lock().unwrap() = "/missing".into();
+                fs.set_broken(&["/missing"]);
+            }
+        }
+    }
+
+    /// WebDAV server with the directories `/` and `/dir`, and with the file `/file`.
+    async fn web_server() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    // Closing the socket before everything is read would reset the connection.
+                    while !request.ends_with(b"</D:propfind>") {
+                        if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let path = request.split(' ').nth(1).unwrap_or_default();
+                    let (status, kind) = match path {
+                        "/" | "/dir" => ("207 Multi-Status", "<D:collection/>"),
+                        "/file" => ("207 Multi-Status", ""),
+                        _ => ("404 Not Found", ""),
+                    };
+                    let body = format!(
+                        "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{path}</D:href><D:propstat><D:prop><D:resourcetype>{kind}</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn open_fails_when_its_directory_cannot_be_opened() {
+        let address = web_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new_machine_default();
+        let mut sites = SiteStore::load(dir.path().join("sites.json")).unwrap();
+        let mut cfg = parse_session_url(&format!("dav://{address}/file")).unwrap();
+        cfg.name = "web".into();
+        sites.upsert(SiteEntry::from_config(&cfg, "", &vault).unwrap()).unwrap();
+        let mut engine = ScriptEngine::new(Arc::new(AcceptAllHostKeyVerifier), Some(sites), vault, None);
+
+        for target in [format!("dav://{address}/file"), "web/file".to_string()] {
+            let error = run_error(&mut engine, &format!("open {target}")).await;
+            assert!(error.contains("'/file'"), "{target}: {error}");
+            assert!(!engine.is_connected(), "{target}");
+        }
+
+        engine.execute_line("open web").await.unwrap();
+        let output = engine.take_output().join("\n");
+        assert!(output.contains("Warning:") && output.contains("'/file'"), "{output}");
+        engine.execute_line("pwd").await.unwrap();
+        assert_eq!(engine.take_output(), ["/"]);
+
+        engine.execute_line(&format!("open dav://{address}/dir")).await.unwrap();
+        engine.execute_line("pwd").await.unwrap();
+        assert_eq!(engine.output_lines().last().unwrap(), "/dir");
+        engine.execute_line("cd").await.unwrap();
+        assert_eq!(engine.output_lines().last().unwrap(), "/");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn variables_in_the_local_directory_are_expanded() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("local://{}", dir.path().to_string_lossy().replace('\\', "/"));
+        let line = format!(r#"open "{url}" -rawsettings LocalDirectory=%25SystemRoot%25\System32"#);
+        let mut engine = new_engine();
+        engine.execute_line(&line).await.unwrap();
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert_eq!(*engine.local_dir(), root.join("System32"));
     }
 
     // -- transfers -----------------------------------------------------------------------------
@@ -4207,7 +6244,182 @@ mod tests {
         assert_eq!(fs.data("/home/a.txt").unwrap(), "local");
     }
 
+    /// In one test, as the time limit is shared by all sessions of the program.
+    #[tokio::test]
+    async fn reconnect_time_governs_interrupted_transfers() {
+        let (mut engine, fs, dir) = connected();
+        let factory: rscp_core::reconnect::FsFactory = Arc::new({
+            let fs = fs.clone();
+            move || {
+                let fs: Arc<dyn RemoteFileSystem> = fs.clone();
+                Box::pin(std::future::ready(Ok(fs)))
+            }
+        });
+        engine.sessions[0].fs = Arc::new(ReconnectingFileSystem::from_existing(fs.clone(), factory));
+        std::fs::write(dir.path().join("a.txt"), "0123456789").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        let lose_connection = || *fs.write_quota.lock().unwrap() = Some(4);
+
+        engine.execute_line("option reconnecttime 20").await.unwrap();
+        for command in ["put a.txt", "synchronize remote"] {
+            engine.take_output();
+            lose_connection();
+            engine.execute_line(command).await.unwrap();
+            assert_eq!(fs.data("/home/a.txt").unwrap(), "0123456789");
+            let output = engine.output_lines();
+            let position = |text: &str| output.iter().position(|l| l.contains(text));
+            let lost = position("Connection lost while transferring").expect(command);
+            assert!(output[lost].contains("a.txt"), "{output:?}");
+            assert!(position("Connection restored") > Some(lost), "{output:?}");
+            fs.remove("/home/a.txt", false, false).unwrap();
+        }
+
+        // It ends the command in any mode, as the next file would fail as well.
+        engine.execute_line("option reconnecttime off").await.unwrap();
+        engine.execute_line("option batch continue").await.unwrap();
+        for command in ["put a.txt b.txt ./", "synchronize remote"] {
+            let _ = fs.remove("/home/b.txt", false, false);
+            lose_connection();
+            let result = engine.execute_line(command).await;
+            assert!(matches!(result, Err(CoreError::ConnectionLost(_))), "{command}: {result:?}");
+            assert!(fs.data("/home/b.txt").is_none(), "{command}");
+        }
+        ReconnectingFileSystem::set_reopen_time_limit(None);
+    }
+
     // -- synchronization -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn synchronize_goes_on_after_files_that_failed() {
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["a.txt", "b.txt", "c.txt"]);
+        fs.file("/home/old.txt", "b.txt");
+        fs.set_broken(&["/home/b.txt"]);
+
+        // The first error ends the script unless told otherwise.
+        let script = "synchronize remote -delete\necho done";
+        let result = engine.execute_script(script).await;
+        assert!(matches!(result, Err(CoreError::PermissionDenied(_))), "{result:?}");
+        assert!(fs.data("/home/c.txt").is_none() && fs.data("/home/old.txt").is_some());
+        assert!(!engine.output_lines().iter().any(|l| l == "done"));
+
+        engine.execute_line("option batch continue").await.unwrap();
+        engine.take_output();
+        engine.execute_script("synchronize remote -delete").await.unwrap();
+        assert_eq!(engine.transferred, 1);
+        assert!(fs.data("/home/c.txt").is_some());
+        // It can be the old name of the file.
+        assert_eq!(fs.data("/home/old.txt").unwrap(), "b.txt");
+        let output = engine.take_output().join("\n");
+        assert!(output.contains("1 item(s) were not deleted"), "{output}");
+        assert_eq!(output.matches("b.txt: Permission denied").count(), 1, "{output}");
+        assert!(output.contains("Synchronized: 1 uploaded"), "{output}");
+        assert!(output.ends_with("Error: 1 item(s) failed."), "{output}");
+        assert!(engine.render_xml_log().contains("b.txt: Permission denied"));
+
+        // The user can try it again.
+        engine.execute_line("option batch off").await.unwrap();
+        let server = fs.clone();
+        answering(&mut engine, move |_| {
+            server.set_broken(&[]);
+            ErrorChoice::Retry
+        });
+        engine.execute_line("synchronize remote -delete").await.unwrap();
+        assert_eq!(fs.data("/home/b.txt").unwrap(), "b.txt");
+        assert!(fs.data("/home/old.txt").is_none());
+        engine.execute_line("option failonnomatch on").await.unwrap();
+        let nothing = run_error(&mut engine, "synchronize remote -delete").await;
+        assert!(nothing.contains("Nothing to synchronize"), "{nothing}");
+    }
+
+    #[tokio::test]
+    async fn synchronize_tells_what_it_has_done() {
+        let (mut engine, fs, dir) = connected();
+        write_files(dir.path(), &["a.txt", "sub/b.txt"]);
+        fs.file("/home/old.txt", "old");
+        engine.execute_line("synchronize -preview remote -delete").await.unwrap();
+        let xml = engine.render_xml_log();
+        assert_eq!(xml.matches("<difference>").count(), 4, "{xml}");
+        for (action, path) in [
+            ("uploadnew", dir.path().join("sub").join("b.txt").display().to_string()),
+            ("deleteremote", "/home/old.txt".to_string()),
+        ] {
+            let record = format!(
+                "    <action value=\"{action}\" />\n    <type value=\"-\" />\n    <filename value=\"{path}\" />\n"
+            );
+            assert!(xml.contains(&record), "{record}: {xml}");
+        }
+
+        engine.take_output();
+        engine.execute_line("synchronize remote -delete").await.unwrap();
+        let output = engine.take_output();
+        for (path, target, size) in [("a.txt", "/home/a.txt", 5), ("sub/b.txt", "/home/sub/b.txt", 9)] {
+            let source = path.split('/').fold(dir.path().to_path_buf(), |dir, name| dir.join(name));
+            let line = format!("Uploaded {} -> {target} ({size} B)", source.display());
+            assert_eq!(output.iter().filter(|l| **l == line).count(), 1, "{line}: {output:?}");
+        }
+        assert!(output.iter().any(|l| l == "'/home/old.txt' deleted"), "{output:?}");
+        assert!(output.iter().any(|l| l == "Created directory /home/sub"), "{output:?}");
+        assert!(output.last().unwrap().starts_with("Synchronized: 2 uploaded"), "{output:?}");
+        let xml = engine.render_xml_log();
+        for (tag, count) in [("upload", 2), ("mkdir", 1), ("rm", 1), ("failure", 0)] {
+            assert_eq!(xml.matches(&format!("<{tag}>")).count(), count, "{tag}: {xml}");
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_only_does_not_keep_an_incomplete_file() {
+        let (mut engine, fs, dir) = connected();
+        // Elsewhere an incomplete file is deleted, or has a name of its own.
+        *fs.protocol.lock().unwrap() = Protocol::Ftp;
+        let whole = "some content\n".repeat(100);
+        let set_newer = |path: &str| {
+            let newer = SystemTime::now() + StdDuration::from_secs(86_400);
+            fs.nodes.lock().unwrap().get_mut(path).unwrap().modified = newer;
+        };
+        std::fs::write(dir.path().join("a.txt"), &whole).unwrap();
+        *fs.write_quota.lock().unwrap() = Some(100);
+        assert!(engine.execute_line("synchronize remote").await.is_err());
+        assert_eq!(fs.data("/home/a.txt").unwrap().len(), 100);
+
+        // Both are newer in the target, but the other one is complete.
+        write_files(dir.path(), &["theirs.txt"]);
+        fs.file("/home/theirs.txt", "newer");
+        set_newer("/home/a.txt");
+        set_newer("/home/theirs.txt");
+        let command = "synchronize remote -neweronly -criteria=size";
+        engine.execute_line(&format!("{command} -preview")).await.unwrap();
+        let output = engine.take_output().join("\n");
+        assert!(output.contains("a.txt") && !output.contains("theirs.txt"), "{output}");
+        engine.execute_line(command).await.unwrap();
+        assert_eq!(fs.data("/home/a.txt").unwrap(), whole);
+        assert_eq!(fs.data("/home/theirs.txt").unwrap(), "newer");
+        engine.execute_line("synchronize remote -criteria=size").await.unwrap();
+        assert_eq!(fs.data("/home/theirs.txt").unwrap(), "theirs.txt");
+    }
+
+    #[tokio::test]
+    async fn synchronize_knows_what_it_has_left_incomplete_when_it_tries_again() {
+        let (mut engine, fs, dir) = connected();
+        // Elsewhere an incomplete file is deleted, or has a name of its own.
+        *fs.protocol.lock().unwrap() = Protocol::Ftp;
+        std::fs::write(dir.path().join("a.txt"), "some content\n".repeat(100)).unwrap();
+        *fs.write_quota.lock().unwrap() = Some(100);
+        *fs.write_error.lock().unwrap() = std::io::ErrorKind::Other;
+        engine.execute_line("option batch off").await.unwrap();
+        let server = fs.clone();
+        let questions = answering(&mut engine, move |asked| {
+            // Somebody else stores the file in the meantime.
+            server.file("/home/a.txt", "theirs");
+            let newer = SystemTime::now() + StdDuration::from_secs(86_400);
+            server.nodes.lock().unwrap().get_mut("/home/a.txt").unwrap().modified = newer;
+            if asked == 1 { ErrorChoice::Retry } else { ErrorChoice::Skip }
+        });
+        // It is not reported as done.
+        assert_eq!(partial(&mut engine, "synchronize remote").await.1.len(), 1);
+        assert_eq!(questions.lock().unwrap().len(), 2);
+        assert_eq!(fs.data("/home/a.txt").unwrap(), "theirs");
+    }
 
     #[tokio::test]
     async fn synchronize_requires_both_directories() {
@@ -4243,6 +6455,9 @@ mod tests {
         engine.execute_line("synchronize remote -criteria=none -filemask=*.txt").await.unwrap();
         assert_eq!(fs.data("/home/new.txt").unwrap(), "new");
         assert_eq!(fs.data("/home/same.txt").unwrap(), "short");
+        let criterion = |time, size| SyncCriteria { time, size }.criterion();
+        assert_eq!(criterion(false, false), SyncCriterion::Size);
+        assert_eq!(criterion(true, false), SyncCriterion::Time);
         engine.execute_line("sync remote -criteria=time,size").await.unwrap();
         assert_eq!(fs.data("/home/same.txt").unwrap(), "longer than remote");
         assert!(fs.data("/home/orphan.txt").is_some());

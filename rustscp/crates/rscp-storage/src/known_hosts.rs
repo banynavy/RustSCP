@@ -1,4 +1,7 @@
 use crate::error::{StorageError, StorageResult};
+use crate::shared_file::{
+    keep_damaged_copy, load_file, lock_for_writing, merge_lists, read_optional, LOCK_LIMIT,
+};
 use crate::sites::SiteStore;
 use async_trait::async_trait;
 use rscp_core::{HostKeyDecision, HostKeyInfo, HostKeyVerifier};
@@ -7,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownHostRecord {
     pub host: String,
     pub port: u16,
@@ -27,20 +30,31 @@ pub enum HostKeyStatus {
     Mismatch { expected_fingerprint: String },
 }
 
+type Records = BTreeMap<String, KnownHostRecord>;
+
+#[derive(Default)]
+struct State {
+    records: Records,
+    /// Content of the file when it was loaded or saved the last time. What differs from it was
+    /// changed here, the rest may have been changed by another window.
+    saved: Records,
+}
+
 pub struct KnownHostsStore {
     path: PathBuf,
-    records: Mutex<BTreeMap<String, KnownHostRecord>>,
+    state: Mutex<State>,
+}
+
+fn parse_records(content: &[u8]) -> StorageResult<Records> {
+    serde_json::from_slice::<KnownHostsFile>(content)
+        .map(|file| file.hosts)
+        .map_err(StorageError::invalid_json)
 }
 
 fn normalize_sha256_body(fp: &str) -> Option<&str> {
-    let trimmed = fp.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("SHA256:") {
-        let body = trimmed[7..].trim_end_matches('=');
-        if !body.is_empty() {
-            return Some(body);
-        }
-    }
-    None
+    let (start, body) = fp.trim().split_at_checked("SHA256:".len())?;
+    let body = body.trim_end_matches('=');
+    (start.eq_ignore_ascii_case("SHA256:") && !body.is_empty()).then_some(body)
 }
 
 fn fingerprints_match_exact(expected: &str, actual: &str) -> bool {
@@ -112,19 +126,28 @@ impl KnownHostsStore {
 
     pub fn load(path: impl Into<PathBuf>) -> StorageResult<Self> {
         let path = path.into();
-        if !path.exists() {
-            return Ok(Self {
-                path,
-                records: Mutex::new(BTreeMap::new()),
-            });
+        let records = load_file(&path, parse_records)?.unwrap_or_default();
+        Ok(Self::with_records(path, records))
+    }
+
+    /// Like [`Self::load`]. When the file cannot be read, the store is empty and the reason is
+    /// returned; see [`SiteStore::load_or_empty`] for what saving does then.
+    pub fn load_or_empty(path: impl Into<PathBuf>) -> (Self, Option<StorageError>) {
+        let path = path.into();
+        match Self::load(&path) {
+            Ok(store) => (store, None),
+            Err(e) => (Self::with_records(path, Records::new()), Some(e)),
         }
-        let text = std::fs::read_to_string(&path)?;
-        let parsed: KnownHostsFile = serde_json::from_str(&text)
-            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-        Ok(Self {
+    }
+
+    fn with_records(path: PathBuf, records: Records) -> Self {
+        Self {
             path,
-            records: Mutex::new(parsed.hosts),
-        })
+            state: Mutex::new(State {
+                saved: records.clone(),
+                records,
+            }),
+        }
     }
 
     pub fn load_default() -> StorageResult<Self> {
@@ -137,8 +160,8 @@ impl KnownHostsStore {
 
     pub fn check(&self, info: &HostKeyInfo) -> HostKeyStatus {
         let key = Self::key_for(&info.host, info.port, &info.algorithm);
-        let guard = self.records.lock().expect("known_hosts lock");
-        if let Some(rec) = guard.get(&key) {
+        let guard = self.state.lock().expect("known_hosts lock");
+        if let Some(rec) = guard.records.get(&key) {
             return if fingerprints_match_exact(&rec.sha256_fingerprint, &info.sha256_fingerprint) {
                 HostKeyStatus::Trusted
             } else {
@@ -151,6 +174,7 @@ impl KnownHostsStore {
         // under a different algorithm, report Mismatch instead of Unknown.
         let host_lower = info.host.to_ascii_lowercase();
         if let Some(existing) = guard
+            .records
             .values()
             .find(|rec| rec.host.to_ascii_lowercase() == host_lower && rec.port == info.port)
         {
@@ -164,8 +188,8 @@ impl KnownHostsStore {
     pub fn trust(&self, info: &HostKeyInfo) -> StorageResult<()> {
         let key = Self::key_for(&info.host, info.port, &info.algorithm);
         {
-            let mut guard = self.records.lock().expect("known_hosts lock");
-            guard.insert(
+            let mut guard = self.state.lock().expect("known_hosts lock");
+            guard.records.insert(
                 key,
                 KnownHostRecord {
                     host: info.host.clone(),
@@ -178,10 +202,45 @@ impl KnownHostsStore {
         self.save()
     }
 
+    /// Writes the changes made here to the file and takes over those of other windows.
     pub fn save(&self) -> StorageResult<()> {
-        let guard = self.records.lock().expect("known_hosts lock");
+        let mut state = self.state.lock().expect("known_hosts lock");
+        let _lock = lock_for_writing(&self.path, LOCK_LIMIT)?;
+        let merged = match read_optional(&self.path)? {
+            None => state.records.clone(),
+            Some(content) => match parse_records(&content) {
+                Ok(file) => {
+                    let list = |records: &Records| -> Vec<(String, KnownHostRecord)> {
+                        records.clone().into_iter().collect()
+                    };
+                    merge_lists(
+                        &list(&state.saved),
+                        &list(&state.records),
+                        &list(&file),
+                        |(key, _)| key.clone(),
+                        |old, now| old == now,
+                        |_, ours, _| ours.clone(),
+                    )
+                    .into_iter()
+                    .collect()
+                }
+                Err(_) => {
+                    keep_damaged_copy(&self.path, &content)?;
+                    state.records.clone()
+                }
+            },
+        };
+        self.write(&merged)?;
+        *state = State {
+            saved: merged.clone(),
+            records: merged,
+        };
+        Ok(())
+    }
+
+    fn write(&self, records: &Records) -> StorageResult<()> {
         let file = KnownHostsFile {
-            hosts: guard.clone(),
+            hosts: records.clone(),
         };
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -193,22 +252,19 @@ impl KnownHostsStore {
     }
 
     pub fn len(&self) -> usize {
-        self.records.lock().expect("known_hosts lock").len()
+        self.state.lock().expect("known_hosts lock").records.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Forgets all keys, including those that another window has added meanwhile.
     pub fn clear(&self) -> StorageResult<usize> {
-        let removed = {
-            let mut guard = self.records.lock().expect("known_hosts lock");
-            let count = guard.len();
-            guard.clear();
-            count
-        };
-        self.save()?;
-        Ok(removed)
+        let mut state = self.state.lock().expect("known_hosts lock");
+        let _lock = lock_for_writing(&self.path, LOCK_LIMIT)?;
+        self.write(&Records::new())?;
+        Ok(std::mem::take(&mut *state).records.len())
     }
 }
 
@@ -276,6 +332,7 @@ impl HostKeyVerifier for StoreHostKeyVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared_file::test_files::*;
 
     #[tokio::test]
     async fn tofu_and_mismatch_detection() {
@@ -345,6 +402,11 @@ mod tests {
             "ssh-rsa 2048 SHA256:AbCdEf123456",
             &info
         ));
+        // What the user has typed can contain any letters.
+        for spec in ["khóa mới", "sha256ớ", "SHA256:ớ", "SHA256:", "ớ ớớớ 255", ";"] {
+            assert!(!matches_expected_hostkey(spec, &info), "{spec}");
+        }
+        assert!(matches_expected_hostkey("khóa mới; SHA256:AbCdEf123456=", &info));
     }
 
     #[test]
@@ -382,5 +444,73 @@ mod tests {
         let reloaded = KnownHostsStore::load(&path).unwrap();
         assert!(reloaded.is_empty());
         assert_eq!(reloaded.check(&k1), HostKeyStatus::Unknown);
+    }
+
+    fn key(host: &str, fingerprint: &str) -> HostKeyInfo {
+        HostKeyInfo {
+            host: host.into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            sha256_fingerprint: fingerprint.into(),
+            key_base64: "AAA".into(),
+        }
+    }
+
+    #[test]
+    fn unreadable_file_gives_an_empty_store_on_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts.json");
+        assert!(KnownHostsStore::load_or_empty(&path).1.is_none());
+        std::fs::write(&path, "{ damaged").unwrap();
+        let (store, error) = KnownHostsStore::load_or_empty(&path);
+        assert!(matches!(
+            error,
+            Some(StorageError::Unreadable { path: named, .. }) if named == path
+        ));
+        assert!(store.is_empty());
+        assert_eq!(store.path(), path);
+        assert!(damaged_copies(&path).is_empty());
+        store.trust(&key("one", "SHA256:one")).unwrap();
+        assert_eq!(damaged_copies(&path), ["{ damaged"]);
+        assert_eq!(KnownHostsStore::load(&path).unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_keys_of_a_file_in_use_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts.json");
+        KnownHostsStore::load(&path).unwrap().trust(&key("one", "SHA256:one")).unwrap();
+        let other_program = lock_out_others(&path);
+        let (store, error) = KnownHostsStore::load_or_empty(&path);
+        assert!(matches!(error, Some(StorageError::Unreadable { .. })));
+        assert!(store.trust(&key("two", "SHA256:two")).is_err());
+        drop(other_program);
+        store.save().unwrap();
+        assert_eq!(KnownHostsStore::load(&path).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn two_windows_keep_the_host_keys_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts.json");
+        KnownHostsStore::load(&path).unwrap().trust(&key("old", "SHA256:old")).unwrap();
+
+        let first = KnownHostsStore::load(&path).unwrap();
+        let second = KnownHostsStore::load(&path).unwrap();
+        first.trust(&key("one", "SHA256:one")).unwrap();
+        first.trust(&key("old", "SHA256:replaced")).unwrap();
+        second.trust(&key("two", "SHA256:two")).unwrap();
+        for store in [&second, &KnownHostsStore::load(&path).unwrap()] {
+            assert_eq!(store.len(), 3);
+            assert_eq!(store.check(&key("one", "SHA256:one")), HostKeyStatus::Trusted);
+            assert_eq!(store.check(&key("two", "SHA256:two")), HostKeyStatus::Trusted);
+            assert_eq!(store.check(&key("old", "SHA256:replaced")), HostKeyStatus::Trusted);
+        }
+
+        // Cleared keys do not come back with the next key that the other window saves.
+        assert_eq!(second.clear().unwrap(), 3);
+        first.trust(&key("three", "SHA256:three")).unwrap();
+        assert_eq!(KnownHostsStore::load(&path).unwrap().len(), 1);
     }
 }

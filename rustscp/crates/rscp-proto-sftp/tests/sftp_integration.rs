@@ -44,6 +44,10 @@ enum AuthScript {
     PasswordThenCode,
     /// Any key, then the code "123456" by keyboard-interactive.
     KeyThenCode,
+    /// Any key, then the password "testpass".
+    KeyThenPassword,
+    /// Password "testpass"; keys are offered as well, but none is accepted.
+    KeyRefused,
 }
 
 impl AuthScript {
@@ -52,7 +56,8 @@ impl AuthScript {
             Self::PasswordOrKey => MethodSet::server_supported().to_vec(),
             Self::Password => vec![MethodKind::Password],
             Self::PasswordThenCode => vec![MethodKind::KeyboardInteractive],
-            Self::KeyThenCode => vec![MethodKind::PublicKey],
+            Self::KeyThenCode | Self::KeyThenPassword => vec![MethodKind::PublicKey],
+            Self::KeyRefused => vec![MethodKind::PublicKey, MethodKind::Password],
         }
     }
 }
@@ -110,13 +115,16 @@ impl russh::server::Handler for TestSshSession {
         _user: &str,
         _key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if self.script == AuthScript::KeyThenCode {
-            return Ok(Auth::Reject {
-                proceed_with_methods: Some([MethodKind::KeyboardInteractive][..].into()),
-                partial_success: true,
-            });
-        }
-        Ok(Auth::Accept)
+        let (proceed_with, partial_success) = match self.script {
+            AuthScript::KeyThenCode => (vec![MethodKind::KeyboardInteractive], true),
+            AuthScript::KeyThenPassword => (vec![MethodKind::Password], true),
+            AuthScript::KeyRefused => (self.script.first_methods(), false),
+            _ => return Ok(Auth::Accept),
+        };
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(proceed_with[..].into()),
+            partial_success,
+        })
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -772,6 +780,40 @@ async fn encrypted_key_asks_for_its_passphrase() {
     assert!(err.to_string().contains("Failed to load key"), "{err}");
 }
 
+/// Sites of WinSCP can have such paths. On other systems, `%` has no meaning there.
+#[cfg(windows)]
+#[tokio::test]
+async fn variables_in_paths_of_keys_are_expanded() {
+    let dir = TempDir::new().unwrap();
+    let (port, received) =
+        start_scripted_server(dir.path().into(), AuthScript::PasswordOrKey, |_| {}).await;
+    std::env::set_var("RSCP_TEST_KEY_DIR", dir.path());
+    let key_auth = |name: &str| {
+        let mut pem = Vec::new();
+        russh::keys::encode_pkcs8_pem(&random_key(), &mut pem).unwrap();
+        std::fs::write(dir.path().join(name), pem).unwrap();
+        let path = format!(r"%RSCP_TEST_KEY_DIR%\{name}").into();
+        AuthMethod::PrivateKey { path, passphrase: None }
+    };
+
+    let mut cfg = login_config(port, key_auth("id_main"));
+    let fs = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[])).await.unwrap();
+    fs.close().await.unwrap();
+
+    // The server is its own jump host.
+    cfg.auth = AuthMethod::Password("testpass".into());
+    cfg.ssh_tunnel = Some(SshTunnelConfig {
+        enabled: true,
+        host: "127.0.0.1".into(),
+        port,
+        username: "testuser".into(),
+        auth: key_auth("id_tunnel"),
+    });
+    let fs = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[])).await.unwrap();
+    fs.close().await.unwrap();
+    assert_eq!(*received.lock().unwrap(), ["testpass"]);
+}
+
 #[tokio::test]
 async fn key_with_partial_success_continues_with_the_second_factor() {
     let dir = TempDir::new().unwrap();
@@ -802,6 +844,105 @@ async fn key_with_partial_success_continues_with_the_second_factor() {
         )]
     );
     assert_eq!(*received.lock().unwrap(), ["123456"]);
+}
+
+/// Session with a new key and the password next to it. With a passphrase, the key is encrypted.
+fn key_and_password_config(
+    port: u16,
+    dir: &Path,
+    passphrase: Option<&str>,
+    password: &str,
+) -> SessionConfig {
+    let path = dir.join("id_key");
+    let mut pem = Vec::new();
+    match passphrase {
+        Some(passphrase) => russh::keys::encode_pkcs8_pem_encrypted(
+            &random_key(),
+            passphrase.as_bytes(),
+            10,
+            &mut pem,
+        )
+        .unwrap(),
+        None => russh::keys::encode_pkcs8_pem(&random_key(), &mut pem).unwrap(),
+    }
+    std::fs::write(&path, pem).unwrap();
+    let passphrase = None;
+    SessionConfig {
+        extra_password: Some(password.into()),
+        ..login_config(port, AuthMethod::PrivateKey { path, passphrase })
+    }
+}
+
+#[tokio::test]
+async fn key_and_password_log_in_where_the_server_wants_both() {
+    let dir = TempDir::new().unwrap();
+    let (port, received) =
+        start_scripted_server(dir.path().into(), AuthScript::KeyThenPassword, |_| {}).await;
+    let cfg = key_and_password_config(port, dir.path(), None, "testpass");
+    let fs = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[])).await.unwrap();
+    fs.close().await.unwrap();
+    assert_eq!(*received.lock().unwrap(), ["testpass"]);
+}
+
+#[tokio::test]
+async fn refused_key_falls_back_to_the_stored_password() {
+    let dir = TempDir::new().unwrap();
+    let (port, received) =
+        start_scripted_server(dir.path().into(), AuthScript::KeyRefused, |_| {}).await;
+    let cfg = key_and_password_config(port, dir.path(), None, "testpass");
+    let fs = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[])).await.unwrap();
+    fs.close().await.unwrap();
+    assert_eq!(*received.lock().unwrap(), ["testpass"]);
+}
+
+#[tokio::test]
+async fn wrong_extra_password_leads_to_a_prompt() {
+    let dir = TempDir::new().unwrap();
+    let (port, received) =
+        start_scripted_server(dir.path().into(), AuthScript::KeyRefused, |_| {}).await;
+    let cfg = key_and_password_config(port, dir.path(), None, "wrong");
+    let user = ScriptedUser::new(&[Some("testpass")]);
+    let fs = SftpFileSystem::connect(&cfg, user.clone()).await.unwrap();
+    fs.close().await.unwrap();
+    assert_eq!(user.prompts(), [(AuthPromptKind::Password, "Password".to_string(), 1)]);
+    assert_eq!(*received.lock().unwrap(), ["wrong", "testpass"]);
+}
+
+#[tokio::test]
+async fn unreadable_key_file_does_not_stop_the_password() {
+    let dir = TempDir::new().unwrap();
+    let (port, received) =
+        start_scripted_server(dir.path().into(), AuthScript::KeyRefused, |_| {}).await;
+    let mut cfg = key_and_password_config(port, dir.path(), None, "testpass");
+    std::fs::write(dir.path().join("id_key"), "not a key").unwrap();
+    let fs = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[])).await.unwrap();
+    fs.close().await.unwrap();
+    assert_eq!(*received.lock().unwrap(), ["testpass"]);
+
+    // The reason is told when the password is of no use either.
+    cfg.extra_password = Some("wrong".into());
+    let refused = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[None])).await.err().unwrap();
+    let message = refused.to_string();
+    assert!(message.contains("Access denied"), "{message}");
+    assert!(message.contains("Failed to load key"), "{message}");
+
+    cfg.extra_password = None;
+    let refused = SftpFileSystem::connect(&cfg, ScriptedUser::new(&[])).await.err().unwrap();
+    assert!(refused.to_string().contains("Failed to load key"), "{refused}");
+    assert_eq!(*received.lock().unwrap(), ["testpass", "wrong"]);
+}
+
+#[tokio::test]
+async fn cancelled_passphrase_does_not_send_the_password() {
+    let dir = TempDir::new().unwrap();
+    let (port, received) =
+        start_scripted_server(dir.path().into(), AuthScript::KeyRefused, |_| {}).await;
+    let cfg = key_and_password_config(port, dir.path(), Some("open sesame"), "testpass");
+    let user = ScriptedUser::new(&[None]);
+    let cancelled = SftpFileSystem::connect(&cfg, user.clone()).await.err().unwrap();
+    assert!(matches!(cancelled, CoreError::AuthFailed(_)), "{cancelled}");
+    assert_eq!(user.prompts(), [(AuthPromptKind::Passphrase, "Passphrase".to_string(), 0)]);
+    assert!(received.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

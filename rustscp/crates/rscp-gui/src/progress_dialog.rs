@@ -1,7 +1,11 @@
+use crate::app::{shown_name, shown_text};
+use crate::dialog_keys::{dialog_keys, question_keys};
 use crate::dialogs::centered_window_pos;
 use crate::i18n::UiText;
 use crate::icons::{self, DialogBtnStyle, IconKind};
-use crate::messages::{OverwritePromptRequest, QueueOnceEmptyAction};
+use crate::messages::{
+    OverwritePromptKind, OverwritePromptRequest, QueueOnceEmptyAction, RelocateOp,
+};
 use chrono::{DateTime, Local};
 use egui::{Color32, CornerRadius, RichText, ScrollArea, Stroke, TextEdit};
 use rscp_core::{
@@ -177,14 +181,20 @@ pub fn show_overwrite_prompt_dialog(
     state: &mut OverwritePromptState,
     txt: &UiText,
 ) {
+    // The transfer was cancelled meanwhile: nobody waits for the answer any more.
+    state.queue.retain(|request| !request.responder.is_closed());
     let Some(front) = state.queue.front() else {
         return;
     };
     let query = front.query.clone();
+    let kind = front.kind;
     let pending_count = state.queue.len();
 
     let mut open = true;
     let mut chosen: Option<OverwriteChoice> = None;
+    // Every question has to be seen, also the one that takes the place of another.
+    let question = (pending_count, front.tab_id, &query.source_path, &query.dest_path);
+    let keys = question_keys(ctx, "winscp_overwrite_prompt_dialog_v1", question);
 
     let cmp = compare_mtimes_secs(query.source_mtime, query.dest_mtime);
     let source_newer = cmp == Some(Ordering::Greater);
@@ -192,7 +202,32 @@ pub fn show_overwrite_prompt_dialog(
     let source_older = cmp == Some(Ordering::Less);
     let dest_older = cmp == Some(Ordering::Greater);
 
-    let (dir_icon, dir_label, dir_color) = direction_meta(query.direction, txt);
+    let relocate_color = Color32::from_rgb(196, 120, 0);
+    let (dir_icon, dir_label, dir_color) = match kind {
+        OverwritePromptKind::Transfer => direction_meta(query.direction, txt),
+        OverwritePromptKind::Relocate {
+            op: RelocateOp::Rename,
+            ..
+        } => (IconKind::Rename, txt.act_rename, relocate_color),
+        OverwritePromptKind::Relocate {
+            op: RelocateOp::Duplicate,
+            ..
+        } => (IconKind::Duplicate, txt.act_copy, relocate_color),
+        OverwritePromptKind::SaveAs => (IconKind::Save, txt.btn_save, relocate_color),
+    };
+    let is_transfer = kind == OverwritePromptKind::Transfer;
+    // Newer, Resume and Rename need to know something about the target.
+    let is_known = !query.dest_unknown;
+    let offer_skip = kind != OverwritePromptKind::SaveAs;
+    let offer_all =
+        offer_skip && !matches!(kind, OverwritePromptKind::Relocate { many: false, .. });
+    let message = if query.dest_unknown {
+        txt.ow_unknown_msg
+    } else if is_transfer {
+        txt.ow_prompt_msg
+    } else {
+        txt.ow_replace_msg
+    };
     let badge_text = if pending_count > 1 {
         format!("{dir_label} (1/{pending_count})")
     } else {
@@ -212,7 +247,7 @@ pub fn show_overwrite_prompt_dialog(
                 ui,
                 IconKind::Warning,
                 txt.ow_title,
-                Some(txt.ow_prompt_msg),
+                Some(message),
                 Some((&badge_text, dir_color, false)),
             );
 
@@ -239,8 +274,7 @@ pub fn show_overwrite_prompt_dialog(
                     dir_icon,
                     txt.ow_source,
                     &query.source_path,
-                    query.source_size,
-                    query.source_mtime,
+                    Some((query.source_size, query.source_mtime)),
                     source_newer,
                     source_older,
                     newer_color,
@@ -257,8 +291,7 @@ pub fn show_overwrite_prompt_dialog(
                     IconKind::FileGeneric,
                     txt.ow_dest,
                     &query.dest_path,
-                    query.dest_size,
-                    query.dest_mtime,
+                    is_known.then_some((query.dest_size, query.dest_mtime)),
                     dest_newer,
                     dest_older,
                     newer_color,
@@ -283,33 +316,43 @@ pub fn show_overwrite_prompt_dialog(
                     true,
                 )
                 .clicked()
+                    || keys.enter
                 {
                     chosen = Some(OverwriteChoice::Overwrite);
                 }
-                if icons::dialog_button(
-                    ui,
-                    None,
-                    txt.ow_btn_overwrite_all,
-                    DialogBtnStyle::Standard,
-                    true,
-                )
-                .clicked()
+                if offer_all
+                    && icons::dialog_button(
+                        ui,
+                        None,
+                        txt.ow_btn_overwrite_all,
+                        DialogBtnStyle::Standard,
+                        true,
+                    )
+                    .clicked()
                 {
                     chosen = Some(OverwriteChoice::OverwriteAll);
                 }
-                if icons::dialog_button(ui, None, txt.ow_btn_skip, DialogBtnStyle::Standard, true)
+                if offer_skip
+                    && icons::dialog_button(
+                        ui,
+                        None,
+                        txt.ow_btn_skip,
+                        DialogBtnStyle::Standard,
+                        true,
+                    )
                     .clicked()
                 {
                     chosen = Some(OverwriteChoice::Skip);
                 }
-                if icons::dialog_button(
-                    ui,
-                    None,
-                    txt.ow_btn_skip_all,
-                    DialogBtnStyle::Standard,
-                    true,
-                )
-                .clicked()
+                if offer_all
+                    && icons::dialog_button(
+                        ui,
+                        None,
+                        txt.ow_btn_skip_all,
+                        DialogBtnStyle::Standard,
+                        true,
+                    )
+                    .clicked()
                 {
                     chosen = Some(OverwriteChoice::SkipAll);
                 }
@@ -320,36 +363,42 @@ pub fn show_overwrite_prompt_dialog(
             // Row 2: Conditional overwrite / resume / rename / cancel
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                if icons::dialog_button(
-                    ui,
-                    None,
-                    txt.ow_btn_newer,
-                    DialogBtnStyle::Standard,
-                    true,
-                )
-                .clicked()
+                if is_transfer
+                    && is_known
+                    && icons::dialog_button(
+                        ui,
+                        None,
+                        txt.ow_btn_newer,
+                        DialogBtnStyle::Standard,
+                        true,
+                    )
+                    .clicked()
                 {
                     chosen = Some(OverwriteChoice::NewerOnly);
                 }
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::Play),
-                    txt.ow_btn_resume,
-                    DialogBtnStyle::Standard,
-                    true,
-                )
-                .clicked()
+                if is_transfer
+                    && is_known
+                    && icons::dialog_button(
+                        ui,
+                        Some(IconKind::Play),
+                        txt.ow_btn_resume,
+                        DialogBtnStyle::Standard,
+                        true,
+                    )
+                    .clicked()
                 {
                     chosen = Some(OverwriteChoice::Resume);
                 }
-                if icons::dialog_button(
-                    ui,
-                    Some(IconKind::Rename),
-                    txt.ow_btn_rename,
-                    DialogBtnStyle::Standard,
-                    true,
-                )
-                .clicked()
+                if is_transfer
+                    && is_known
+                    && icons::dialog_button(
+                        ui,
+                        Some(IconKind::Rename),
+                        txt.ow_btn_rename,
+                        DialogBtnStyle::Standard,
+                        true,
+                    )
+                    .clicked()
                 {
                     chosen = Some(OverwriteChoice::Rename);
                 }
@@ -367,7 +416,7 @@ pub fn show_overwrite_prompt_dialog(
             });
         });
 
-    if chosen.is_none() && !open {
+    if chosen.is_none() && (!open || keys.escape) {
         chosen = Some(OverwriteChoice::Cancel);
     }
 
@@ -384,8 +433,8 @@ fn render_overwrite_entry_row(
     icon: IconKind,
     role_label: &str,
     path: &str,
-    size: u64,
-    mtime: Option<SystemTime>,
+    // Size and time, `None` when the server does not tell them.
+    details: Option<(u64, Option<SystemTime>)>,
     is_newer: bool,
     is_older: bool,
     newer_color: Color32,
@@ -409,9 +458,12 @@ fn render_overwrite_entry_row(
             ui.horizontal_top(|ui| {
                 icons::draw_icon(ui, icon, 14.0);
                 ui.label(RichText::new(role_label).strong());
-                ui.add(egui::Label::new(RichText::new(path).monospace()).wrap());
+                ui.add(egui::Label::new(RichText::new(&*shown_name(path)).monospace()).wrap());
             });
 
+            let Some((size, mtime)) = details else {
+                return;
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(18.0);
                 ui.label(
@@ -461,6 +513,11 @@ pub struct ForegroundProgressState {
     pub speed_limit_kb: u64,
     pub once_finished: QueueOnceEmptyAction,
     pub started_at: Option<Instant>,
+    /// Which of the items of the same action is running, from 1, and how many there are.
+    pub position: usize,
+    pub count: usize,
+    /// Transferred for all these items so far.
+    pub run_bytes: u64,
     pub error: Option<String>,
     pub finished: bool,
 }
@@ -498,12 +555,18 @@ pub fn show_foreground_progress_dialog(
 
     let mut open = state.open;
     let mut action = ForegroundProgressAction::None;
-    let mut close_now = false;
+    // Only when it is finished: before, a key must not cancel the transfer.
+    let keys = dialog_keys(ctx, "winscp_foreground_progress_dialog_v1");
+    let mut close_now = state.finished && (keys.enter || keys.escape);
 
     let effective_item_id = state
         .item_id
         .or_else(|| state.progress.as_ref().map(|p| p.item_id));
     let progress_snap = state.progress.clone();
+    let reconnecting = progress_snap
+        .as_ref()
+        .and_then(|p| p.reconnecting.clone())
+        .filter(|_| !state.finished);
     let error_msg = state
         .error
         .clone()
@@ -529,6 +592,9 @@ pub fn show_foreground_progress_dialog(
             Some((txt.q_status_paused, Color32::from_rgb(176, 118, 0), false))
         }
         Some(TransferStatus::Pending) => Some((txt.q_status_queued, dir_color, true)),
+        Some(TransferStatus::Running) if reconnecting.is_some() => {
+            Some((txt.q_status_reconnecting, Color32::from_rgb(196, 120, 0), true))
+        }
         Some(TransferStatus::Running) => Some((dir_label, dir_color, !state.finished)),
         None => {
             if state.finished {
@@ -558,15 +624,15 @@ pub fn show_foreground_progress_dialog(
             let (source, dest, bytes_done, total_bytes, speed_bps, eta_secs, is_paused) =
                 match &progress_snap {
                     Some(p) => (
-                        p.source.as_str(),
-                        p.destination.as_str(),
+                        shown_name(&p.source),
+                        shown_name(&p.destination),
                         p.bytes_transferred,
                         p.total_bytes,
                         p.speed_bps,
                         p.eta_secs,
                         p.status == TransferStatus::Paused,
                     ),
-                    None => ("—", "—", 0, 0, 0, None, false),
+                    None => ("—".into(), "—".into(), 0, 0, 0, None, false),
                 };
 
             // Source -> Destination box
@@ -577,11 +643,11 @@ pub fn show_foreground_progress_dialog(
                     .spacing([8.0, 5.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new(txt.ow_source).strong());
-                        ui.add(egui::Label::new(RichText::new(source).monospace()).wrap());
+                        ui.add(egui::Label::new(RichText::new(&*source).monospace()).wrap());
                         ui.end_row();
 
                         ui.label(RichText::new(txt.ow_dest).strong());
-                        ui.add(egui::Label::new(RichText::new(dest).monospace()).wrap());
+                        ui.add(egui::Label::new(RichText::new(&*dest).monospace()).wrap());
                         ui.end_row();
                     });
             });
@@ -661,6 +727,22 @@ pub fn show_foreground_progress_dialog(
                         ui.label(RichText::new(txt.fg_eta).color(ui.visuals().weak_text_color()));
                         ui.monospace(eta_str);
                         ui.end_row();
+
+                        if state.count > 1 {
+                            ui.label(
+                                RichText::new(format!("{}:", txt.fg_position))
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            let position = format!("{}/{}", state.position, state.count);
+                            ui.label(RichText::new(position).strong());
+
+                            ui.label(
+                                RichText::new(format!("{}:", txt.fg_run_total))
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.label(RichText::new(format_size(state.run_bytes)).strong());
+                            ui.end_row();
+                        }
                     });
             });
 
@@ -719,9 +801,12 @@ pub fn show_foreground_progress_dialog(
                     ui.end_row();
                 });
 
-            if let Some(err) = &error_msg {
+            if let Some(reason) = &reconnecting {
                 ui.add_space(6.0);
-                error_banner(ui, err);
+                error_banner(ui, &format!("{} {}", txt.fg_reconnecting, shown_text(reason)));
+            } else if let Some(err) = &error_msg {
+                ui.add_space(6.0);
+                error_banner(ui, &shown_text(err));
             }
 
             dialog_footer(ui, |ui| {
@@ -791,6 +876,8 @@ pub struct KeepUpToDateDialogState {
     pub recursive: bool,
     pub existing_only: bool,
     pub sync_on_start: bool,
+    /// Seconds, as in the dialog of the synchronization.
+    pub time_offset_input: String,
     pub active: bool,
     pub logs: Vec<String>,
 }
@@ -806,6 +893,7 @@ impl Default for KeepUpToDateDialogState {
             recursive: true,
             existing_only: false,
             sync_on_start: false,
+            time_offset_input: "0".into(),
             active: false,
             logs: Vec::new(),
         }
@@ -841,6 +929,7 @@ pub fn show_keep_up_to_date_dialog(
 
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = dialog_keys(ctx, "winscp_keep_up_to_date_dialog_v1");
     let mut action = KeepUpToDateDialogAction::None;
     let effective_tab = state.owner_tab_id.unwrap_or(tab_id);
 
@@ -930,6 +1019,13 @@ pub fn show_keep_up_to_date_dialog(
                             ui.checkbox(&mut state.existing_only, txt.kutd_existing_only);
                             ui.checkbox(&mut state.sync_on_start, txt.kutd_sync_on_start);
                             ui.end_row();
+
+                            ui.label(txt.sync_time_offset);
+                            ui.add(
+                                TextEdit::singleline(&mut state.time_offset_input)
+                                    .desired_width(60.0),
+                            );
+                            ui.end_row();
                         });
                 });
             });
@@ -971,8 +1067,10 @@ pub fn show_keep_up_to_date_dialog(
                         } else {
                             for line in &state.logs {
                                 ui.add(
-                                    egui::Label::new(RichText::new(line).monospace().small())
-                                        .wrap(),
+                                    egui::Label::new(
+                                        RichText::new(&*shown_text(line)).monospace().small(),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         }
@@ -1024,6 +1122,7 @@ pub fn show_keep_up_to_date_dialog(
                     can_start,
                 )
                 .clicked()
+                    || (can_start && keys.confirms(ctx))
                 {
                     state.owner_tab_id = Some(effective_tab);
                     let options = SyncOptions {
@@ -1033,11 +1132,12 @@ pub fn show_keep_up_to_date_dialog(
                         mirror: false,
                         mask: transfer_options.mask.clone(),
                         transfer_options: transfer_options.clone(),
-                        time_offset_secs: 0,
+                        time_offset_secs: state.time_offset_input.trim().parse().unwrap_or(0),
                         recursive: state.recursive,
                         existing_only: state.existing_only,
                         sync_on_start: state.sync_on_start,
                         timestamps_only: false,
+                        newer_only: false,
                     };
                     action = KeepUpToDateDialogAction::Start {
                         tab_id: effective_tab,
@@ -1049,6 +1149,14 @@ pub fn show_keep_up_to_date_dialog(
             });
         });
 
+    if keys.escape && state.active {
+        // As in the original: closing would leave it running unseen.
+        action = KeepUpToDateDialogAction::Stop {
+            tab_id: effective_tab,
+        };
+    } else {
+        close_requested |= keys.escape;
+    }
     state.open = open && !close_requested;
     action
 }

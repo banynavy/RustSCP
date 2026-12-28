@@ -11,8 +11,10 @@ use std::time::SystemTime;
 /// Time zone of listed times that do not carry their own offset.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ServerZone {
-    /// The zone of this computer, which the original assumes too.
+    /// The zone of this computer.
     Client,
+    /// The server does not tell it, so the one of this computer is assumed as in the original.
+    Unknown,
     Offset(FixedOffset),
 }
 
@@ -20,7 +22,7 @@ impl ServerZone {
     /// `date_output` is the output of `date +%z` on the server, if it knows that format.
     pub(crate) fn detect(date_output: &str) -> Self {
         let Some(offset) = parse_offset(date_output.trim()) else {
-            return Self::Client;
+            return Self::Unknown;
         };
         // The same offset now most likely means the same zone, whose rules also give the right
         // offset for files from the other half of the year. UTC servers have no such rules.
@@ -34,7 +36,7 @@ impl ServerZone {
     fn to_system_time(self, time: NaiveDateTime) -> Option<SystemTime> {
         let time: DateTime<Utc> = match self {
             Self::Offset(offset) => offset.from_local_datetime(&time).single()?.into(),
-            Self::Client => Local
+            Self::Client | Self::Unknown => Local
                 .from_local_datetime(&time)
                 .earliest()
                 // Skipped by the change to daylight saving time.
@@ -365,7 +367,7 @@ mod tests {
             assert_eq!(Local::now().offset().local_minus_utc(), 7 * 3600);
         }
         assert_eq!(entry.modified, at(1_766_628_000));
-        assert_eq!(ServerZone::detect("%z"), ServerZone::Client);
+        assert_eq!(ServerZone::detect("%z"), ServerZone::Unknown);
         assert_eq!(ServerZone::detect("+0000"), UTC);
 
         // Without a year the date is the last one that has passed.

@@ -7,12 +7,20 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
+const MASTER_PASSWORD_SENTINEL: &str = "RUSTSCP_MASTER_OK_V1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg(test)]
+thread_local! {
+    /// Number of keys that this thread has derived. Nothing else here takes noticeable time.
+    pub(crate) static DERIVED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EncryptedBlob {
     pub version: u8,
     pub salt_b64: String,
@@ -23,9 +31,30 @@ pub struct EncryptedBlob {
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct DerivedKey([u8; 32]);
 
+/// Asks the user for the Master Password. The parameter counts the wrong answers so far, an error
+/// tells why there is no answer.
+pub type MasterPasswordPrompt = dyn Fn(u32) -> Result<String, String> + Send + Sync;
+
+#[derive(Clone)]
+struct Keys {
+    /// Encrypts every new secret.
+    own: Zeroizing<String>,
+    /// Version 0.1.0 could store secrets under the machine key although a Master Password was set.
+    /// Only for reading those.
+    machine: Option<Zeroizing<String>>,
+}
+
+struct Prompt {
+    verifier: EncryptedBlob,
+    machine: Option<Zeroizing<String>>,
+    ask: Arc<MasterPasswordPrompt>,
+}
+
 /// Authenticated secret vault using Argon2id KDF + AES-256-GCM.
 pub struct Vault {
-    master_secret: Option<String>,
+    /// `None` while the vault is locked.
+    keys: Mutex<Option<Keys>>,
+    prompt: Option<Prompt>,
 }
 
 impl Default for Vault {
@@ -41,17 +70,13 @@ impl Vault {
         #[cfg(windows)]
         {
             let secret = Self::load_or_create_dpapi_secret_result()?;
-            Ok(Self {
-                master_secret: Some(secret),
-            })
+            Ok(Self::with_keys(secret, None))
         }
 
         #[cfg(not(windows))]
         {
             let secret = Self::load_or_create_unix_secret_result()?;
-            Ok(Self {
-                master_secret: Some(secret),
-            })
+            Ok(Self::with_keys(secret, None))
         }
     }
 
@@ -85,11 +110,31 @@ impl Vault {
                         error = %err,
                         "Unable to initialize persistent machine vault key; using fallback secret"
                     );
-                    Self {
-                        master_secret: Some(Self::env_fallback_secret()),
-                    }
+                    Self::with_keys(Self::env_fallback_secret(), None)
                 }
             }
+        }
+    }
+
+    /// Vault with the machine key that [`Self::new_machine_default`] has used so far, if it can be
+    /// read. Never creates a key.
+    pub(crate) fn existing_machine() -> Option<Self> {
+        let dir = crate::sites::SiteStore::default_config_dir();
+        #[cfg(windows)]
+        let stored = {
+            let path = dir.join("vault.dpapi");
+            path.exists().then(|| Self::read_dpapi_secret_result(&path))
+        };
+        #[cfg(not(windows))]
+        let stored = {
+            let path = dir.join("vault.key");
+            Self::read_os_keychain_secret()
+                .map(Ok)
+                .or_else(|| path.exists().then(|| Self::read_existing_key_file(&path)))
+        };
+        match stored {
+            Some(secret) => secret.ok().map(|secret| Self::with_keys(secret, None)),
+            None => Some(Self::with_keys(Self::env_fallback_secret(), None)),
         }
     }
 
@@ -417,35 +462,129 @@ impl Vault {
         Self::load_or_create_dpapi_secret_at(&path)
     }
 
+    fn with_keys(own: impl Into<String>, machine: Option<Zeroizing<String>>) -> Self {
+        Self {
+            keys: Mutex::new(Some(Keys {
+                own: Zeroizing::new(own.into()),
+                machine,
+            })),
+            prompt: None,
+        }
+    }
+
     pub fn new_locked() -> Self {
         Self {
-            master_secret: None,
+            keys: Mutex::new(None),
+            prompt: None,
         }
     }
 
     pub fn from_master_password(master_password: impl Into<String>) -> Self {
+        Self::with_keys(master_password, None)
+    }
+
+    /// Vault of a Master Password that reads secrets under the key of `machine` as well.
+    pub(crate) fn from_master_password_and(password: &str, machine: Option<&Self>) -> Self {
+        Self::with_keys(password, machine.and_then(Self::own_key))
+    }
+
+    /// Locked vault that calls `ask` when a secret is needed, until the answer fits `verifier`.
+    pub(crate) fn asking(
+        verifier: EncryptedBlob,
+        machine: Option<&Self>,
+        ask: Arc<MasterPasswordPrompt>,
+    ) -> Self {
         Self {
-            master_secret: Some(master_password.into()),
+            keys: Mutex::new(None),
+            prompt: Some(Prompt {
+                verifier,
+                machine: machine.and_then(Self::own_key),
+                ask,
+            }),
         }
     }
 
+    /// Takes any string for the key, also when it is not the Master Password of the sites or when
+    /// they have none. New secrets would then be lost behind that string.
+    #[deprecated(note = "use SiteStore::unlock_vault, which checks the Master Password")]
     pub fn unlock(&mut self, master_password: impl Into<String>) {
         self.lock();
-        self.master_secret = Some(master_password.into());
+        *self.lock_keys() = Some(Keys {
+            own: Zeroizing::new(master_password.into()),
+            machine: None,
+        });
     }
 
     pub fn lock(&mut self) {
-        if let Some(mut s) = self.master_secret.take() {
-            s.zeroize();
-        }
+        // The keys are wiped when they are dropped.
+        *self.lock_keys() = None;
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.master_secret.is_some()
+        self.lock_keys().is_some()
     }
 
-    fn derive_key(&self, salt: &[u8]) -> StorageResult<DerivedKey> {
-        let secret = self.master_secret.as_ref().ok_or(StorageError::VaultLocked)?;
+    fn lock_keys(&self) -> MutexGuard<'_, Option<Keys>> {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn own_key(&self) -> Option<Zeroizing<String>> {
+        self.lock_keys().as_ref().map(|keys| keys.own.clone())
+    }
+
+    /// Whether both are unlocked and encrypt with the same key.
+    pub(crate) fn has_key_of(&self, other: &Self) -> bool {
+        self.own_key().is_some_and(|key| other.own_key().is_some_and(|other| *key == *other))
+    }
+
+    /// The key that is used for reading only, as a vault of its own.
+    pub(crate) fn machine_fallback(&self) -> Option<Self> {
+        let machine = self.lock_keys().as_ref()?.machine.clone()?;
+        Some(Self::with_keys(machine.as_str(), None))
+    }
+
+    /// Keys of the vault. Asks for the Master Password when the vault is locked and able to ask.
+    fn keys(&self) -> StorageResult<Keys> {
+        let mut keys = self.lock_keys();
+        if let Some(keys) = keys.as_ref() {
+            return Ok(keys.clone());
+        }
+        let prompt = self.prompt.as_ref().ok_or(StorageError::VaultLocked)?;
+        let mut wrong_answers = 0;
+        loop {
+            let answer =
+                (prompt.ask)(wrong_answers).map_err(StorageError::MasterPasswordUnavailable)?;
+            let answer = Zeroizing::new(answer);
+            if prompt.verifier.is_verifier_of(&answer) {
+                let unlocked = Keys {
+                    own: answer,
+                    machine: prompt.machine.clone(),
+                };
+                *keys = Some(unlocked.clone());
+                return Ok(unlocked);
+            }
+            wrong_answers += 1;
+        }
+    }
+
+    /// Fails like [`Self::encrypt`] does while the vault is locked.
+    pub(crate) fn require_unlocked(&self) -> StorageResult<()> {
+        self.keys().map(|_| ())
+    }
+
+    /// Blob that tells whether a password is the one of this vault.
+    pub(crate) fn verifier(&self) -> StorageResult<EncryptedBlob> {
+        self.encrypt(MASTER_PASSWORD_SENTINEL)
+    }
+
+    pub(crate) fn matches_verifier(&self, verifier: &EncryptedBlob) -> bool {
+        self.decrypt_own(verifier)
+            .is_ok_and(|plain| *plain == MASTER_PASSWORD_SENTINEL)
+    }
+
+    fn derive_key(secret: &str, salt: &[u8]) -> StorageResult<DerivedKey> {
+        #[cfg(test)]
+        DERIVED_KEYS.set(DERIVED_KEYS.get() + 1);
         let mut key = [0u8; 32];
         Argon2::default()
             .hash_password_into(secret.as_bytes(), salt, &mut key)
@@ -460,7 +599,7 @@ impl Vault {
         rng.fill_bytes(&mut salt);
         rng.fill_bytes(&mut nonce_bytes);
 
-        let key = self.derive_key(&salt)?;
+        let key = Self::derive_key(&self.keys()?.own, &salt)?;
         let cipher = Aes256Gcm::new_from_slice(&key.0)
             .map_err(|e| StorageError::EncryptionFailed(e.to_string()))?;
         let nonce = Nonce::from_slice(&nonce_bytes);
@@ -477,6 +616,20 @@ impl Vault {
     }
 
     pub fn decrypt(&self, blob: &EncryptedBlob) -> StorageResult<String> {
+        let keys = self.keys()?;
+        let mut plain = Self::decrypt_with(&keys.own, blob);
+        if let (Err(StorageError::DecryptionFailed), Some(machine)) = (&plain, &keys.machine) {
+            plain = Self::decrypt_with(machine, blob);
+        }
+        plain.map(|mut plain| std::mem::take(&mut *plain))
+    }
+
+    /// Decrypts a secret under the key that this vault encrypts with, and no other.
+    pub(crate) fn decrypt_own(&self, blob: &EncryptedBlob) -> StorageResult<Zeroizing<String>> {
+        Self::decrypt_with(&self.keys()?.own, blob)
+    }
+
+    fn decrypt_with(secret: &str, blob: &EncryptedBlob) -> StorageResult<Zeroizing<String>> {
         let salt = B64
             .decode(&blob.salt_b64)
             .map_err(|_| StorageError::DecryptionFailed)?;
@@ -491,7 +644,8 @@ impl Vault {
             return Err(StorageError::DecryptionFailed);
         }
 
-        let key = self.derive_key(&salt)?;
+        // A salt of a wrong length cannot be used either.
+        let key = Self::derive_key(secret, &salt).map_err(|_| StorageError::DecryptionFailed)?;
         let cipher = Aes256Gcm::new_from_slice(&key.0)
             .map_err(|_| StorageError::DecryptionFailed)?;
         let nonce = Nonce::from_slice(&nonce_bytes);
@@ -499,13 +653,15 @@ impl Vault {
             .decrypt(nonce, ciphertext.as_ref())
             .map_err(|_| StorageError::DecryptionFailed)?;
 
-        String::from_utf8(plain).map_err(|_| StorageError::DecryptionFailed)
+        String::from_utf8(plain)
+            .map(Zeroizing::new)
+            .map_err(|_| StorageError::DecryptionFailed)
     }
 }
 
-impl Drop for Vault {
-    fn drop(&mut self) {
-        self.lock();
+impl EncryptedBlob {
+    pub(crate) fn is_verifier_of(&self, password: &str) -> bool {
+        Vault::from_master_password(password).matches_verifier(self)
     }
 }
 
@@ -514,6 +670,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn vault_encrypt_decrypt_and_wrong_password() {
         let mut vault = Vault::new_locked();
         assert!(!vault.is_unlocked());
@@ -547,6 +704,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn vault_reunlock_replaces_previous_secret() {
         let mut vault = Vault::new_locked();
         vault.unlock("first-secret");
@@ -555,5 +713,35 @@ mod tests {
         assert!(vault.decrypt(&blob1).is_err());
         let blob2 = vault.encrypt("payload").unwrap();
         assert_eq!(vault.decrypt(&blob2).unwrap(), "payload");
+    }
+
+    #[test]
+    fn locked_vault_asks_until_the_answer_fits_and_reads_machine_secrets() {
+        let machine = Vault::from_master_password("machine");
+        let master = Vault::from_master_password("master");
+        let old_secret = machine.encrypt("stored by 0.1.0").unwrap();
+        let verifier = master.verifier().unwrap();
+
+        let ask: Arc<MasterPasswordPrompt> = Arc::new(|wrong| {
+            Ok(["typo", "master"][wrong as usize].to_string())
+        });
+        let vault = Vault::asking(verifier.clone(), Some(&machine), ask);
+        assert!(!vault.is_unlocked());
+        assert_eq!(vault.decrypt(&old_secret).unwrap(), "stored by 0.1.0");
+        assert!(vault.is_unlocked());
+        assert!(vault.decrypt_own(&old_secret).is_err());
+        // The next secret needs no further answer and goes under the Master Password.
+        let new_secret = vault.encrypt("new").unwrap();
+        assert_eq!(*master.decrypt_own(&new_secret).unwrap(), "new");
+
+        let ask: Arc<MasterPasswordPrompt> = Arc::new(|_| Err("nobody is here".into()));
+        let vault = Vault::asking(verifier, None, ask);
+        let error = vault.encrypt("new").unwrap_err();
+        assert!(matches!(&error, StorageError::MasterPasswordUnavailable(_)));
+        assert!(error.to_string().contains("nobody is here"));
+        assert!(matches!(
+            Vault::new_locked().decrypt(&new_secret),
+            Err(StorageError::VaultLocked)
+        ));
     }
 }

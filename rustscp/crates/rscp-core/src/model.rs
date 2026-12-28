@@ -456,6 +456,10 @@ pub struct SessionConfig {
     pub port: u16,
     pub username: String,
     pub auth: AuthMethod,
+    /// Password next to the private key or the agent of `auth`, for a server that refuses the key or
+    /// wants both. Not used with other methods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_password: Option<String>,
     pub initial_remote_dir: Option<String>,
     pub initial_local_dir: Option<PathBuf>,
     pub keepalive_secs: u64,
@@ -507,6 +511,7 @@ impl Default for SessionConfig {
             port: Protocol::Sftp.default_port(),
             username: String::new(),
             auth: AuthMethod::Password(String::new()),
+            extra_password: None,
             initial_remote_dir: None,
             initial_local_dir: None,
             keepalive_secs: 30,
@@ -533,6 +538,48 @@ impl Default for SessionConfig {
             color_hex: None,
             aws_profile: None,
         }
+    }
+}
+
+impl SessionConfig {
+    /// The password that is known for the login, also if it is not the first thing to try.
+    pub fn login_password(&self) -> Option<&str> {
+        let password = match &self.auth {
+            AuthMethod::Password(password) => Some(password),
+            AuthMethod::PrivateKey { .. } | AuthMethod::Agent => self.extra_password.as_ref(),
+            _ => None,
+        };
+        password.map(String::as_str).filter(|password| !password.is_empty())
+    }
+}
+
+/// A change of permissions that can leave some bits of every item as they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModeChange {
+    /// Bits that are set.
+    pub set: u32,
+    /// Bits that are removed.
+    pub clear: u32,
+}
+
+impl ModeChange {
+    const ALL: u32 = 0o7777;
+
+    pub fn exact(mode: u32) -> Self {
+        let set = mode & Self::ALL;
+        Self {
+            set,
+            clear: !set & Self::ALL,
+        }
+    }
+
+    /// Whether the result does not depend on the permissions so far.
+    pub fn is_exact(self) -> bool {
+        (self.set | self.clear) & Self::ALL == Self::ALL
+    }
+
+    pub fn apply(self, current: u32) -> u32 {
+        (current & !self.clear | self.set) & Self::ALL
     }
 }
 

@@ -20,7 +20,7 @@ pub enum PrefsPage {
 }
 
 impl PrefsPage {
-    const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Environment,
         Self::Panels,
         Self::TransferQueue,
@@ -110,6 +110,7 @@ impl PrefsPage {
                 txt.fg_stay_idle,
                 txt.fg_disconnect,
                 txt.prefs_reconnect_retries,
+                txt.prefs_transfer_reconnect,
                 txt.xfer_title,
                 txt.xfer_case_label,
                 txt.xfer_case_unchanged,
@@ -182,6 +183,24 @@ pub struct PreferencesDialogState {
     pub mp_new: String,
     pub mp_confirm: String,
     pub mp_status: Option<(bool, String)>,
+}
+
+impl PreferencesDialogState {
+    pub fn clear_passwords(&mut self) {
+        self.mp_current.clear();
+        self.mp_new.clear();
+        self.mp_confirm.clear();
+    }
+
+    /// Whether something is typed on the page that has a button of its own.
+    fn is_unfinished(&self) -> bool {
+        let texts: &[&String] = match self.page {
+            PrefsPage::SecurityStorage => &[&self.mp_current, &self.mp_new, &self.mp_confirm],
+            PrefsPage::Editors => &[&self.new_ed_mask, &self.new_ed_cmd],
+            _ => &[],
+        };
+        texts.iter().any(|text| !text.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +415,8 @@ pub fn show_preferences_dialog(
     let mut action = PreferencesAction::None;
     let mut open = state.open;
     let mut close_requested = false;
+    let keys = crate::dialog_keys::dialog_keys(ctx, "winscp_preferences_dialog_v3");
+    let mut is_searching = false;
 
     egui::Window::new(txt.pref_title)
         .id(egui::Id::new("winscp_preferences_dialog_v3"))
@@ -406,7 +427,8 @@ pub fn show_preferences_dialog(
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
-            let body_h = (ui.available_height() - 44.0).max(280.0);
+            let body = crate::dialogs::BodyHeight::new(ui, "preferences_body", 48.0, 280.0);
+            let body_h = body.height;
             let sidebar_w = 185.0;
 
             // Evaluate search matches once per frame
@@ -433,11 +455,12 @@ pub fn show_preferences_dialog(
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let clear_reserve = if state.search.is_empty() { 0.0 } else { 22.0 };
                         let search_w = (sidebar_w - clear_reserve).max(110.0);
-                        ui.add(
+                        let search = ui.add(
                             TextEdit::singleline(&mut state.search)
                                 .hint_text(txt.prefs_search_hint)
                                 .desired_width(search_w),
                         );
+                        is_searching = search.has_focus() || search.lost_focus();
                         if !state.search.is_empty()
                             && icons::clear_inline_button(ui, txt.act_clear_filter).clicked()
                         {
@@ -590,9 +613,30 @@ pub fn show_preferences_dialog(
                     }
                 });
             });
+            body.finish(ui);
         });
 
+    if keys.confirms(ctx)
+        && !is_searching
+        && !state.is_unfinished()
+        && !close_requested
+        && matches!(action, PreferencesAction::None)
+    {
+        action = PreferencesAction::Applied;
+        close_requested = true;
+    }
+    if keys.escape && !state.search.is_empty() {
+        // As in the original, the search is left first.
+        state.search.clear();
+    } else {
+        close_requested |= keys.escape;
+    }
     state.open = open && !close_requested;
+    if !state.open {
+        state.clear_passwords();
+        state.new_ed_mask.clear();
+        state.new_ed_cmd.clear();
+    }
     action
 }
 
@@ -881,6 +925,14 @@ fn render_page_transfer_queue(
                     egui::DragValue::new(&mut prefs.reconnect_max_retries)
                         .range(0usize..=10usize)
                         .speed(0.2),
+                );
+                ui.end_row();
+
+                wrapped_grid_label(ui, label_w, txt.prefs_transfer_reconnect);
+                ui.add(
+                    egui::DragValue::new(&mut prefs.transfer_reconnect_secs)
+                        .range(0u64..=86_400u64)
+                        .speed(1.0),
                 );
                 ui.end_row();
             });
@@ -1431,9 +1483,6 @@ fn render_page_security_storage(
                         current: state.mp_current.clone(),
                         new_password: state.mp_new.clone(),
                     };
-                    state.mp_current.clear();
-                    state.mp_new.clear();
-                    state.mp_confirm.clear();
                     state.mp_status = None;
                 }
             }
@@ -1451,9 +1500,6 @@ fn render_page_security_storage(
                 action = PreferencesAction::MasterPasswordRemove {
                     current: state.mp_current.clone(),
                 };
-                state.mp_current.clear();
-                state.mp_new.clear();
-                state.mp_confirm.clear();
                 state.mp_status = None;
             }
         });
@@ -1532,5 +1578,9 @@ mod tests {
         assert!(PrefsPage::SecurityStorage.matches_query("mật khẩu chính", vi));
         assert!(PrefsPage::Editors.matches_query("tự xuống dòng", vi));
         assert!(PrefsPage::TransferQueue.matches_query("luồng truyền", vi));
+        for txt in [en, vi] {
+            let label = txt.prefs_transfer_reconnect.to_lowercase();
+            assert!(PrefsPage::TransferQueue.matches_query(&label, txt));
+        }
     }
 }

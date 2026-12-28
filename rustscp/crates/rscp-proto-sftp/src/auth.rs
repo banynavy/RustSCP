@@ -2,13 +2,14 @@
 //!
 //! Follows the methods the server offers, in the order private key, SSH agent,
 //! keyboard-interactive, password, and asks the user for whatever the session configuration does
-//! not contain.
+//! not contain. With a stored password, the agent comes first only if the session is configured for
+//! it, and otherwise when nothing else is left: servers count its refused keys as failed logins.
 
 use crate::answers::is_one_time_code_prompt;
 use crate::ssh::{RscpSshHandler, SessionMonitor};
 use rscp_core::{
-    AuthMethod, AuthPromptField, AuthPromptKind, AuthPromptRequest, CoreError, CoreResult,
-    HostKeyVerifier, SessionConfig,
+    expand_local_path, AuthMethod, AuthPromptField, AuthPromptKind, AuthPromptRequest, CoreError,
+    CoreResult, HostKeyVerifier, SessionConfig,
 };
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse, Prompt};
 use russh::keys::agent::client::{AgentClient, AgentStream};
@@ -43,6 +44,8 @@ enum Step {
 struct Progress {
     key_pending: bool,
     agent_pending: bool,
+    /// The agent is not to be used before the server wants a key and nothing else.
+    agent_fallback: bool,
     /// Stored password, until keyboard-interactive has used it.
     ki_password: Option<String>,
     /// Stored password, until the password method has used it.
@@ -76,6 +79,8 @@ impl Progress {
             Some(Step::KeyboardInteractive)
         } else if password && may_ask {
             Some(Step::Password)
+        } else if public_key && self.agent_fallback && !interactive && !password {
+            Some(Step::Agent)
         } else {
             None
         }
@@ -88,6 +93,14 @@ impl Progress {
         self.asks = 0;
         self.rejections = 0;
     }
+}
+
+/// Why there is no private key to log in with.
+enum KeyProblem {
+    /// The file cannot be used, or not with any passphrase that was given.
+    Unusable(String),
+    /// Nobody gave the passphrase.
+    Cancelled(CoreError),
 }
 
 struct Login<'a> {
@@ -104,6 +117,8 @@ struct Login<'a> {
     rsa_hash: Option<Option<HashAlg>>,
     /// Configured key the server has already seen; not offered again from the agent.
     configured_key: Option<KeyData>,
+    /// Why the configured key was left out in favour of the password.
+    key_problem: Option<String>,
     agent_problem: Option<&'static str>,
 }
 
@@ -114,15 +129,13 @@ pub(crate) async fn authenticate(
     verifier: &dyn HostKeyVerifier,
     monitor: &SessionMonitor,
 ) -> CoreResult<()> {
-    let stored_password = match &config.auth {
-        AuthMethod::Password(pw) => Some(pw.clone()).filter(|pw| !pw.is_empty()),
-        AuthMethod::PrivateKey { .. } | AuthMethod::Agent | AuthMethod::Anonymous => None,
-        _ => {
-            return Err(CoreError::InvalidConfig(
-                "Unsupported auth method for SSH/SFTP".into(),
-            ));
-        }
-    };
+    if matches!(config.auth, AuthMethod::AwsCredentials { .. } | AuthMethod::BearerToken(_)) {
+        return Err(CoreError::InvalidConfig(
+            "Unsupported auth method for SSH/SFTP".into(),
+        ));
+    }
+    let stored_password = config.login_password().map(str::to_string);
+    let agent_pending = stored_password.is_none() || matches!(config.auth, AuthMethod::Agent);
 
     Login {
         handle,
@@ -133,7 +146,8 @@ pub(crate) async fn authenticate(
         reply_timeout: Duration::from_secs(config.timeout_secs).max(MIN_REPLY_TIMEOUT),
         progress: Progress {
             key_pending: matches!(config.auth, AuthMethod::PrivateKey { .. }),
-            agent_pending: stored_password.is_none(),
+            agent_pending,
+            agent_fallback: !agent_pending,
             ki_password: stored_password.clone(),
             password: stored_password,
             ..Progress::default()
@@ -142,6 +156,7 @@ pub(crate) async fn authenticate(
         credentials_sent: false,
         rsa_hash: None,
         configured_key: None,
+        key_problem: None,
         agent_problem: None,
     }
     .run()
@@ -219,20 +234,17 @@ impl Login<'_> {
                 }
             }
 
-            result = match self.progress.next_step(&methods) {
+            let tried = match self.progress.next_step(&methods) {
                 Some(Step::PrivateKey) => self.try_private_key().await?,
-                Some(Step::Agent) => {
-                    self.try_agent()
-                        .await?
-                        .unwrap_or_else(|| AuthResult::Failure {
-                            remaining_methods: methods,
-                            partial_success: false,
-                        })
-                }
-                Some(Step::KeyboardInteractive) => self.try_keyboard_interactive().await?,
-                Some(Step::Password) => self.try_password().await?,
+                Some(Step::Agent) => self.try_agent().await?,
+                Some(Step::KeyboardInteractive) => Some(self.try_keyboard_interactive().await?),
+                Some(Step::Password) => Some(self.try_password().await?),
                 None => return Err(self.rejected()),
             };
+            result = tried.unwrap_or_else(|| AuthResult::Failure {
+                remaining_methods: methods,
+                partial_success: false,
+            });
             if is_partial_success(&result) {
                 tracing::debug!("SSH server accepted one factor and requires another");
                 self.progress.next_factor();
@@ -240,12 +252,23 @@ impl Login<'_> {
         }
     }
 
-    async fn try_private_key(&mut self) -> CoreResult<AuthResult> {
+    /// `None` when the key cannot be used, but there is still a password to try.
+    async fn try_private_key(&mut self) -> CoreResult<Option<AuthResult>> {
         self.progress.key_pending = false;
         let AuthMethod::PrivateKey { path, passphrase } = &self.config.auth else {
             return Err(CoreError::InvalidConfig("No private key configured".into()));
         };
-        let key = self.load_private_key(path, passphrase.as_deref()).await?;
+        let path = expand_local_path(path);
+        let key = match self.load_private_key(&path, passphrase.as_deref()).await {
+            Ok(key) => key,
+            Err(KeyProblem::Cancelled(error)) => return Err(error),
+            Err(KeyProblem::Unusable(problem)) if self.progress.password.is_some() => {
+                tracing::warn!(%problem, "Private key not used");
+                self.key_problem = Some(problem);
+                return Ok(None);
+            }
+            Err(KeyProblem::Unusable(problem)) => return Err(CoreError::AuthFailed(problem)),
+        };
         self.configured_key = Some(key.public_key().key_data().clone());
         let hash_alg = self.signature_hash(&key.algorithm()).await;
 
@@ -255,12 +278,16 @@ impl Login<'_> {
             PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
         );
         let result = wait_reply(self.monitor, self.reply_timeout, request).await?;
-        Ok(result.unwrap_or_else(session_ended))
+        Ok(Some(result.unwrap_or_else(session_ended)))
     }
 
-    async fn load_private_key(&self, path: &Path, stored: Option<&str>) -> CoreResult<PrivateKey> {
+    async fn load_private_key(
+        &self,
+        path: &Path,
+        stored: Option<&str>,
+    ) -> Result<PrivateKey, KeyProblem> {
         let failed = |reason: String| {
-            CoreError::AuthFailed(format!("Failed to load key {}: {reason}", path.display()))
+            KeyProblem::Unusable(format!("Failed to load key {}: {reason}", path.display()))
         };
         let pem = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
         match decode_secret_key(&pem, None) {
@@ -284,7 +311,8 @@ impl Login<'_> {
                     path.display().to_string(),
                     attempt,
                 )
-                .await?;
+                .await
+                .map_err(KeyProblem::Cancelled)?;
             if let Ok(key) = decode_secret_key(&pem, Some(&passphrase)) {
                 return Ok(key);
             }
@@ -315,6 +343,7 @@ impl Login<'_> {
     /// Offers the keys of the SSH agent one by one. `None` when there was nothing to offer.
     async fn try_agent(&mut self) -> CoreResult<Option<AuthResult>> {
         self.progress.agent_pending = false;
+        self.progress.agent_fallback = false;
         let binding = self.handle.agent_session_binding();
         let listed = tokio::time::timeout(AGENT_LIST_TIMEOUT, load_agent_identities(binding, false))
             .await
@@ -578,6 +607,12 @@ impl Login<'_> {
         format!(" (methods offered by the server: {})", names.join(", "))
     }
 
+    /// What a failed login has to tell besides the refusal: the configured key was not even tried.
+    fn key_text(&self) -> String {
+        let problem = self.key_problem.as_ref();
+        problem.map_or_else(String::new, |problem| format!("; {problem}"))
+    }
+
     fn cancelled(&self, kind: AuthPromptKind, attempt: u32) -> CoreError {
         let what = match kind {
             AuthPromptKind::UserName => "user name",
@@ -585,7 +620,7 @@ impl Login<'_> {
             AuthPromptKind::Passphrase => "key passphrase",
             AuthPromptKind::KeyboardInteractive => "answer to the server's question",
         };
-        let offered = self.offered_text();
+        let offered = self.offered_text() + &self.key_text();
         CoreError::AuthFailed(match (kind, attempt) {
             (AuthPromptKind::UserName, _) => format!("Login cancelled: no {what} entered"),
             (_, 0) => format!(
@@ -607,9 +642,10 @@ impl Login<'_> {
             _ => String::new(),
         };
         CoreError::AuthFailed(format!(
-            "Authentication rejected for user '{}'{}{agent}",
+            "Authentication rejected for user '{}'{}{}{agent}",
             self.username,
-            self.offered_text()
+            self.offered_text(),
+            self.key_text()
         ))
     }
 
@@ -617,7 +653,7 @@ impl Login<'_> {
     async fn connection_closed(&mut self) -> CoreError {
         // The handler records the server's farewell just before the session task ends.
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut *self.handle).await;
-        let offered = self.offered_text();
+        let offered = self.offered_text() + &self.key_text();
         match self.monitor.disconnect_message() {
             Some(message) => CoreError::AuthFailed(format!(
                 "Server closed the connection during login of user '{}': {}{offered}",
@@ -772,6 +808,38 @@ mod tests {
         assert_eq!(progress.next_step(&both), Some(Step::Password));
         progress.password = None;
         assert_eq!(progress.next_step(&both), Some(Step::KeyboardInteractive));
+    }
+
+    #[test]
+    fn agent_is_the_last_resort_with_a_stored_password() {
+        let key_only = methods(&[MethodKind::PublicKey]);
+        let mut progress = Progress {
+            agent_fallback: true,
+            password: Some("stored".into()),
+            ..Progress::default()
+        };
+        for other in [MethodKind::Password, MethodKind::KeyboardInteractive] {
+            let both = methods(&[MethodKind::PublicKey, other]);
+            progress.asks = 0;
+            assert_ne!(progress.next_step(&both), Some(Step::Agent));
+            progress.ki_tried = true;
+            progress.password = None;
+            assert_ne!(progress.next_step(&both), Some(Step::Agent));
+            progress.asks = MAX_ASKS;
+            assert_eq!(progress.next_step(&both), None);
+        }
+        assert_eq!(progress.next_step(&key_only), Some(Step::Agent));
+
+        // Offered, but refused without a question.
+        let both = methods(&[MethodKind::PublicKey, MethodKind::KeyboardInteractive]);
+        progress.ki_refused = true;
+        assert_eq!(progress.next_step(&both), Some(Step::Agent));
+
+        progress.key_pending = true;
+        assert_eq!(progress.next_step(&key_only), Some(Step::PrivateKey));
+        progress.key_pending = false;
+        progress.agent_fallback = false;
+        assert_eq!(progress.next_step(&key_only), None);
     }
 
     #[test]

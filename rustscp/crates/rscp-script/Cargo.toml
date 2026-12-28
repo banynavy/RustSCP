@@ -11,6 +11,7 @@ rscp-proto-sftp.workspace = true
 rscp-proto-ftp.workspace = true
 rscp-proto-webdav.workspace = true
 rscp-proto-s3.workspace = true
+async-trait.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true

@@ -1,10 +1,11 @@
 //! Credential prompt (password, passphrase, 2FA rounds) and the error message box.
 
+use crate::dialog_keys::{message_keys, question_keys};
 use crate::dialogs::centered_window_pos;
 use crate::i18n::UiText;
 use crate::icons::{self, DialogBtnStyle, IconKind};
 use crate::messages::AuthPrompt;
-use egui::{Color32, Key, RichText, TextEdit};
+use egui::{Color32, RichText, TextEdit};
 use rscp_core::AuthPromptKind;
 use std::collections::VecDeque;
 
@@ -38,12 +39,19 @@ pub fn show_auth_dialog(ctx: &egui::Context, pending: &mut VecDeque<AuthPrompt>,
     while pending.front().is_some_and(|p| p.responder.is_closed()) {
         pending.pop_front();
     }
+    let waiting = pending.len();
     let Some(prompt) = pending.front_mut() else {
         return;
     };
 
-    let mut submit = false;
+    let request = &prompt.request;
+    let label = request.fields.first().map(|field| &field.label);
+    let place = (&request.host, request.port, &request.username);
+    let question = (waiting, place, request.attempt, &request.instructions, label);
+    let keys = question_keys(ctx, "winscp_auth_dialog", question);
+    let mut submit = keys.enter;
     let mut cancel = false;
+    let mut focus_next = false;
     egui::Window::new(txt.auth_title)
         .id(egui::Id::new("winscp_auth_dialog"))
         .default_pos(centered_window_pos(ctx, 430.0, 210.0))
@@ -94,8 +102,12 @@ pub fn show_auth_dialog(ctx: &egui::Context, pending: &mut VecDeque<AuthPrompt>,
                 if idx == 0 && prompt.just_opened {
                     resp.request_focus();
                 }
-                if idx == last && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    submit = true;
+                if std::mem::take(&mut focus_next) {
+                    resp.request_focus();
+                }
+                if resp.lost_focus() && keys.enter_in_text {
+                    submit = idx == last;
+                    focus_next = idx != last;
                 }
                 ui.add_space(4.0);
             }
@@ -122,7 +134,7 @@ pub fn show_auth_dialog(ctx: &egui::Context, pending: &mut VecDeque<AuthPrompt>,
             });
         });
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if keys.escape {
         cancel = true;
     }
     if submit || cancel {
@@ -138,6 +150,7 @@ pub fn show_error_dialog(ctx: &egui::Context, errors: &mut Vec<String>, txt: &Ui
         return;
     }
     let mut close = false;
+    let keys = message_keys(ctx, "winscp_error_dialog", errors.len());
     egui::Window::new(txt.error_title)
         .id(egui::Id::new("winscp_error_dialog"))
         .default_pos(centered_window_pos(ctx, 460.0, 190.0))
@@ -175,7 +188,7 @@ pub fn show_error_dialog(ctx: &egui::Context, errors: &mut Vec<String>, txt: &Ui
                 }
             });
         });
-    if close || ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter)) {
+    if close || keys.escape || keys.enter {
         errors.clear();
     }
 }

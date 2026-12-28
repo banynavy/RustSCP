@@ -1,0 +1,320 @@
+{
+  "version": 1,
+  "sites": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "web",
+      "folder": "Prod",
+      "protocol": "Sftp",
+      "host": "web.example.com",
+      "port": 22,
+      "username": "deploy",
+      "auth_kind": "Password",
+      "encrypted_password": {
+        "version": 1,
+        "salt_b64": "KuLw3suB/B7Hsdy8GZErGQ==",
+        "nonce_b64": "YF4xK3JSaPAd6dZh",
+        "ciphertext_b64": "2kg4fgn9D5NcItASCb9w+0EGEXpAlLAszMedRg=="
+      },
+      "private_key_path": null,
+      "encrypted_passphrase": null,
+      "use_agent": false,
+      "initial_remote_dir": "/var/www",
+      "initial_local_dir": "C:\\work",
+      "ftp_passive": true,
+      "accept_invalid_certs": false,
+      "webdav_base_path": null,
+      "s3_region": null,
+      "s3_bucket": null,
+      "s3_endpoint": null,
+      "s3_access_key": null,
+      "encrypted_s3_secret": null,
+      "encrypted_s3_session_token": null,
+      "bookmarks": [
+        "/var/www",
+        "/etc"
+      ],
+      "last_used": "2026-12-21T09:00:00.500Z",
+      "note": "Ghi chú",
+      "proxy": "None",
+      "encrypted_proxy_password": null,
+      "ssh_tunnel": null,
+      "encrypted_tunnel_secret": null,
+      "keepalive_secs": 30,
+      "timeout_secs": 30,
+      "expected_hostkey": "SHA256:AbCdEf",
+      "s3_path_style": true,
+      "location_profiles": [
+        {
+          "name": "Logs",
+          "local_dir": "C:\\logs",
+          "remote_dir": "/var/log"
+        }
+      ],
+      "color_hex": "#2563EB",
+      "sftp_server_cmd": null,
+      "scp_shell": null,
+      "ssh_compression": true,
+      "ssh_agent_forwarding": false,
+      "ftp_post_login_cmds": [],
+      "sync_browsing_on_connect": false,
+      "remember_last_dir": false,
+      "aws_profile": null
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "name": "key",
+      "folder": "Prod",
+      "protocol": "Sftp",
+      "host": "key.example.com",
+      "port": 2222,
+      "username": "deploy",
+      "auth_kind": "PrivateKey",
+      "encrypted_password": null,
+      "private_key_path": "C:\\keys\\id_ed25519.ppk",
+      "encrypted_passphrase": {
+        "version": 1,
+        "salt_b64": "t0PL4bsQcDNFhpR3StcUbQ==",
+        "nonce_b64": "7D8zk0aAMVnixY9V",
+        "ciphertext_b64": "TvV300J2mUvI1zBXMwX8JZUgaAKfn28m9uXbwDes"
+      },
+      "use_agent": false,
+      "initial_remote_dir": null,
+      "initial_local_dir": null,
+      "ftp_passive": true,
+      "accept_invalid_certs": false,
+      "webdav_base_path": null,
+      "s3_region": null,
+      "s3_bucket": null,
+      "s3_endpoint": null,
+      "s3_access_key": null,
+      "encrypted_s3_secret": null,
+      "encrypted_s3_session_token": null,
+      "bookmarks": [],
+      "last_used": null,
+      "note": "",
+      "proxy": "None",
+      "encrypted_proxy_password": null,
+      "ssh_tunnel": null,
+      "encrypted_tunnel_secret": null,
+      "keepalive_secs": 30,
+      "timeout_secs": 30,
+      "expected_hostkey": null,
+      "s3_path_style": true,
+      "location_profiles": [],
+      "color_hex": null,
+      "sftp_server_cmd": null,
+      "scp_shell": null,
+      "ssh_compression": false,
+      "ssh_agent_forwarding": false,
+      "ftp_post_login_cmds": [],
+      "sync_browsing_on_connect": false,
+      "remember_last_dir": false,
+      "aws_profile": null
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "name": "bucket",
+      "folder": "",
+      "protocol": "S3",
+      "host": "s3.amazonaws.com",
+      "port": 443,
+      "username": "AKIA1",
+      "auth_kind": "AwsCredentials",
+      "encrypted_password": null,
+      "private_key_path": null,
+      "encrypted_passphrase": null,
+      "use_agent": false,
+      "initial_remote_dir": null,
+      "initial_local_dir": null,
+      "ftp_passive": true,
+      "accept_invalid_certs": false,
+      "webdav_base_path": null,
+      "s3_region": "eu-west-1",
+      "s3_bucket": "data",
+      "s3_endpoint": null,
+      "s3_access_key": "AKIA1",
+      "encrypted_s3_secret": {
+        "version": 1,
+        "salt_b64": "xQmh5yjwGYmeSkBQOsYocg==",
+        "nonce_b64": "2Tc8ancZxIBUlBp+",
+        "ciphertext_b64": "WGAtNXqvsaqENJ8yhO9UvrynWcifaq2MQw=="
+      },
+      "encrypted_s3_session_token": {
+        "version": 1,
+        "salt_b64": "kCNU+SEQzE1SBmtyCEd6rQ==",
+        "nonce_b64": "U2klNCgwfUHewl4A",
+        "ciphertext_b64": "k07ZBycq1L8+YB3ZT8oP/Jxn7wrddKyv"
+      },
+      "bookmarks": [],
+      "last_used": null,
+      "note": "",
+      "proxy": "None",
+      "encrypted_proxy_password": null,
+      "ssh_tunnel": null,
+      "encrypted_tunnel_secret": null,
+      "keepalive_secs": 30,
+      "timeout_secs": 30,
+      "expected_hostkey": null,
+      "s3_path_style": false,
+      "location_profiles": [],
+      "color_hex": null,
+      "sftp_server_cmd": null,
+      "scp_shell": null,
+      "ssh_compression": false,
+      "ssh_agent_forwarding": false,
+      "ftp_post_login_cmds": [],
+      "sync_browsing_on_connect": false,
+      "remember_last_dir": false,
+      "aws_profile": null
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000004",
+      "name": "ftp",
+      "folder": "",
+      "protocol": "FtpsExplicit",
+      "host": "ftp.example.com",
+      "port": 21,
+      "username": "ann",
+      "auth_kind": "Password",
+      "encrypted_password": {
+        "version": 1,
+        "salt_b64": "k01F6qoq5GbJjWRLv5JQcw==",
+        "nonce_b64": "6mLGv4esktx1kVP7",
+        "ciphertext_b64": "bwdQji8ZMNAGFldnffvX8V7dpgPdkl6NTUm5mA=="
+      },
+      "private_key_path": null,
+      "encrypted_passphrase": null,
+      "use_agent": false,
+      "initial_remote_dir": null,
+      "initial_local_dir": null,
+      "ftp_passive": false,
+      "accept_invalid_certs": false,
+      "webdav_base_path": null,
+      "s3_region": null,
+      "s3_bucket": null,
+      "s3_endpoint": null,
+      "s3_access_key": null,
+      "encrypted_s3_secret": null,
+      "encrypted_s3_session_token": null,
+      "bookmarks": [],
+      "last_used": null,
+      "note": "",
+      "proxy": {
+        "Socks5": {
+          "host": "proxy.local",
+          "port": 1080,
+          "username": "pu",
+          "password": null
+        }
+      },
+      "encrypted_proxy_password": {
+        "version": 1,
+        "salt_b64": "5PlQGNPiKquDtWm+wa/csw==",
+        "nonce_b64": "EWh45ZKByOirrdWl",
+        "ciphertext_b64": "Zg2iB+whcTHMF2A4XIeQZ1JBiCvLz3BAmnYdgVkO"
+      },
+      "ssh_tunnel": {
+        "enabled": true,
+        "host": "jump.local",
+        "port": 22,
+        "username": "ju",
+        "auth": {
+          "Password": ""
+        }
+      },
+      "encrypted_tunnel_secret": {
+        "version": 1,
+        "salt_b64": "QVMh0fqn7IosOt/Rdz5V2w==",
+        "nonce_b64": "kIc3Lb9e7GmxoUr5",
+        "ciphertext_b64": "fWRsoo1iERD8mBpzxPpUVOqqSOngzmdqa0JwFzre5Q=="
+      },
+      "keepalive_secs": 30,
+      "timeout_secs": 30,
+      "expected_hostkey": null,
+      "s3_path_style": true,
+      "location_profiles": [],
+      "color_hex": null,
+      "sftp_server_cmd": null,
+      "scp_shell": null,
+      "ssh_compression": false,
+      "ssh_agent_forwarding": false,
+      "ftp_post_login_cmds": [
+        "SITE UMASK 022"
+      ],
+      "sync_browsing_on_connect": false,
+      "remember_last_dir": false,
+      "aws_profile": null
+    }
+  ],
+  "workspaces": [
+    {
+      "id": "00000000-0000-4000-8000-000000000100",
+      "name": "Morning",
+      "folder": "Prod",
+      "tabs": [
+        {
+          "site_id": "00000000-0000-4000-8000-000000000001",
+          "site_name": "web",
+          "session_url": null,
+          "local_dir": "C:\\work",
+          "remote_dir": "/var/www"
+        }
+      ],
+      "created_at": "2026-12-20T08:15:30.123456700Z"
+    }
+  ],
+  "shared_bookmarks": [
+    "/var/log"
+  ],
+  "shared_location_profiles": [
+    {
+      "name": "Web",
+      "local_dir": "C:\\work",
+      "remote_dir": "/var/www"
+    }
+  ],
+  "default_site_template": {
+    "name": "",
+    "protocol": "Sftp",
+    "host": "",
+    "port": 22,
+    "username": "deploy",
+    "auth": {
+      "PrivateKey": {
+        "path": "C:\\keys\\default.ppk",
+        "passphrase": null
+      }
+    },
+    "initial_remote_dir": null,
+    "initial_local_dir": null,
+    "keepalive_secs": 30,
+    "timeout_secs": 60,
+    "proxy": "None",
+    "ftp_passive": true,
+    "accept_invalid_certs": false,
+    "expected_hostkey": null,
+    "webdav_base_path": null,
+    "s3_region": null,
+    "s3_bucket": null,
+    "s3_endpoint": null,
+    "s3_path_style": true,
+    "ssh_tunnel": null,
+    "note": "",
+    "sftp_server_cmd": null,
+    "scp_shell": null,
+    "ssh_compression": true,
+    "ssh_agent_forwarding": false,
+    "ftp_post_login_cmds": [],
+    "sync_browsing_on_connect": false,
+    "remember_last_dir": false,
+    "color_hex": null,
+    "aws_profile": null
+  },
+  "master_password_verifier": {
+    "version": 1,
+    "salt_b64": "C0bOwpgnPazuHvjGfJxdaA==",
+    "nonce_b64": "qogwxK0Gvh1aV+ih",
+    "ciphertext_b64": "V92SpWboJk3vP2ZjXu4x6jEuKdZa16v9rbWWYVfruvaJPiDz"
+  }
+}

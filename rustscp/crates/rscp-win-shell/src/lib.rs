@@ -52,7 +52,10 @@ pub fn move_to_trash(path: &Path) -> WinShellResult<()> {
     imp::move_to_trash(path)
 }
 
-/// Open a local file or directory with the OS default registered application.
+/// Open a local file or directory with the OS default registered application, as a double click in
+/// Explorer does: a program is run, and for a type without an application Windows asks which one to
+/// use. The error can be shown to the user; nothing is reported when the user has refused a question
+/// of Windows. Such a question blocks the call, so it does not belong on the window thread.
 pub fn open_path_with_default_app(path: &Path) -> WinShellResult<()> {
     imp::open_path_with_default_app(path)
 }
@@ -98,13 +101,17 @@ pub(crate) fn escape_wt_args(args: &[String]) -> Vec<String> {
 /// to `\`, and collapse `.` and `..` path segments.
 #[cfg(any(windows, test))]
 pub(crate) fn normalize_windows_shell_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    // A name that is not valid Unicode would become the name of another file.
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let is_unc = raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"));
+    let stripped = if is_unc {
         format!(r"\\{}", &raw[8..])
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
-        raw.into_owned()
+        raw.to_string()
     };
     let replaced = stripped.replace('/', r"\");
 
@@ -160,6 +167,16 @@ pub(crate) fn normalize_windows_shell_path(path: &Path) -> PathBuf {
         PathBuf::from(format!("{prefix}{}", stack.join(r"\")))
     } else {
         PathBuf::from(format!(r"{prefix}\{}", stack.join(r"\")))
+    }
+}
+
+/// Path of a local item for Win32 shell APIs, see [`normalize_windows_shell_path`].
+#[cfg(any(windows, test))]
+pub(crate) fn absolute_shell_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(normalize_windows_shell_path(path))
+    } else {
+        Ok(normalize_windows_shell_path(&std::env::current_dir()?.join(path)))
     }
 }
 
@@ -436,6 +453,18 @@ pub fn read_clipboard_files() -> WinShellResult<ClipboardFiles> {
     imp::read_clipboard_files()
 }
 
+/// Empty the OS clipboard if it holds files and every one of them is inside `dir`; `true` when it
+/// did. Anything else on the clipboard stays. Always `false` outside Windows.
+pub fn clear_clipboard_files_in(dir: &Path) -> WinShellResult<bool> {
+    imp::clear_clipboard_files_in(dir)
+}
+
+/// Text of bytes in the ANSI code page of Windows, for showing names which are not UTF-8.
+/// Elsewhere every byte is one Latin-1 character.
+pub fn decode_ansi(bytes: &[u8]) -> String {
+    imp::decode_ansi(bytes)
+}
+
 /// Copy or move local items into `dest_dir` through the OS shell, which shows its own progress
 /// and asks about conflicts. Returns `false` when the user cancelled.
 pub fn shell_copy_into(sources: &[PathBuf], dest_dir: &Path, move_items: bool) -> WinShellResult<bool> {
@@ -463,7 +492,7 @@ pub fn local_shell_command(command_line: &str) -> std::process::Command {
 }
 
 /// Start a user-chosen terminal program. PuTTY gets its own switches, any other program gets
-/// OpenSSH arguments.
+/// OpenSSH arguments. PuTTY is refused with a jump host, which it would silently go around.
 #[allow(clippy::too_many_arguments)]
 pub fn open_custom_terminal(
     program: &Path,
@@ -476,6 +505,11 @@ pub fn open_custom_terminal(
 ) -> WinShellResult<()> {
     validate_ssh_terminal_inputs(host, username, private_key, jump_host, remote_dir)?;
     let args = if is_putty_program(program) {
+        if jump_host.is_some_and(|(jump, ..)| !jump.is_empty()) {
+            return Err(WinShellError::InvalidInput(
+                "PuTTY cannot be started with an SSH tunnel".into(),
+            ));
+        }
         build_putty_args(host, port, username, private_key)
     } else {
         build_ssh_args(host, port, username, private_key, jump_host, remote_dir)
@@ -489,11 +523,25 @@ pub fn open_custom_terminal(
         })
 }
 
-fn is_putty_program(program: &Path) -> bool {
+/// Whether a terminal program is PuTTY, which takes other switches than OpenSSH.
+pub fn is_putty_program(program: &Path) -> bool {
     program
         .file_stem()
         .map(|s| s.to_string_lossy().to_lowercase())
         .is_some_and(|s| s.contains("putty"))
+}
+
+fn is_ppk_key(key: &Path) -> bool {
+    const HEADER: &[u8] = b"PuTTY-User-Key-File-";
+    let named_so = key
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("ppk"));
+    named_so || {
+        let mut start = [0; HEADER.len()];
+        std::fs::File::open(key)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut start))
+            .is_ok_and(|()| start == HEADER)
+    }
 }
 
 /// PuTTY command line. A key in OpenSSH format is left out because PuTTY only reads `.ppk`.
@@ -512,10 +560,7 @@ pub fn build_putty_args(
         args.push("-l".to_string());
         args.push(username.to_string());
     }
-    if let Some(key) = private_key.filter(|k| {
-        k.extension()
-            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("ppk"))
-    }) {
+    if let Some(key) = private_key.filter(|key| is_ppk_key(key)) {
         args.push("-i".to_string());
         args.push(key.to_string_lossy().into_owned());
     }
@@ -563,11 +608,23 @@ pub(crate) fn format_utc_iso8601(secs: u64) -> String {
 #[cfg(windows)]
 mod imp {
     use super::{WinShellError, WinShellResult};
+    use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, LocalFree, POINT};
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_core::PCWSTR;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, GlobalFree, LocalFree, SetLastError, ERROR_CANCELLED,
+        ERROR_FILENAME_EXCED_RANGE, POINT,
+    };
+    use windows_sys::Win32::Globalization::{
+        CompareStringOrdinal, MultiByteToWideChar, CP_ACP, CSTR_EQUAL,
+    };
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -582,7 +639,7 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{
         DragQueryFileW, SHFileOperationW, ShellExecuteW, DROPFILES, FOF_ALLOWUNDO,
         FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-        FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE, FO_MOVE, SHFILEOPSTRUCTW,
+        FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE, FO_MOVE, SE_ERR_NOASSOC, SHFILEOPSTRUCTW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -689,12 +746,7 @@ mod imp {
     }
 
     pub fn open_in_explorer(path: &Path) -> WinShellResult<()> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let normalized = super::normalize_windows_shell_path(&abs);
+        let normalized = super::absolute_shell_path(path)?;
         let mut cmd = std::process::Command::new("explorer.exe");
         if normalized.is_dir() {
             cmd.arg(&normalized);
@@ -707,35 +759,156 @@ mod imp {
             .map_err(|e| WinShellError::ShellOpen(e.to_string()))
     }
 
-    pub fn open_path_with_default_app(path: &Path) -> WinShellResult<()> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let normalized = super::normalize_windows_shell_path(&abs);
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let mut file: Vec<u16> = normalized.as_os_str().encode_wide().collect();
-        file.push(0);
+    /// Longest path of a program or a working directory. Documents can have longer ones.
+    const MAX_SHELL_PATH: usize = 258;
 
-        // SAFETY: `verb` and `file` are valid null-terminated UTF-16 strings for the call duration.
-        let res = unsafe {
-            ShellExecuteW(
+    fn fits_shell(path: &Path) -> bool {
+        path.as_os_str().encode_wide().count() <= MAX_SHELL_PATH
+    }
+
+    /// With the prefix that makes Windows take the path as it is.
+    fn verbatim(path: &Path) -> PathBuf {
+        let (prefix, rest) = match path.to_str().and_then(|p| p.strip_prefix(r"\\")) {
+            Some(rest) => (r"\\?\UNC\", rest.as_ref()),
+            None => (r"\\?\", path.as_os_str()),
+        };
+        let mut out = OsString::from(prefix);
+        out.push(rest);
+        out.into()
+    }
+
+    /// The path made of 8.3 names, if the volume has them and it is short enough.
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        let long: Vec<u16> = verbatim(path).as_os_str().encode_wide().chain([0]).collect();
+        let mut short = vec![0u16; long.len().max(1024)];
+        // SAFETY: `long` is null-terminated and outlives the call.
+        let len = unsafe { GetShortPathNameW(PCWSTR(long.as_ptr()), Some(&mut short)) } as usize;
+        let short = short.get(..len).filter(|name| !name.is_empty())?;
+        let short = PathBuf::from(OsString::from_wide(short));
+        Some(super::normalize_windows_shell_path(&short)).filter(|p| fits_shell(p))
+    }
+
+    /// The path that makes the shell open just this item. When a name has no extension, the shell
+    /// prefers a program: for `report` it would run `report.exe` of the same directory.
+    pub(super) fn unambiguous(path: &Path) -> WinShellResult<PathBuf> {
+        const PROGRAMS: [&str; 6] = ["pif", "com", "exe", "bat", "lnk", "cmd"];
+        if path.extension().is_some_and(|extension| !extension.is_empty()) {
+            return Ok(path.to_path_buf());
+        }
+        let mut programs = PROGRAMS.iter().map(|extension| path.with_extension(extension));
+        let Some(program) = programs.find(|program| program.exists()) else {
+            return Ok(path.to_path_buf());
+        };
+        if path.is_dir() {
+            Ok(path.join(""))
+        } else if path.as_os_str().encode_wide().take(2).eq([u16::from(b'\\'); 2]) {
+            // On a network path, the prefix does not help.
+            Err(WinShellError::ShellOpen(format!(
+                "{}: Windows would run {} instead",
+                path.display(),
+                program.display()
+            )))
+        } else {
+            Ok(verbatim(path))
+        }
+    }
+
+    /// Directory of the file, as in the original, or `None` if it cannot be a working directory.
+    pub(super) fn working_directory(path: &Path) -> Option<PathBuf> {
+        let parent = path.parent()?;
+        if fits_shell(parent) {
+            Some(parent.to_path_buf())
+        } else {
+            short_path(parent)
+        }
+    }
+
+    /// Returns the code of the shell and the Win32 error.
+    fn shell_execute(verb: Option<&str>, file: &Path, directory: Option<&Path>) -> (usize, u32) {
+        let wide = |text: &std::ffi::OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
+        let verb = verb.map(|verb| wide(verb.as_ref()));
+        let directory = directory.map(|directory| wide(directory.as_os_str()));
+        let file = wide(file.as_os_str());
+        let pointer = |text: &Option<Vec<u16>>| text.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
+        // SAFETY: All texts are null-terminated and outlive the call.
+        unsafe {
+            SetLastError(0);
+            let code = ShellExecuteW(
                 std::ptr::null_mut(),
-                verb.as_ptr(),
+                pointer(&verb),
                 file.as_ptr(),
                 std::ptr::null(),
-                std::ptr::null(),
+                pointer(&directory),
                 SW_SHOWNORMAL,
-            )
-        };
-        let code = res as usize;
-        if code <= 32 {
-            return Err(WinShellError::ShellOpen(format!(
-                "ShellExecuteW failed with code {code}"
-            )));
+            );
+            (code as usize, GetLastError())
         }
-        Ok(())
+    }
+
+    pub(super) fn shell_problem(path: &Path, code: usize, error: u32) -> WinShellError {
+        let reason = match (code, error) {
+            (code, _) if code == SE_ERR_NOASSOC as usize => {
+                "no program is associated with this type of file".to_string()
+            }
+            // Codes from here on are not Win32 errors.
+            (code @ 26.., 0) => format!("the shell has failed with code {code}"),
+            (code, 0) => std::io::Error::from_raw_os_error(code as i32).to_string(),
+            (_, error) => std::io::Error::from_raw_os_error(error as i32).to_string(),
+        };
+        WinShellError::ShellOpen(format!("{}: {reason}", path.display()))
+    }
+
+    fn open_in_shell(path: &Path) -> WinShellResult<()> {
+        let file = unambiguous(path)?;
+        let directory = working_directory(path);
+        let run = |verb, file: &Path| shell_execute(verb, file, directory.as_deref());
+        // The default action, which is not "open" for every type.
+        let (mut code, mut error) = run(None, &file);
+        if code <= 32 && error == ERROR_FILENAME_EXCED_RANGE {
+            if let Some(short) = short_path(path) {
+                (code, error) = run(None, &short);
+            }
+        }
+        if code == SE_ERR_NOASSOC as usize {
+            let asked = run(Some("openas"), &file);
+            if asked.0 > 32 || asked.1 == ERROR_CANCELLED {
+                return Ok(());
+            }
+        }
+        if code > 32 || error == ERROR_CANCELLED {
+            Ok(())
+        } else {
+            Err(shell_problem(path, code, error))
+        }
+    }
+
+    pub fn open_path_with_default_app(path: &Path) -> WinShellResult<()> {
+        let path = super::absolute_shell_path(path)?;
+        // Some shell extensions need a single-threaded apartment, and the caller can have another.
+        let opening = std::thread::spawn(move || {
+            // SAFETY: Paired with `CoUninitialize` on the same thread.
+            let com = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            let result = open_in_shell(&path);
+            if com.is_ok() {
+                // SAFETY: See above.
+                unsafe { CoUninitialize() };
+            }
+            result
+        });
+        opening
+            .join()
+            .unwrap_or_else(|_| Err(WinShellError::ShellOpen("the shell has failed".into())))
+    }
+
+    /// Paths of a `CF_HDROP`, with the double null terminator required by `DROPFILES`.
+    pub(super) fn dropped_paths(paths: &[PathBuf]) -> WinShellResult<Vec<u16>> {
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| super::absolute_shell_path(path))
+            .collect::<std::io::Result<_>>()?;
+        Ok(super::encode_double_null_utf16(&paths))
     }
 
     pub fn copy_files_to_clipboard_hdrop(paths: &[PathBuf]) -> WinShellResult<()> {
@@ -743,20 +916,7 @@ mod imp {
             return Err(WinShellError::InvalidInput("no file paths provided".into()));
         }
 
-        let cwd = std::env::current_dir()?;
-        let mut utf16: Vec<u16> = Vec::new();
-        for p in paths {
-            let abs = if p.is_absolute() {
-                p.clone()
-            } else {
-                cwd.join(p)
-            };
-            let normalized = super::normalize_windows_shell_path(&abs);
-            utf16.extend(normalized.as_os_str().encode_wide());
-            utf16.push(0);
-        }
-        utf16.push(0); // Double-null terminator required by DROPFILES
-
+        let utf16 = dropped_paths(paths)?;
         let header_size = std::mem::size_of::<DROPFILES>();
         let header_size_u32 = u32::try_from(header_size)
             .map_err(|_| WinShellError::InvalidInput("DROPFILES header overflow".into()))?;
@@ -837,12 +997,7 @@ mod imp {
                 path.display()
             )));
         }
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let normalized = super::normalize_windows_shell_path(&abs);
+        let normalized = super::absolute_shell_path(path)?;
         let utf16 = super::encode_double_null_utf16(&[normalized]);
 
         let mut op = SHFILEOPSTRUCTW {
@@ -962,6 +1117,91 @@ mod imp {
         }
     }
 
+    /// Paths of the `CF_HDROP` on the clipboard.
+    ///
+    /// # Safety
+    /// The clipboard has to be open.
+    unsafe fn clipboard_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        // The handle stays owned by the clipboard; it is only read here.
+        let hdrop = GetClipboardData(u32::from(CF_HDROP));
+        if !hdrop.is_null() {
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            for idx in 0..count {
+                let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let written = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                buf.truncate(written as usize);
+                paths.push(PathBuf::from(OsString::from_wide(&buf)));
+            }
+        }
+        paths
+    }
+
+    /// Whether `path` is somewhere inside `dir`, both normalized. Names are compared as the file
+    /// system does, ignoring case.
+    pub(super) fn is_inside(path: &Path, dir: &Path) -> bool {
+        let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+            let a: Vec<u16> = a.encode_wide().collect();
+            let b: Vec<u16> = b.encode_wide().collect();
+            // SAFETY: Each pointer is valid for the length passed with it.
+            let order = unsafe {
+                CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+            };
+            order == CSTR_EQUAL
+        };
+        let mut names = path.components();
+        dir.components().all(|expected| {
+            names
+                .next()
+                .is_some_and(|name| same(name.as_os_str(), expected.as_os_str()))
+        }) && names.next().is_some()
+    }
+
+    pub fn clear_clipboard_files_in(dir: &Path) -> WinShellResult<bool> {
+        let dir = super::absolute_shell_path(dir)?;
+        open_clipboard_with_retry()?;
+
+        // SAFETY: The clipboard stays open from the check to the emptying, so no other program can
+        // put something else on it in between.
+        unsafe {
+            let paths = clipboard_paths();
+            let ours = !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| is_inside(&super::normalize_windows_shell_path(path), &dir));
+            let result = if !ours {
+                Ok(false)
+            } else if EmptyClipboard() != 0 {
+                Ok(true)
+            } else {
+                Err(WinShellError::Clipboard(format!(
+                    "EmptyClipboard failed (Win32 error {})",
+                    GetLastError()
+                )))
+            };
+            CloseClipboard();
+            result
+        }
+    }
+
+    pub fn decode_ansi(bytes: &[u8]) -> String {
+        let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+        // SAFETY: `bytes` is valid for `len`, and the output for the size passed with it. Nothing
+        // is written when the size is zero, and no bytes give zero.
+        unsafe {
+            let size = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+            let mut wide = vec![0u16; size as usize];
+            let written =
+                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), size);
+            wide.truncate(written as usize);
+            String::from_utf16_lossy(&wide)
+        }
+    }
+
     pub fn read_clipboard_files() -> WinShellResult<super::ClipboardFiles> {
         const DROPEFFECT_MOVE: u32 = 2;
         let effect_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
@@ -970,21 +1210,11 @@ mod imp {
         // SAFETY: The clipboard is open until `CloseClipboard` below. Handles returned by
         // `GetClipboardData` stay owned by the clipboard; they are only read here.
         unsafe {
-            let mut out = super::ClipboardFiles::default();
-            let hdrop = GetClipboardData(u32::from(CF_HDROP));
-            if !hdrop.is_null() {
-                let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
-                for idx in 0..count {
-                    let len = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
-                    if len == 0 {
-                        continue;
-                    }
-                    let mut buf = vec![0u16; len as usize + 1];
-                    let written = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
-                    buf.truncate(written as usize);
-                    out.paths
-                        .push(PathBuf::from(std::ffi::OsString::from_wide(&buf)));
-                }
+            let mut out = super::ClipboardFiles {
+                paths: clipboard_paths(),
+                is_cut: false,
+            };
+            if !GetClipboardData(u32::from(CF_HDROP)).is_null() {
                 let effect = GetClipboardData(RegisterClipboardFormatW(effect_name.as_ptr()));
                 if !effect.is_null() && GlobalSize(effect) >= std::mem::size_of::<u32>() {
                     let ptr = GlobalLock(effect);
@@ -1511,6 +1741,14 @@ end tell"#
         Ok(super::ClipboardFiles::default())
     }
 
+    pub fn clear_clipboard_files_in(_dir: &Path) -> WinShellResult<bool> {
+        Ok(false)
+    }
+
+    pub fn decode_ansi(bytes: &[u8]) -> String {
+        bytes.iter().copied().map(char::from).collect()
+    }
+
     pub fn shell_copy_into(
         sources: &[PathBuf],
         dest_dir: &Path,
@@ -1638,6 +1876,28 @@ mod common_tests {
     }
 
     #[test]
+    fn a_key_in_putty_format_is_given_to_putty_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppk = dir.path().join("key.txt");
+        std::fs::write(&ppk, "PuTTY-User-Key-File-3: ssh-ed25519\r\n").unwrap();
+        let openssh = dir.path().join("id_ed25519");
+        std::fs::write(&openssh, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        let args = build_putty_args("h", 22, "", Some(&ppk));
+        assert_eq!(args[3..], ["-i", ppk.to_str().unwrap(), "h"]);
+        assert!(!build_putty_args("h", 22, "", Some(&openssh)).contains(&"-i".to_string()));
+    }
+
+    #[test]
+    fn custom_terminal_refuses_putty_with_a_jump_host() {
+        let dir = tempfile::tempdir().unwrap();
+        // There is no such program: starting it would give another error.
+        let putty = dir.path().join("putty.exe");
+        let jump = Some(("bastion.example.com", 22, "jump"));
+        let error = open_custom_terminal(&putty, "h", 22, "u", None, jump, None).unwrap_err();
+        assert!(matches!(error, WinShellError::InvalidInput(_)), "{error}");
+    }
+
+    #[test]
     fn local_shell_command_keeps_quoted_arguments() {
         let out = local_shell_command(r#"echo "a b" "c d""#).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -1670,6 +1930,37 @@ mod common_tests {
         assert_eq!(
             normalize_windows_shell_path(Path::new("C:/Temp/sub/file.txt")),
             PathBuf::from(r"C:\Temp\sub\file.txt")
+        );
+    }
+
+    #[test]
+    fn normalize_windows_shell_path_takes_any_characters() {
+        // The first two have a character across the eighth byte.
+        for path in [
+            r"D:\Trường học",
+            r"D:\中文资料\文件.txt",
+            r"D:\Tài liệu\báo cáo.txt",
+            r"C:\Dữ liệu\Trường học\ảnh 😀.png",
+            r"\\máy chủ\chung\Trường",
+            r"\\中文\资料",
+            r"D:\中",
+            "ổ",
+            "中文资料",
+            "",
+        ] {
+            assert_eq!(normalize_windows_shell_path(Path::new(path)), PathBuf::from(path));
+            // Every length, so that some character is cut wherever a fixed length ends.
+            for (end, _) in path.char_indices() {
+                normalize_windows_shell_path(Path::new(&path[..end]));
+            }
+        }
+        assert_eq!(
+            normalize_windows_shell_path(Path::new(r"\\?\D:\Trường học\.\x\..\中.txt")),
+            PathBuf::from(r"D:\Trường học\中.txt")
+        );
+        assert_eq!(
+            normalize_windows_shell_path(Path::new(r"\\?\unc\máy\chung\Trường")),
+            PathBuf::from(r"\\máy\chung\Trường")
         );
     }
 
@@ -1723,6 +2014,114 @@ mod tests {
             dpapi_unprotect(&tampered).is_err(),
             "mutating a ciphertext byte must cause decryption to fail"
         );
+    }
+
+    /// What the clipboard, the Recycle Bin and the default application are given.
+    #[test]
+    fn paths_for_the_shell_keep_vietnamese_and_chinese_names() {
+        for path in [r"D:\Trường học\bài.txt", r"D:\中文资料", r"D:\R&D %PATH%^\a;b,c.txt"] {
+            let path = PathBuf::from(path);
+            assert_eq!(absolute_shell_path(&path).unwrap(), path);
+            let dropped = imp::dropped_paths(&[path.clone(), path.clone()]).unwrap();
+            let text = String::from_utf16(&dropped).unwrap();
+            let name = path.to_str().unwrap();
+            assert_eq!(text, format!("{name}\0{name}\0\0"));
+        }
+        let relative = absolute_shell_path(Path::new(r"Trường\中")).unwrap();
+        assert!(relative.is_absolute() && relative.ends_with(r"Trường\中"), "{relative:?}");
+    }
+
+    #[test]
+    fn a_program_never_takes_the_place_of_the_opened_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Trường học 中文");
+        std::fs::create_dir_all(root.join("thư mục")).unwrap();
+        for name in ["thư mục.exe", "report", "report.cmd", "report.txt", "report.txt.cmd", "one"] {
+            std::fs::write(root.join(name), b"").unwrap();
+        }
+        let opened = |name: &str| imp::unambiguous(&root.join(name)).unwrap().into_os_string();
+        assert_eq!(opened("report"), format!(r"\\?\{}", root.join("report").display()).as_str());
+        assert_eq!(opened("thư mục"), format!(r"{}\", root.join("thư mục").display()).as_str());
+        for name in ["report.cmd", "report.txt", "one", "missing"] {
+            assert_eq!(opened(name), root.join(name).into_os_string());
+        }
+    }
+
+    #[test]
+    fn directory_of_the_file_becomes_the_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let short = normalize_windows_shell_path(&root.join("R&D").join("Trường.txt"));
+        assert_eq!(imp::working_directory(&short).as_deref(), short.parent());
+
+        let long = (0..4).fold(root, |path, _| path.join("dài".repeat(20)));
+        std::fs::create_dir_all(&long).unwrap();
+        let file = normalize_windows_shell_path(&long.join("a.txt"));
+        assert!(file.as_os_str().len() > 260);
+        // Without short names on the volume there is none.
+        if let Some(directory) = imp::working_directory(&file) {
+            assert!(directory.to_str().unwrap().chars().count() <= 258);
+            let expected = std::fs::canonicalize(&long).unwrap();
+            assert_eq!(std::fs::canonicalize(directory).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn failure_to_open_is_explained() {
+        let path = Path::new(r"D:\Trường học\bài.xyz");
+        let text = |code, error| imp::shell_problem(path, code, error).to_string();
+        assert!(text(31, 1155).contains("no program is associated"));
+        assert!(text(31, 0).contains(r"D:\Trường học\bài.xyz"));
+        assert!(text(2, 2).contains("os error 2"));
+        assert!(text(5, 0).contains("os error 5"));
+        assert!(text(28, 0).contains("code 28"));
+    }
+
+    #[test]
+    fn only_items_below_a_directory_are_inside_it() {
+        let inside = |path: &str, dir: &str| imp::is_inside(Path::new(path), Path::new(dir));
+        assert!(inside(r"C:\Temp\Clip\1\a.txt", r"c:\temp\CLIP"));
+        assert!(inside(r"D:\TRƯỜNG HỌC\bài.txt", r"d:\trường học\"));
+        assert!(inside(r"\\Server\Share\clip\a", r"\\server\share\clip"));
+        assert!(!inside(r"C:\Temp\Clip", r"C:\Temp\Clip"));
+        assert!(!inside(r"C:\Temp\Clipboard\a.txt", r"C:\Temp\Clip"));
+        assert!(!inside(r"C:\Temp\a.txt", r"C:\Temp\Clip"));
+        assert!(!inside(r"D:\Temp\Clip\a.txt", r"C:\Temp\Clip"));
+    }
+
+    /// Replaces what is on the clipboard of the user.
+    #[test]
+    #[ignore = "uses the clipboard of the desktop"]
+    fn clipboard_is_emptied_only_when_all_its_files_are_in_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("ours");
+        std::fs::create_dir(&ours).unwrap();
+        let inside = ours.join("a.txt");
+        let outside = dir.path().join("b.txt");
+        std::fs::write(&inside, b"a").unwrap();
+        std::fs::write(&outside, b"b").unwrap();
+
+        copy_files_to_clipboard_hdrop(&[inside.clone(), outside]).unwrap();
+        assert!(!clear_clipboard_files_in(&ours).unwrap());
+        assert_eq!(read_clipboard_files().unwrap().paths.len(), 2);
+
+        copy_files_to_clipboard_hdrop(&[inside]).unwrap();
+        let other_case = PathBuf::from(ours.to_str().unwrap().to_uppercase());
+        assert!(clear_clipboard_files_in(&other_case).unwrap());
+        assert!(read_clipboard_files().unwrap().paths.is_empty());
+        assert!(!clear_clipboard_files_in(&ours).unwrap());
+    }
+
+    #[test]
+    fn ansi_bytes_are_read_in_the_code_page_of_windows() {
+        assert_eq!(decode_ansi(b""), "");
+        assert_eq!(decode_ansi(b"report 1.txt"), "report 1.txt");
+        // SAFETY: No arguments.
+        match unsafe { windows_sys::Win32::Globalization::GetACP() } {
+            1252 | 1258 => assert_eq!(decode_ansi(b"caf\xE9"), "café"),
+            936 => assert_eq!(decode_ansi(b"\xCE\xE4\xC1\xD6"), "武林"),
+            _ => assert!(!decode_ansi(b"\xE9").is_empty()),
+        }
     }
 
     #[test]

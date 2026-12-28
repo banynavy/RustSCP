@@ -12,6 +12,9 @@ async-trait.workspace = true
 futures.workspace = true
 bytes.workspace = true
 reqwest = { workspace = true, features = ["socks"] }
+hyper-util.workspace = true
+tower-layer.workspace = true
+tower-service.workspace = true
 quick-xml.workspace = true
 url.workspace = true
 chrono.workspace = true

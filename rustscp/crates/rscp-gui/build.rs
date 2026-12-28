@@ -8,6 +8,11 @@ fn main() {
         return;
     }
 
+    // The window thread also waits for operations of the server, e.g. while files are dragged out.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
@@ -41,8 +46,8 @@ fn main() {
 1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,1,3,0
+PRODUCTVERSION 0,1,3,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -55,11 +60,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RustSCP Contributors\0"
             VALUE "FileDescription", "RustSCP - WinSCP-Compatible File Manager\0"
-            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "FileVersion", "0.1.3.0\0"
             VALUE "InternalName", "rscp-gui.exe\0"
             VALUE "OriginalFilename", "rscp-gui.exe\0"
             VALUE "ProductName", "RustSCP\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", "0.1.3\0"
         END
     END
     BLOCK "VarFileInfo"

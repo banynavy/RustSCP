@@ -1,33 +1,42 @@
 use crate::auth_dialog::{show_auth_dialog, show_error_dialog};
 use crate::backend::spawn_backend;
+use crate::console::{CommandRun, ConsoleDialogState, TabConsole};
+use crate::dialog_keys::{dialog_keys, first_press, KeyboardRouter};
 use crate::dialogs::{
     centered_window_pos, show_advanced_site_dialog, show_bookmarks_dialog, show_cleanup_dialog,
-    show_console_dialog, show_copy_confirm_dialog, show_custom_cmd_prompt_dialog,
+    show_copy_confirm_dialog, show_custom_cmd_prompt_dialog,
     show_custom_commands_dialog, show_delete_confirm_dialog, show_find_dialog,
     show_generate_url_dialog, show_host_key_dialog, show_login_dialog, show_properties_dialog,
     show_select_mask_dialog, show_server_info_dialog, show_sync_dialog,
     show_transfer_options_dialog, AdvancedCategory, BookmarkAction, BookmarksDialogState,
-    CleanupDialogState, CleanupRequest, ConsoleDialogAction, ConsoleDialogState, CopyConfirmAction,
+    CleanupDialogState, CleanupRequest, CopyConfirmAction,
     CopyConfirmState, CustomCmdPromptState, CustomCommandsDialogState, DeleteConfirmState,
     FindDialogAction, FindDialogState, GenerateUrlDialogState, LoginAction, LoginFormState,
-    PropertiesDialogState, ProxyKind, SelectMaskDialogState, ServerInfoDialogState,
-    SyncDialogState, TransferOptionsDialogState,
+    LoginTask, PropertiesDialogState, ProxyKind, SelectMaskDialogState, ServerInfoDialogState,
+    SyncChecklist, SyncDialogState, TransferOptionsDialogState,
 };
-use crate::editor_window::{show_multi_editor_window, MultiEditorAction, MultiEditorState};
+use crate::edited_files::{EditedFiles, FailedEdit, PendingEdit};
+use crate::editor_window::{
+    show_multi_editor_window, unencodable_text, MultiEditorAction, MultiEditorState, Reopening,
+};
 use crate::i18n::{Lang, UiText};
 use crate::icons::{self, DialogBtnStyle, IconKind};
 use crate::messages::{
-    ActivePane, AppEvent, AppPreferences, AuthPrompt, DoubleClickAction, EditorEncoding,
-    HostKeyPrompt, LogEntry, LogLevel, QueueOnceEmptyAction, SortColumn, UiCommand, ViewMode,
+    ActivePane, AppEvent, AppPreferences, AuthPrompt, DocOrigin, DoubleClickAction,
+    EditorEncoding, EditorFailure, EditorFile, EditorSave, HostKeyPrompt, LogEntry, LogLevel,
+    NoSession, QueueOnceEmptyAction, RelocateFailure, RelocateOp, ServerIdentity, SortColumn, SyncFailure,
+    SyncProgress, SyncScope, UiCommand, ViewMode,
 };
 use crate::prefs_dialog::{
     show_preferences_dialog, PreferencesAction, PreferencesDialogState, PrefsPage,
 };
+use crate::prefs_file::PrefsFile;
 use crate::progress_dialog::{
     show_foreground_progress_dialog, show_keep_up_to_date_dialog, show_overwrite_prompt_dialog,
     ForegroundProgressAction, ForegroundProgressState, KeepUpToDateDialogAction,
     KeepUpToDateDialogState, OverwritePromptState,
 };
+use crate::site_dialogs::join_names;
 use crate::theme::{self, ThemeColors, UiTheme};
 use chrono::{DateTime, Local, Utc};
 use egui::{
@@ -35,27 +44,47 @@ use egui::{
     StrokeKind, TextEdit,
 };
 use egui_extras::{Column, TableBuilder};
+use rscp_core::sync::{ScannedDir, SyncItemStart};
 use rscp_core::{
-    format_size, format_size_with_mode, join_remote_path, list_windows_drives,
+    encode_name, expand_local_path, format_size, format_size_with_mode, has_raw_bytes,
+    join_remote_path, list_windows_drives,
     normalize_remote_path, open_with_configured_editor, parent_remote_path,
-    sanitize_windows_filename, AuthMethod, CustomCommand, DirSizeSummary, EntryKind, FileMask,
-    FilePermissions, OverwritePolicy, Protocol, QueueItemSnapshot, RemoteEntry, SessionConfig,
-    SizeFormatMode, SshTunnelConfig, SyncActionKind, SyncChecklistItem, SyncOptions,
+    sanitize_windows_filename, AuthMethod, CustomCommand, DirSizeSummary, EditedFile,
+    EditedFileState, EntryKind, FileMask,
+    FilePermissions, OverwritePolicy, Protocol, QueueItemSnapshot, ReconnectingFileSystem,
+    RemoteEntry, SessionConfig,
+    SizeFormatMode, SshTunnelConfig, SyncActionKind, SyncChecklistItem, SyncOptions, TransferBatch,
     TransferDirection, TransferOptions, TransferStatus,
 };
 use rscp_storage::{
-    CustomCommandStore, FullConfigBackup, SiteEntry, SiteStore, Vault, WorkspaceEntry,
-    WorkspaceTabEntry,
+    CustomCommandStore, SiteEntry, SiteStore, Vault, WorkspaceEntry, WorkspaceTabEntry,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod command_runs;
 mod commands;
+#[cfg(test)]
+mod dialog_key_tests;
+mod edits;
+mod ending;
+mod remote_work;
+mod reports;
+mod reveal;
+mod sites;
+mod ssh_terminal;
 
-use commands::{natural_cmp, DragOut, PaneGeometry, RawKeys};
+use commands::{natural_cmp, DragOut, PaneGeometry, RawKeys, WatchErrors};
+use ending::{EndAction, Ending};
+use remote_work::RemoteWork;
+use reports::{ForegroundRun, PendingForegroundItem, QueueRun, Report};
+use reveal::{local_child_towards, remote_child_towards, Reveal};
+use sites::{OtherWindows, SiteDialogs};
+use ssh_terminal::needs_route;
 
 const TAB_COLOR_PRESETS: [(&str, &str); 7] = [
     ("Red", "#D13438"),
@@ -90,13 +119,19 @@ struct SessionTab {
     site_id: Option<Uuid>,
     config: Option<SessionConfig>,
     last_config: Option<SessionConfig>,
+    /// Settings of all servers that the tab was connected to, the last one at the end.
+    known_configs: Vec<SessionConfig>,
     title: String,
     custom_title: Option<String>,
     color_hex: Option<String>,
     protocol_label: String,
     host_display: String,
     username: String,
+    /// Server of the last session.
+    server: Option<ServerIdentity>,
     connected: bool,
+    /// A session is being opened.
+    connecting: bool,
     /// Set once a connection was established; tells a lost session from one still being opened.
     was_connected: bool,
     connected_at: Option<Instant>,
@@ -108,6 +143,9 @@ struct SessionTab {
     local_entries: Vec<RemoteEntry>,
     local_selected: HashSet<usize>,
     local_anchor: Option<usize>,
+    /// Paths that were selected before the filter was typed. Half of a mask can hide everything.
+    local_before_filter: Option<HashSet<String>>,
+    local_reveal: Reveal,
     local_filter: String,
     local_back: Vec<PathBuf>,
     local_forward: Vec<PathBuf>,
@@ -121,6 +159,8 @@ struct SessionTab {
     remote_entries: Vec<RemoteEntry>,
     remote_selected: HashSet<usize>,
     remote_anchor: Option<usize>,
+    remote_before_filter: Option<HashSet<String>>,
+    remote_reveal: Reveal,
     remote_filter: String,
     remote_back: Vec<String>,
     remote_forward: Vec<String>,
@@ -130,9 +170,13 @@ struct SessionTab {
     remote_tree_expanded: HashSet<String>,
     // Queue & watcher
     queue_items: Vec<QueueItemSnapshot>,
+    queue_run: QueueRun,
     queue_paused: bool,
     keep_up_to_date: bool,
     sync_browsing: bool,
+    /// All transfers have ended, and the session is to be closed after what else is being done.
+    disconnects_when_idle: bool,
+    console: TabConsole,
 }
 
 impl SessionTab {
@@ -146,13 +190,16 @@ impl SessionTab {
             site_id: None,
             config: None,
             last_config: None,
+            known_configs: Vec::new(),
             title,
             custom_title: None,
             color_hex: None,
             protocol_label,
             host_display: String::new(),
             username: String::new(),
+            server: None,
             connected: false,
+            connecting: false,
             was_connected: false,
             connected_at: None,
             security_info: None,
@@ -162,6 +209,8 @@ impl SessionTab {
             local_entries: Vec::new(),
             local_selected: HashSet::new(),
             local_anchor: None,
+            local_before_filter: None,
+            local_reveal: Reveal::default(),
             local_filter: String::new(),
             local_back: Vec::new(),
             local_forward: Vec::new(),
@@ -174,6 +223,8 @@ impl SessionTab {
             remote_entries: Vec::new(),
             remote_selected: HashSet::new(),
             remote_anchor: None,
+            remote_before_filter: None,
+            remote_reveal: Reveal::default(),
             remote_filter: String::new(),
             remote_back: Vec::new(),
             remote_forward: Vec::new(),
@@ -182,10 +233,18 @@ impl SessionTab {
             remote_tree: HashMap::new(),
             remote_tree_expanded: expanded,
             queue_items: Vec::new(),
+            queue_run: QueueRun::default(),
             queue_paused: false,
             keep_up_to_date: false,
             sync_browsing: false,
+            disconnects_when_idle: false,
+            console: TabConsole::default(),
         }
+    }
+
+    /// Also an attempt to connect can be given up.
+    fn can_disconnect(&self) -> bool {
+        self.connected || self.connecting
     }
 
     fn display_title(&self) -> &str {
@@ -194,6 +253,95 @@ impl SessionTab {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.title)
     }
+
+    /// As in the original, what the filter or the setting for hidden files takes out of a panel is
+    /// not selected any more, and is not selected again when it comes back.
+    fn forget_hidden_selection(&mut self, show_hidden: bool) {
+        let panels = [
+            (
+                &self.local_entries,
+                &self.local_filter,
+                &mut self.local_selected,
+                &mut self.local_anchor,
+            ),
+            (
+                &self.remote_entries,
+                &self.remote_filter,
+                &mut self.remote_selected,
+                &mut self.remote_anchor,
+            ),
+        ];
+        for (entries, filter, selected, anchor) in panels {
+            if selected.is_empty() && anchor.is_none() {
+                continue;
+            }
+            let shown = ShownEntries::new(filter, show_hidden);
+            let is_shown = |i: &usize| entries.get(*i).is_some_and(|entry| shown.shows(entry));
+            selected.retain(is_shown);
+            *anchor = anchor.filter(is_shown);
+        }
+    }
+}
+
+fn editor_failure_text(what: &str, path: &str, failure: &EditorFailure, txt: &UiText) -> String {
+    let reason = match failure {
+        EditorFailure::NotConnected => txt.err_not_connected.to_string(),
+        EditorFailure::OtherServer { document, session } => format!(
+            "{} {document}, {} {session}. {}",
+            txt.ed_err_doc_server, txt.ed_err_session_server, txt.ed_err_reconnect_hint
+        ),
+        EditorFailure::Truncated => txt.ed_err_truncated.to_string(),
+        EditorFailure::TargetIsDirectory => txt.rl_target_is_dir.to_string(),
+        EditorFailure::Declined => txt.ed_err_declined.to_string(),
+        EditorFailure::NotEncodable(ch) => unencodable_text(*ch, None, txt),
+        EditorFailure::Other(e) => format!("{e}."),
+    };
+    format!("{what} '{path}': {reason}")
+}
+
+fn no_session_text(failure: &NoSession, txt: &UiText) -> String {
+    match failure {
+        NoSession::NotConnected => txt.err_not_connected.to_string(),
+        NoSession::OtherServer { expected, session } => format!(
+            "{} {expected}, {} {session}.",
+            txt.srv_refused_for, txt.ed_err_session_server
+        ),
+    }
+}
+
+fn sync_failure_text(failure: &SyncFailure, txt: &UiText) -> String {
+    match failure {
+        SyncFailure::NotConnected => txt.err_not_connected.to_string(),
+        SyncFailure::OtherServer { checklist, session } => format!(
+            "{} {checklist}, {} {session}. {}",
+            txt.sync_err_list_server, txt.ed_err_session_server, txt.sync_err_preview_again
+        ),
+        SyncFailure::Stopped => txt.sync_compare_stopped.to_string(),
+        SyncFailure::Aborted => {
+            format!("{} {}", txt.sync_err_aborted, txt.sync_err_preview_again)
+        }
+        SyncFailure::Other(e) => format!("{} {e}.", txt.sync_err_failed),
+    }
+}
+
+fn relocate_failure_text(
+    op: RelocateOp,
+    from: &str,
+    to: &str,
+    failure: &RelocateFailure,
+    txt: &UiText,
+) -> String {
+    let what = match op {
+        RelocateOp::Rename => txt.rl_failed_rename,
+        RelocateOp::Duplicate => txt.rl_failed_duplicate,
+    };
+    let reason = match failure {
+        RelocateFailure::NotConnected => txt.err_not_connected.to_string(),
+        RelocateFailure::TargetIsDirectory => txt.rl_target_is_dir.to_string(),
+        RelocateFailure::SameFile => txt.rl_same_file.to_string(),
+        RelocateFailure::ConnectionLost(e) | RelocateFailure::Other(e) => format!("{e}."),
+    };
+    format!("{what} '{from}' -> '{to}': {reason}")
 }
 
 #[derive(Default)]
@@ -201,6 +349,8 @@ struct PromptInputDialog {
     open: bool,
     just_opened: bool,
     tab_id: Uuid,
+    /// Server of the tab when the dialog was opened.
+    server: Option<ServerIdentity>,
     title: String,
     label: String,
     value: String,
@@ -227,27 +377,52 @@ enum PromptKind {
     SaveWorkspace,
 }
 
+impl PromptKind {
+    fn is_remote(&self) -> bool {
+        match self {
+            Self::MkdirRemote
+            | Self::NewFileRemote
+            | Self::RenameRemote(_)
+            | Self::MoveRemoteTo(_)
+            | Self::DuplicateRemote(_)
+            | Self::CreateSymlink
+            | Self::EditSymlink(_) => true,
+            Self::None
+            | Self::MkdirLocal
+            | Self::NewFileLocal
+            | Self::RenameLocal(_)
+            | Self::RenameTab(_)
+            | Self::SaveWorkspace => false,
+        }
+    }
+}
+
 struct PendingDelete {
     tab_id: Uuid,
+    /// Server of the tab when the items were chosen.
+    server: Option<ServerIdentity>,
     is_remote: bool,
     use_trash: bool,
     items: Vec<(String, bool)>,
 }
 
-struct PendingTransfer {
-    tab_id: Uuid,
-    is_upload: bool,
-    is_move: bool,
-    items: Vec<(String, String, bool)>,
+struct TransferSource {
+    path: String,
+    name: String,
+    /// Also a local link that leads to a directory.
+    is_dir: bool,
+    /// A link on the server, which may lead to a directory.
+    is_link: bool,
 }
 
-struct PendingForegroundItem {
+struct PendingTransfer {
     tab_id: Uuid,
-    direction: TransferDirection,
-    source: String,
-    destination: String,
-    is_dir: bool,
-    delete_source: bool,
+    /// Server of the tab when the items were chosen.
+    server: Option<ServerIdentity>,
+    is_upload: bool,
+    is_move: bool,
+    items: Vec<TransferSource>,
+    /// Can be changed for this transfer only.
     options: TransferOptions,
 }
 
@@ -259,7 +434,7 @@ struct AuditRunner {
     configured_step: Option<usize>,
 }
 
-const AUDIT_FILES: [&str; 17] = [
+const AUDIT_FILES: [&str; 36] = [
     "01_login_dialog.png",
     "02_advanced_site_settings.png",
     "03_commander_dual_pane.png",
@@ -277,7 +452,83 @@ const AUDIT_FILES: [&str; 17] = [
     "15_input_about_and_log.png",
     "16_auth_prompt_and_command_line.png",
     "17_changed_hostkey_and_trees.png",
+    "18_edited_file_not_uploaded.png",
+    "19_changes_not_uploaded.png",
+    "20_master_password.png",
+    "21_import_sites.png",
+    "22_import_result.png",
+    "23_export_sites.png",
+    "24_unfinished_transfers.png",
+    "25_quit_with_everything_open.png",
+    "26_discard_damaged_file.png",
+    "27_waiting_for_uploads.png",
+    "28_transfer_report.png",
+    "29_reconnecting.png",
+    "30_overwrite_unknown_target.png",
+    "31_character_not_in_encoding.png",
+    "32_master_password_copies.png",
+    "33_synchronization_running.png",
+    "34_comparison_stopping.png",
+    "35_console_running.png",
+    "36_synchronization_stopped.png",
 ];
+
+/// Transfers of the visual audit and of tests.
+fn demo_queue_items() -> Vec<QueueItemSnapshot> {
+    vec![
+        QueueItemSnapshot {
+            id: Uuid::new_v4(),
+            label: "release-v2.4.tar.gz".into(),
+            direction: "Upload".into(),
+            source: r"C:\Projects\rustscp-web\release-v2.4.tar.gz".into(),
+            destination: "/var/www/production/releases/release-v2.4.tar.gz".into(),
+            bytes_transferred: 19_327_352,
+            total_bytes: 30_198_988,
+            speed_bps: 13_002_342, // ~12.4 MB/s
+            eta_secs: Some(1),
+            status: TransferStatus::Running,
+            error: None,
+            priority: 0,
+            paused: false,
+            speed_limit_bps: None,
+            reconnecting: None,
+        },
+        QueueItemSnapshot {
+            id: Uuid::new_v4(),
+            label: "backup-2026.tar.gz".into(),
+            direction: "Download".into(),
+            source: "/var/www/production/backup-2026.tar.gz".into(),
+            destination: r"C:\Backups\backup-2026.tar.gz".into(),
+            bytes_transferred: 0,
+            total_bytes: 154_618_822,
+            speed_bps: 0,
+            eta_secs: None,
+            status: TransferStatus::Pending,
+            error: None,
+            priority: 0,
+            paused: false,
+            speed_limit_bps: None,
+            reconnecting: None,
+        },
+        QueueItemSnapshot {
+            id: Uuid::new_v4(),
+            label: "server.rs".into(),
+            direction: "Upload".into(),
+            source: r"C:\Projects\rustscp-web\server.rs".into(),
+            destination: "/var/www/production/server.rs".into(),
+            bytes_transferred: 48_920,
+            total_bytes: 48_920,
+            speed_bps: 8_420_000,
+            eta_secs: Some(0),
+            status: TransferStatus::Completed,
+            error: None,
+            priority: 0,
+            paused: false,
+            speed_limit_bps: None,
+            reconnecting: None,
+        },
+    ]
+}
 
 enum TableContextAction {
     Transfer,
@@ -319,28 +570,51 @@ struct TableResult {
     context_action: Option<TableContextAction>,
     prefs_changed: bool,
     dir_rows: Vec<(egui::Rect, String)>,
+    page_rows: usize,
 }
 
 fn preferences_path() -> PathBuf {
     SiteStore::default_config_dir().join("preferences.json")
 }
 
-fn load_preferences() -> AppPreferences {
-    let path = preferences_path();
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+fn stored_transfer_options(prefs: &AppPreferences) -> TransferOptions {
+    prefs
+        .transfer_options
+        .clone()
+        .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
 }
 
-fn save_preferences(prefs: &AppPreferences) {
-    let path = preferences_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// The Login dialog as the program starts with it, with the settings for new sites.
+fn first_login_form(prefs: &AppPreferences, sites: &SiteStore) -> LoginFormState {
+    let mut form = LoginFormState::new_open();
+    form.reset_new_site_with_store(sites);
+    form.show_login_on_startup = prefs.show_login_on_startup;
+    form.open = prefs.show_login_on_startup;
+    form
+}
+
+/// How long transfers wait for a lost connection.
+fn transfer_wait(prefs: &AppPreferences) -> Duration {
+    match prefs.transfer_reconnect_secs {
+        // Zero would not wait at all.
+        0 => Duration::MAX,
+        secs => Duration::from_secs(secs),
     }
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(path, json);
-    }
+}
+
+/// For the sessions that are opened from now on, in the whole program.
+fn set_reconnect_defaults(prefs: &AppPreferences) {
+    ReconnectingFileSystem::set_default_max_retries(prefs.reconnect_max_retries);
+    ReconnectingFileSystem::set_default_transfer_limit(Some(transfer_wait(prefs)));
+}
+
+/// What Cancel in the Preferences dialog goes back to.
+struct PrefsSnapshot {
+    prefs: AppPreferences,
+    transfer_options: TransferOptions,
+    /// The dialog with the transfer settings was open already, with changes of its own.
+    transfer_options_before: Option<TransferOptions>,
 }
 
 pub struct RustScpApp {
@@ -350,7 +624,10 @@ pub struct RustScpApp {
     site_store: SiteStore,
     custom_cmd_store: CustomCommandStore,
     vault: Vault,
+    site_dialogs: SiteDialogs,
+    other_windows: OtherWindows,
     prefs: AppPreferences,
+    prefs_file: PrefsFile,
     applied_theme: UiTheme,
     tabs: Vec<SessionTab>,
     active_tab: usize,
@@ -380,7 +657,19 @@ pub struct RustScpApp {
     pending_auth: VecDeque<AuthPrompt>,
     /// Failures not yet acknowledged in the message box.
     error_messages: Vec<String>,
+    watch_errors: WatchErrors,
+    edited: EditedFiles,
+    /// Uploads from external editors that failed, shown in a message box of their own.
+    failed_edits: Vec<FailedEdit>,
+    /// Those that wait for the connection, with their path on the server. The status bar shows them.
+    waiting_edits: BTreeMap<PathBuf, String>,
+    /// Sessions, tabs or the program about to be closed, see [`ending`].
+    endings: Vec<Ending>,
+    /// Local copies that the user has decided to keep.
+    kept_edits: HashSet<PathBuf>,
+    quit_confirmed: bool,
     raw_keys: RawKeys,
+    keyboard: KeyboardRouter,
     local_geometry: PaneGeometry,
     remote_geometry: PaneGeometry,
     command_line: String,
@@ -388,10 +677,11 @@ pub struct RustScpApp {
     command_line_cursor: Option<usize>,
     focus_command_line: bool,
     /// State before the Preferences dialog opened, restored by Cancel.
-    prefs_snapshot: Option<Box<(AppPreferences, TransferOptions)>>,
+    prefs_snapshot: Option<Box<PrefsSnapshot>>,
     copy_confirm: CopyConfirmState,
     pending_transfer: Option<PendingTransfer>,
-    fg_pending_queue: VecDeque<PendingForegroundItem>,
+    fg_runs: Vec<ForegroundRun>,
+    reports: Vec<Report>,
     overwrite_prompt: OverwritePromptState,
     fg_progress: ForegroundProgressState,
     kutd_dialog: KeepUpToDateDialogState,
@@ -405,22 +695,29 @@ pub struct RustScpApp {
     multi_editor: MultiEditorState,
     props_dialog: PropertiesDialogState,
     console_dialog: ConsoleDialogState,
+    /// Commands that are running, in all tabs.
+    command_runs: Vec<CommandRun>,
+    /// Work on files of the servers that has not ended yet, in all tabs.
+    remote_work: Vec<RemoteWork>,
     transfer_opts_dialog: TransferOptionsDialogState,
     select_mask_dialog: SelectMaskDialogState,
     custom_cmds_dialog: CustomCommandsDialogState,
     custom_cmd_prompt: CustomCmdPromptState,
     custom_cmd_prompt_tab_id: Option<Uuid>,
+    /// Server of that tab when the dialog was opened.
+    custom_cmd_prompt_server: Option<ServerIdentity>,
     custom_cmd_prompt_show_results: bool,
     custom_cmd_prompt_remote: bool,
     server_info_dialog: ServerInfoDialogState,
     cleanup_dialog: CleanupDialogState,
     input_dialog: PromptInputDialog,
     about_open: bool,
-    close_confirm_open: bool,
     force_close_confirmed: bool,
     // Visual audit runner
     audit: Option<AuditRunner>,
     audit_context_menu_showcase: bool,
+    /// Shown by the audit in place of files in external editors.
+    audit_edits: Vec<PendingEdit>,
 }
 
 impl RustScpApp {
@@ -432,41 +729,42 @@ impl RustScpApp {
         theme::install_fonts(&cc.egui_ctx);
 
         let is_audit = audit_dir.is_some();
-        let prefs = if is_audit {
-            AppPreferences::default()
-        } else {
-            load_preferences()
+        let (prefs_file, prefs) = match &audit_dir {
+            // Never written, see `persist_prefs`.
+            Some(dir) => {
+                let prefs = AppPreferences::default();
+                (PrefsFile::new(dir.join("preferences.json"), &prefs), prefs)
+            }
+            None => PrefsFile::load(preferences_path()),
         };
         theme::apply_theme(&cc.egui_ctx, prefs.theme);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
             .build()
             .expect("Tokio runtime init failed");
-        rscp_core::ReconnectingFileSystem::set_default_max_retries(prefs.reconnect_max_retries);
-        let (cmd_tx, ev_rx) = spawn_backend(&rt, cc.egui_ctx.clone());
+        if !is_audit {
+            set_reconnect_defaults(&prefs);
+        }
+        let edited = EditedFiles::default();
+        let (cmd_tx, ev_rx) = spawn_backend(&rt, cc.egui_ctx.clone(), edited.clone());
 
-        let vault = Vault::new_machine_default();
-        let site_store = if is_audit {
-            let tmp_path = std::env::temp_dir()
-                .join(format!("rustscp_audit_sites_{}.json", Uuid::new_v4()));
-            SiteStore::load(tmp_path).expect("temp audit site store")
+        let (site_store, sites_error) = SiteStore::load_or_empty(match &audit_dir {
+            Some(dir) => dir.join("audit_sites.json"),
+            None => SiteStore::default_path(),
+        });
+        // The audit has made-up sites and leaves the key of the user alone.
+        let vault = if is_audit {
+            Vault::from_master_password(Uuid::new_v4().to_string())
         } else {
-            SiteStore::load_default().unwrap_or_else(|_| {
-                SiteStore::load(std::env::temp_dir().join("rustscp_sites.json"))
-                    .expect("temp site store")
-            })
+            site_store.initial_vault()
         };
-        let custom_cmd_store = if is_audit {
-            let tmp_path = std::env::temp_dir()
-                .join(format!("rustscp_audit_custom_cmds_{}.json", Uuid::new_v4()));
-            CustomCommandStore::load(tmp_path).expect("temp audit custom command store")
-        } else {
-            CustomCommandStore::load_default().unwrap_or_else(|_| {
-                CustomCommandStore::load(std::env::temp_dir().join("rustscp_custom_cmds.json"))
-                    .expect("temp custom command store")
-            })
-        };
+        let (custom_cmd_store, commands_error) =
+            CustomCommandStore::load_or_empty(match &audit_dir {
+                Some(dir) => dir.join("audit_custom_commands.json"),
+                None => CustomCommandStore::default_path(),
+            });
 
         let init_txt = UiText::for_lang(prefs.lang);
         let first_tab = SessionTab::new(
@@ -480,13 +778,8 @@ impl RustScpApp {
             });
         }
 
-        let mut login_form = LoginFormState::new_open();
-        login_form.show_login_on_startup = prefs.show_login_on_startup;
-        login_form.open = if is_audit {
-            true
-        } else {
-            prefs.show_login_on_startup
-        };
+        let mut login_form = first_login_form(&prefs, &site_store);
+        login_form.open |= is_audit;
 
         let multi_editor = MultiEditorState {
             word_wrap: prefs.editor_word_wrap,
@@ -499,23 +792,30 @@ impl RustScpApp {
             _rt: rt,
             cmd_tx,
             ev_rx,
+            other_windows: OtherWindows::new(
+                &site_store,
+                &custom_cmd_store,
+                sites_error.is_none(),
+                commands_error.is_none(),
+            ),
             site_store,
             custom_cmd_store,
             vault,
+            site_dialogs: SiteDialogs::default(),
+            prefs_file,
             applied_theme: prefs.theme,
             tabs: vec![first_tab],
             active_tab: 0,
-            active_pane: ActivePane::Local,
+            active_pane: match prefs.view_mode {
+                ViewMode::Commander => ActivePane::Local,
+                ViewMode::Explorer => ActivePane::Remote,
+            },
             bottom_tab_queue: true,
             log_level_filter: None,
             commander_split_ratio: 0.5,
             local_tree_width: 190.0,
             remote_tree_width: 190.0,
-            transfer_options: prefs
-                .transfer_options
-                .clone()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default(),
+            transfer_options: stored_transfer_options(&prefs),
             prefs,
             logs: vec![LogEntry {
                 time: Local::now(),
@@ -537,7 +837,15 @@ impl RustScpApp {
             pending_hostkeys: VecDeque::new(),
             pending_auth: VecDeque::new(),
             error_messages: Vec::new(),
+            watch_errors: WatchErrors::default(),
+            edited,
+            failed_edits: Vec::new(),
+            waiting_edits: BTreeMap::new(),
+            endings: Vec::new(),
+            kept_edits: HashSet::new(),
+            quit_confirmed: false,
             raw_keys: RawKeys::default(),
+            keyboard: KeyboardRouter::default(),
             local_geometry: PaneGeometry::default(),
             remote_geometry: PaneGeometry::default(),
             command_line: String::new(),
@@ -547,7 +855,8 @@ impl RustScpApp {
             prefs_snapshot: None,
             copy_confirm: CopyConfirmState::default(),
             pending_transfer: None,
-            fg_pending_queue: VecDeque::new(),
+            fg_runs: Vec::new(),
+            reports: Vec::new(),
             overwrite_prompt: OverwritePromptState::default(),
             fg_progress: ForegroundProgressState::default(),
             kutd_dialog: KeepUpToDateDialogState::default(),
@@ -561,18 +870,20 @@ impl RustScpApp {
             multi_editor,
             props_dialog: PropertiesDialogState::default(),
             console_dialog: ConsoleDialogState::default(),
+            command_runs: Vec::new(),
+            remote_work: Vec::new(),
             transfer_opts_dialog: TransferOptionsDialogState::default(),
             select_mask_dialog: SelectMaskDialogState::default(),
             custom_cmds_dialog: CustomCommandsDialogState::default(),
             custom_cmd_prompt: CustomCmdPromptState::default(),
             custom_cmd_prompt_tab_id: None,
+            custom_cmd_prompt_server: None,
             custom_cmd_prompt_show_results: true,
             custom_cmd_prompt_remote: true,
             server_info_dialog: ServerInfoDialogState::default(),
             cleanup_dialog: CleanupDialogState::default(),
             input_dialog: PromptInputDialog::default(),
             about_open: false,
-            close_confirm_open: false,
             force_close_confirmed: false,
             audit: audit_dir.map(|dir| AuditRunner {
                 dir,
@@ -582,55 +893,58 @@ impl RustScpApp {
                 configured_step: None,
             }),
             audit_context_menu_showcase: false,
+            audit_edits: Vec::new(),
         };
 
+        let knows_sites = sites_error.is_none();
+        for (what, error) in [
+            (init_txt.err_sites_unreadable, sites_error),
+            (init_txt.err_commands_unreadable, commands_error),
+        ] {
+            if let Some(error) = error {
+                app.tell_unreadable_file(what, &error);
+            }
+        }
         if is_audit {
             app.seed_audit_demo_data();
         } else {
             app.send_configure_logging();
-            if let Some(site_name) = auto_site {
-                if let Some(entry) = app.site_store.find_by_name(&site_name).cloned() {
-                    match entry.to_session_config(&app.vault) {
-                        Ok(cfg) => {
-                            app.login_form.load_site(&entry, &app.vault);
-                            app.login_form.open = false;
-                            if let Some(tab) = app.tabs.first_mut() {
-                                let tab_id = tab.id;
-                                tab.site_id = Some(entry.id);
-                                tab.color_hex = cfg.color_hex.clone();
-                                tab.config = Some(cfg.clone());
-                                tab.last_config = Some(cfg.clone());
-                                if let Some(local_init) = &cfg.initial_local_dir {
-                                    let _ = app.cmd_tx.send(UiCommand::ListLocal {
-                                        tab_id,
-                                        path: local_init.clone(),
-                                    });
-                                }
-                                let _ = app.cmd_tx.send(UiCommand::Connect {
-                                    tab_id,
-                                    config: cfg,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            app.logs.push(LogEntry {
-                                time: Local::now(),
-                                level: LogLevel::Warn,
-                                message: format!("Failed to load site '{site_name}': {e}"),
-                            });
-                        }
-                    }
-                } else {
-                    app.logs.push(LogEntry {
-                        time: Local::now(),
-                        level: LogLevel::Warn,
-                        message: format!("Requested site '{site_name}' not found."),
-                    });
-                }
+            if let Some(site_name) = auto_site.filter(|_| knows_sites) {
+                app.open_requested_site(&site_name);
             }
         }
 
         app
+    }
+
+    /// Logs in to the site of `--site`, which desktop shortcuts have.
+    fn open_requested_site(&mut self, name: &str) {
+        let Some(entry) = self.site_store.find_by_name(name).cloned() else {
+            let txt = UiText::for_lang(self.prefs.lang);
+            let message = format!("{} {name}", txt.err_site_not_found);
+            self.push_log(LogLevel::Warn, message.clone());
+            self.login_form.open = true;
+            self.login_form.set_status_err(message);
+            return;
+        };
+        let is_named_so = |site: &&SiteEntry| site.name.to_lowercase() == name.trim().to_lowercase();
+        let same: Vec<_> = self.site_store.list().iter().filter(is_named_so).collect();
+        if same.len() > 1 {
+            // Shortcuts of older versions do not have the folder.
+            let names: Vec<_> = same.iter().map(|site| site.full_name()).collect();
+            let message = format!(
+                "More than one site is named '{name}': {}. Opening '{}'.",
+                names.join(", "),
+                entry.full_name()
+            );
+            self.push_log(LogLevel::Warn, message);
+        }
+        self.login_form.load_site(&entry, &self.vault);
+        self.login_form.open = false;
+        match entry.to_session_config(&self.vault) {
+            Ok(cfg) => self.open_session(Some(entry.id), cfg, None),
+            Err(_) => self.run_login_task(LoginTask::Connect),
+        }
     }
 
     fn seed_audit_demo_data(&mut self) {
@@ -694,15 +1008,15 @@ impl RustScpApp {
         ];
         let prod_site_id = prod_web_site.id;
 
-        self.site_store.upsert_importing(prod_web_site.clone());
-        if let Ok(e) = SiteEntry::from_config(&prod_s3_cfg, "Production", &self.vault) {
-            self.site_store.upsert_importing(e);
-        }
-        if let Ok(e) = SiteEntry::from_config(&staging_api_cfg, "Staging", &self.vault) {
-            self.site_store.upsert_importing(e);
-        }
-        if let Ok(e) = SiteEntry::from_config(&staging_ftp_cfg, "Staging", &self.vault) {
-            self.site_store.upsert_importing(e);
+        let _ = self.site_store.upsert(prod_web_site.clone());
+        for (cfg, folder) in [
+            (&prod_s3_cfg, "Production"),
+            (&staging_api_cfg, "Staging"),
+            (&staging_ftp_cfg, "Staging"),
+        ] {
+            if let Ok(entry) = SiteEntry::from_config(cfg, folder, &self.vault) {
+                let _ = self.site_store.upsert(entry);
+            }
         }
 
         // Preload Login form with the primary production site
@@ -981,56 +1295,7 @@ impl RustScpApp {
         }
 
         // Realistic 3 Transfer Queue items
-        tab.queue_items = vec![
-            QueueItemSnapshot {
-                id: Uuid::new_v4(),
-                label: "release-v2.4.tar.gz".into(),
-                direction: "Upload".into(),
-                source: r"C:\Projects\rustscp-web\release-v2.4.tar.gz".into(),
-                destination: "/var/www/production/releases/release-v2.4.tar.gz".into(),
-                bytes_transferred: 19_327_352,
-                total_bytes: 30_198_988,
-                speed_bps: 13_002_342, // ~12.4 MB/s
-                eta_secs: Some(1),
-                status: TransferStatus::Running,
-                error: None,
-                priority: 0,
-                paused: false,
-                speed_limit_bps: None,
-            },
-            QueueItemSnapshot {
-                id: Uuid::new_v4(),
-                label: "backup-2026.tar.gz".into(),
-                direction: "Download".into(),
-                source: "/var/www/production/backup-2026.tar.gz".into(),
-                destination: r"C:\Backups\backup-2026.tar.gz".into(),
-                bytes_transferred: 0,
-                total_bytes: 154_618_822,
-                speed_bps: 0,
-                eta_secs: None,
-                status: TransferStatus::Pending,
-                error: None,
-                priority: 0,
-                paused: false,
-                speed_limit_bps: None,
-            },
-            QueueItemSnapshot {
-                id: Uuid::new_v4(),
-                label: "server.rs".into(),
-                direction: "Upload".into(),
-                source: r"C:\Projects\rustscp-web\server.rs".into(),
-                destination: "/var/www/production/server.rs".into(),
-                bytes_transferred: 48_920,
-                total_bytes: 48_920,
-                speed_bps: 8_420_000,
-                eta_secs: Some(0),
-                status: TransferStatus::Completed,
-                error: None,
-                priority: 0,
-                paused: false,
-                speed_limit_bps: None,
-            },
-        ];
+        tab.queue_items = demo_queue_items();
 
         // Add a second tab so the Session Tab Bar looks realistic
         let mut second_tab = SessionTab::new("staging-api-02".into(), "SFTP".into());
@@ -1077,7 +1342,7 @@ impl RustScpApp {
         ];
 
         // Sample Sync Checklist items
-        self.sync_dialog.checklist = vec![
+        let checklist = vec![
             SyncChecklistItem {
                 relative_path: "server.rs".into(),
                 is_dir: false,
@@ -1119,6 +1384,18 @@ impl RustScpApp {
                 selected: false,
             },
         ];
+        let tab = &self.tabs[0];
+        self.sync_dialog.owner_tab_id = Some(tab.id);
+        self.sync_dialog.checklist = Some(SyncChecklist::new(
+            SyncScope {
+                tab_id: tab.id,
+                local_root: tab.local_dir.clone(),
+                remote_root: tab.remote_dir.clone(),
+                options: self.sync_dialog.options(&self.transfer_options),
+            },
+            ServerIdentity::new(&tab.config.clone().unwrap_or_default(), None),
+            checklist,
+        ));
         self.sync_dialog.status = Some("Found 4 differences between local and remote.".into());
 
         // Sample Find Files results
@@ -1182,12 +1459,15 @@ impl RustScpApp {
         self.bookmarks_dialog.open = false;
         self.genurl_dialog.open = false;
         self.prefs_dialog.open = false;
+        self.site_dialogs = SiteDialogs::default();
         self.multi_editor.open = false;
         self.fg_progress.open = false;
         self.kutd_dialog.open = false;
+        self.fg_progress.progress = None;
         self.overwrite_prompt.queue.clear();
-        self.close_confirm_open = false;
         self.console_dialog.open = false;
+        self.command_runs.clear();
+        self.remote_work.clear();
         self.transfer_opts_dialog.open = false;
         self.select_mask_dialog.open = false;
         self.custom_cmds_dialog.open = false;
@@ -1197,9 +1477,17 @@ impl RustScpApp {
         self.input_dialog.open = false;
         self.about_open = false;
         self.audit_context_menu_showcase = false;
+        self.failed_edits.clear();
+        self.endings.clear();
+        self.reports.clear();
+        self.audit_edits.clear();
         self.active_tab = 0;
         if let Some(tab) = self.tabs.first_mut() {
             tab.connected = true;
+            tab.console = TabConsole::default();
+            for item in &mut tab.queue_items {
+                item.reconnecting = None;
+            }
         }
         self.bottom_tab_queue = true;
         self.prefs.show_queue_panel = true;
@@ -1241,6 +1529,18 @@ impl RustScpApp {
                 self.prefs.lang = Lang::En;
                 self.prefs.view_mode = ViewMode::Commander;
                 self.active_pane = ActivePane::Local;
+                self.pending_transfer = Some(PendingTransfer {
+                    tab_id: self.tabs.first().map_or_else(Uuid::nil, |t| t.id),
+                    server: None,
+                    is_upload: true,
+                    is_move: false,
+                    items: Vec::new(),
+                    options: TransferOptions {
+                        speed_limit_bps: Some(500 * 1024),
+                        mask: FileMask::parse("*.rs; *.toml | target/"),
+                        ..Default::default()
+                    },
+                });
                 self.copy_confirm = CopyConfirmState {
                     open: true,
                     is_upload: true,
@@ -1249,6 +1549,8 @@ impl RustScpApp {
                     target: "/var/www/production/*.*".into(),
                     background: true,
                     open_transfer_settings: false,
+                    save_settings: false,
+                    just_opened: false,
                 };
             }
             5 => {
@@ -1296,6 +1598,7 @@ impl RustScpApp {
                 self.delete_confirm = DeleteConfirmState {
                     open: true,
                     is_remote: true,
+                    use_trash: false,
                     item_names: vec![
                         "/home/gateway/core.104509".into(),
                         "/home/gateway/core.104531".into(),
@@ -1322,7 +1625,7 @@ impl RustScpApp {
                 self.prefs.view_mode = ViewMode::Commander;
                 self.bookmarks_dialog.open = true;
                 self.bookmarks_dialog.manual_path = "/var/www/production".into();
-                self.bookmarks_dialog.selected_idx = Some(0);
+                self.bookmarks_dialog.selected = Some("/var/www/production".into());
                 self.genurl_dialog.open_with(
                     "sftp://deploy@prod-eu-01.example.com:22/var/www/production/".into(),
                     "open sftp://deploy@prod-eu-01.example.com:22/\ncd /var/www/production\nput -resume release-v2.4.tar.gz\nexit".into(),
@@ -1333,15 +1636,7 @@ impl RustScpApp {
                 self.prefs.theme = UiTheme::WinScpLight;
                 self.prefs.lang = Lang::En;
                 self.prefs.view_mode = ViewMode::Commander;
-                self.console_dialog.open = true;
-                self.console_dialog.command_input.clear();
-                self.console_dialog.history = vec![
-                    "$ uname -a".into(),
-                    "Linux prod-eu-01 6.8.0-49-generic #49-Ubuntu SMP x86_64 GNU/Linux".into(),
-                    "$ systemctl is-active nginx".into(),
-                    "active".into(),
-                    "[stderr] warning: nginx worker_rlimit_nofile is below recommended threshold".into(),
-                ];
+                self.show_audit_commands(false);
                 let orig_code = concat!(
                     "use std::net::SocketAddr;\n",
                     "use tokio::net::TcpListener;\n",
@@ -1359,14 +1654,22 @@ impl RustScpApp {
                 );
                 let first_tab_id = self.tabs.first().map(|t| t.id).unwrap_or_else(Uuid::nil);
                 self.multi_editor.docs.clear();
-                self.multi_editor.open_or_focus_doc(
-                    first_tab_id,
-                    "/var/www/production/server.rs".into(),
-                    false,
-                    orig_code.into(),
-                    EditorEncoding::Utf8,
-                    false,
-                );
+                self.multi_editor.open_or_focus_doc(EditorFile {
+                    tab_id: first_tab_id,
+                    reload: None,
+                    origin: DocOrigin::Remote(ServerIdentity {
+                        protocol: Protocol::Sftp,
+                        host: "prod-eu-01.example.com".into(),
+                        port: 22,
+                        username: "deploy".into(),
+                        scope: String::new(),
+                    }),
+                    path: "/var/www/production/server.rs".into(),
+                    content: orig_code.into(),
+                    encoding: EditorEncoding::Utf8,
+                    use_crlf: false,
+                    truncated: false,
+                });
                 if let Some(doc) = self.multi_editor.docs.first_mut() {
                     doc.content = orig_code.replace("8080", "8443");
                     doc.dirty = true;
@@ -1377,7 +1680,9 @@ impl RustScpApp {
                 self.prefs.theme = UiTheme::WinScpLight;
                 self.prefs.lang = Lang::En;
                 self.prefs.view_mode = ViewMode::Commander;
-                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                // See below.
+                std::mem::forget(rx);
                 self.pending_hostkeys.push_back(HostKeyPrompt {
                     info: rscp_core::HostKeyInfo {
                         host: "prod-eu-01.example.com".into(),
@@ -1408,6 +1713,7 @@ impl RustScpApp {
                     open: true,
                     just_opened: false,
                     tab_id: first_tab_id,
+                    server: None,
                     title: txt.act_new_directory.to_string(),
                     label: format!("{}:", txt.act_new_directory),
                     value: "release-v2.5".into(),
@@ -1447,7 +1753,9 @@ impl RustScpApp {
                 // 17_changed_hostkey_and_trees.png
                 self.prefs.show_local_tree = true;
                 self.prefs.show_remote_tree_commander = true;
-                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                // See below.
+                std::mem::forget(rx);
                 self.pending_hostkeys.push_back(HostKeyPrompt {
                     info: rscp_core::HostKeyInfo {
                         host: "prod-eu-01.example.com".into(),
@@ -1463,8 +1771,187 @@ impl RustScpApp {
                     responder: tx,
                 });
             }
+            17 => {
+                // 18_edited_file_not_uploaded.png
+                self.audit_edits = self.sample_edits();
+                self.failed_edits = self
+                    .sample_edits()
+                    .into_iter()
+                    .map(|edit| FailedEdit {
+                        server: edit.server,
+                        remote_path: edit.file.remote_path,
+                        local_path: edit.file.local_path,
+                        error: "Permission denied: open for writing".into(),
+                        damaged: edit.file.server_copy_damaged,
+                    })
+                    .collect();
+            }
+            18 => {
+                // 19_changes_not_uploaded.png
+                self.prefs.theme = UiTheme::WindowsDark;
+                self.prefs.lang = Lang::Vi;
+                self.audit_edits = self.sample_edits();
+                self.show_audit_ending(EndAction::Quit, false);
+            }
+            19..=22 => {
+                // 20_master_password.png to 23_export_sites.png
+                let vietnamese = step % 2 == 0;
+                self.prefs.theme =
+                    if vietnamese { UiTheme::WindowsDark } else { UiTheme::WinScpLight };
+                self.prefs.lang = if vietnamese { Lang::Vi } else { Lang::En };
+                self.login_form.open = true;
+                self.show_audit_site_dialog(step - 19);
+            }
+            23..=35 => self.show_audit_transfer_dialog(step - 23),
             _ => {}
         }
+    }
+
+    /// 24_unfinished_transfers.png to 36_synchronization_stopped.png
+    fn show_audit_transfer_dialog(&mut self, which: usize) {
+        let vietnamese = which % 2 == 1;
+        self.prefs.theme = if vietnamese { UiTheme::WindowsDark } else { UiTheme::WinScpLight };
+        self.prefs.lang = if vietnamese { Lang::Vi } else { Lang::En };
+        self.multi_editor.docs.clear();
+        let tab_id = self.tabs[0].id;
+        let sample = |document: &str, encoding| EditorFile {
+            tab_id,
+            reload: None,
+            origin: DocOrigin::Local,
+            path: r"C:\Projects\rustscp-web\notes.txt".into(),
+            content: document.into(),
+            encoding,
+            use_crlf: false,
+            truncated: false,
+        };
+        match which {
+            0 => {
+                self.show_audit_remote_work();
+                self.show_audit_ending(EndAction::Disconnect(tab_id), false);
+            }
+            1 => {
+                self.show_audit_remote_work();
+                self.multi_editor.open_or_focus_doc(sample("old", EditorEncoding::Utf8));
+                self.multi_editor.docs[0].content = "new".into();
+                self.multi_editor.docs[0].dirty = true;
+                self.multi_editor.open = false;
+                self.show_audit_ending(EndAction::Quit, false);
+            }
+            2 => {
+                self.audit_edits = self.sample_edits();
+                self.show_audit_ending(EndAction::CloseTabs(vec![tab_id]), true);
+            }
+            3 => self.show_audit_upload_wait(EndAction::Quit),
+            4 => self.show_audit_report(),
+            5 => {
+                let reason = "Connection lost: the server has not responded for 15 seconds";
+                let item = &mut self.tabs[0].queue_items[0];
+                item.reconnecting = Some(reason.into());
+                self.fg_progress = ForegroundProgressState {
+                    open: true,
+                    tab_id: Some(tab_id),
+                    item_id: Some(item.id),
+                    started_at: Some(Instant::now()),
+                    position: 3,
+                    count: 50,
+                    run_bytes: 1_284_505_600,
+                    progress: Some(rscp_core::TransferProgress {
+                        item_id: item.id,
+                        direction: TransferDirection::Upload,
+                        source: item.source.clone(),
+                        destination: item.destination.clone(),
+                        bytes_transferred: item.bytes_transferred,
+                        total_bytes: item.total_bytes,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        status: TransferStatus::Running,
+                        error: None,
+                        reconnecting: Some(reason.into()),
+                    }),
+                    ..Default::default()
+                };
+            }
+            6 => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                // A closed channel would take the question away.
+                std::mem::forget(rx);
+                self.overwrite_prompt.queue.push_back(crate::messages::OverwritePromptRequest {
+                    tab_id,
+                    kind: crate::messages::OverwritePromptKind::Transfer,
+                    query: rscp_core::OverwriteQuery {
+                        direction: TransferDirection::Upload,
+                        source_path: r"C:\Projects\rustscp-web\server.rs".into(),
+                        dest_path: "/backup-bucket/server.rs".into(),
+                        source_size: 48_920,
+                        dest_size: 0,
+                        source_mtime: Some(SystemTime::now()),
+                        dest_mtime: None,
+                        dest_unknown: true,
+                    },
+                    responder: tx,
+                });
+            }
+            7 => {
+                let text = "caf\u{e9}\n";
+                self.multi_editor.open_or_focus_doc(sample(text, EditorEncoding::Windows1252));
+                self.multi_editor.docs[0].content += "Tiếng Việt\n";
+                let refused = self.multi_editor.save_active();
+                debug_assert!(refused.is_none());
+            }
+            9 | 10 => self.show_audit_synchronization(which == 10),
+            11 => self.show_audit_commands(true),
+            12 => self.show_audit_stopped_synchronization(),
+            _ => {
+                self.prefs_dialog.open = true;
+                self.prefs_dialog.page = PrefsPage::SecurityStorage;
+                self.show_audit_unprotected_copies();
+            }
+        }
+    }
+
+    fn show_audit_synchronization(&mut self, is_comparison: bool) {
+        let progress = if is_comparison {
+            let dir = "/var/www/production/releases/v2.4/assets".into();
+            SyncProgress {
+                dir: Some(ScannedDir::Remote(dir)),
+                ..Default::default()
+            }
+        } else {
+            SyncProgress {
+                item: Some(SyncItemStart {
+                    number: 2,
+                    total: 3,
+                    kind: SyncActionKind::UploadUpdate,
+                    is_dir: false,
+                    path: r"C:\Projects\rustscp-web\server.rs".into(),
+                }),
+                bytes: Some((31_744, 48_920)),
+                ..Default::default()
+            }
+        };
+        self.sync_dialog.open = true;
+        let txt = UiText::for_lang(self.prefs.lang);
+        self.sync_dialog.show_audit_work(is_comparison, progress, txt);
+    }
+
+    fn sample_edits(&self) -> Vec<PendingEdit> {
+        let config = self.tabs[0].config.clone().unwrap_or_default();
+        let dir = r"C:\Users\deploy\AppData\Local\Temp\rustscp-edit-Xy12Zq\5f0c7d1e-93ab-4c62-8d57-0a1b2c3d4e5f";
+        [
+            ("nginx.conf", EditedFileState::Failed("Permission denied".into()), true),
+            ("server.rs", EditedFileState::Uploading, false),
+        ]
+        .map(|(name, state, server_copy_damaged)| PendingEdit {
+            server: ServerIdentity::new(&config, None),
+            connected: true,
+            file: EditedFile {
+                local_path: Path::new(dir).join(name),
+                remote_path: format!("/var/www/production/{name}"),
+                state,
+                server_copy_damaged,
+            },
+        })
+        .into()
     }
 
     fn process_audit_pre_frame(&mut self, ctx: &egui::Context) -> bool {
@@ -1523,6 +2010,11 @@ impl RustScpApp {
         }
         if !audit.waiting_screenshot {
             audit.frames_in_step = audit.frames_in_step.saturating_add(1);
+            if audit.frames_in_step == 3 {
+                // It appears together with the window that would be there before.
+                let report = egui::Id::new("winscp_transfer_report");
+                ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, report));
+            }
             if audit.frames_in_step >= 10 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 audit.waiting_screenshot = true;
@@ -1533,13 +2025,13 @@ impl RustScpApp {
 
     fn persist_transfer_options(&mut self) {
         self.prefs.transfer_options = serde_json::to_value(&self.transfer_options).ok();
-        self.persist_prefs();
-    }
-
-    fn persist_prefs(&self) {
-        if self.audit.is_none() {
-            save_preferences(&self.prefs);
+        if let Some(before) = &mut self.prefs_snapshot {
+            // Decided in another dialog, so Cancel in the Preferences does not take it back.
+            before.prefs.transfer_options.clone_from(&self.prefs.transfer_options);
+            before.transfer_options.clone_from(&self.transfer_options);
+            before.transfer_options_before = None;
         }
+        self.persist_prefs();
     }
 
     fn send_configure_logging(&self) {
@@ -1553,9 +2045,9 @@ impl RustScpApp {
     }
 
     fn sync_prefs_runtime(&mut self) {
-        rscp_core::ReconnectingFileSystem::set_default_max_retries(
-            self.prefs.reconnect_max_retries,
-        );
+        if self.audit.is_none() {
+            set_reconnect_defaults(&self.prefs);
+        }
         let max_c = self.prefs.max_concurrent_transfers.max(1);
         for tab in &self.tabs {
             let _ = self.cmd_tx.send(UiCommand::QueueSetMaxConcurrent {
@@ -1571,7 +2063,11 @@ impl RustScpApp {
     }
 
     fn effective_transfer_options(&self) -> TransferOptions {
-        let mut opts = self.transfer_options.clone();
+        self.confirmed_options(self.transfer_options.clone())
+    }
+
+    /// Asks before overwriting when the preferences say so.
+    fn confirmed_options(&self, mut opts: TransferOptions) -> TransferOptions {
         if self.prefs.confirm_overwrite && opts.overwrite == OverwritePolicy::Overwrite {
             opts.overwrite = OverwritePolicy::Ask;
         }
@@ -1599,7 +2095,14 @@ impl RustScpApp {
         None
     }
 
-    fn open_external_editor_for_path(&mut self, tab_id: Uuid, path: String, is_local: bool) {
+    /// `server` is the one an open document came from; the panels mean the current session.
+    fn open_external_editor_for_path(
+        &mut self,
+        tab_id: Uuid,
+        path: String,
+        is_local: bool,
+        server: Option<ServerIdentity>,
+    ) {
         let matched_cmd = self.match_external_editor_command(&path);
         if is_local {
             if let Err(e) = open_with_configured_editor(Path::new(&path), matched_cmd.as_deref()) {
@@ -1609,26 +2112,29 @@ impl RustScpApp {
                     message: format!("Failed to open external editor for {path}: {e}"),
                 });
             }
-        } else if self.tab_by_id(tab_id).is_some_and(|t| t.connected) {
+        } else if server.is_some() || self.tab_by_id(tab_id).is_some_and(|t| t.connected) {
             let _ = self.cmd_tx.send(UiCommand::OpenExternalEditorCustom {
                 tab_id,
                 remote_path: path,
                 editor_cmd: matched_cmd,
+                server: server.or_else(|| self.server_of(tab_id)),
             });
         }
     }
 
     fn disconnect_tab_by_id(&mut self, tab_id: Uuid) {
+        self.begin_ending(EndAction::Disconnect(tab_id));
+    }
+
+    fn disconnect_tab_now(&mut self, tab_id: Uuid) {
+        self.give_up_foreground(tab_id);
         if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
             self.remember_directories(idx);
         }
-        let txt = UiText::for_lang(self.prefs.lang);
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.connected = false;
-            tab.connected_at = None;
-            tab.security_info = None;
+        self.show_as_disconnected(tab_id);
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.connecting = false;
             tab.keep_up_to_date = false;
-            tab.protocol_label = txt.status_disconnected.into();
         }
         if self.kutd_dialog.owner_tab_id == Some(tab_id) {
             self.kutd_dialog.active = false;
@@ -1636,24 +2142,188 @@ impl RustScpApp {
         let _ = self.cmd_tx.send(UiCommand::Disconnect { tab_id });
     }
 
+    /// The session of the tab is being closed, also when another one is going to be opened.
+    fn show_as_disconnected(&mut self, tab_id: Uuid) {
+        let txt = UiText::for_lang(self.prefs.lang);
+        if let Some(tab) = self.tab_by_id_mut(tab_id).filter(|tab| tab.connected) {
+            tab.connected = false;
+            tab.connected_at = None;
+            tab.security_info = None;
+            tab.protocol_label = txt.status_disconnected.into();
+        }
+    }
+
     fn reconnect_tab(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
+        let Some(tab) = self.tabs.get(idx) else {
             return;
         };
-        let Some(mut cfg) = tab.last_config.clone().or_else(|| tab.config.clone()) else {
+        let tab_id = tab.id;
+        if tab.connected {
+            self.begin_ending(EndAction::Reconnect(tab_id));
+        } else {
+            self.reconnect_tab_now(tab_id);
+        }
+    }
+
+    fn reconnect_tab_now(&mut self, tab_id: Uuid) {
+        self.give_up_foreground(tab_id);
+        let config = self.tab_by_id(tab_id).and_then(|tab| self.reconnect_config(tab)).cloned();
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
-        if !tab.remote_dir.is_empty() && tab.remote_dir != "/" {
+        let Some(mut cfg) = config else {
+            self.edited.release_uploads(Some(&[tab_id]));
+            return;
+        };
+        // The directory of another server means nothing there.
+        let is_same_server = tab.server.as_ref().is_none_or(|server| server.is_of(&cfg));
+        if is_same_server && !tab.remote_dir.is_empty() && tab.remote_dir != "/" {
             cfg.initial_remote_dir = Some(tab.remote_dir.clone());
         }
         cfg.initial_local_dir = Some(tab.local_dir.clone());
-        let tab_id = tab.id;
         tab.config = Some(cfg.clone());
         tab.last_config = Some(cfg.clone());
-        let _ = self.cmd_tx.send(UiCommand::Connect {
-            tab_id,
-            config: cfg,
-        });
+        self.show_as_disconnected(tab_id);
+        self.connect_tab(tab_id, cfg);
+    }
+
+    /// Where Reconnect goes: to the server of the last session. But when only other servers are
+    /// waited for in a tab that is not connected, it goes to one of these, or nowhere if it is not
+    /// known how to connect there.
+    fn reconnect_config<'a>(&self, tab: &'a SessionTab) -> Option<&'a SessionConfig> {
+        let last = tab.last_config.as_ref().or(tab.config.as_ref())?;
+        if tab.connected {
+            return Some(last);
+        }
+        let waiting = self.servers_waited_for(tab.id);
+        let is_waited_for = |config: &&SessionConfig| waiting.iter().any(|s| s.is_of(config));
+        if waiting.is_empty() || is_waited_for(&last) {
+            return Some(last);
+        }
+        tab.known_configs.iter().rev().find(is_waited_for)
+    }
+
+    fn connect_tab(&mut self, tab_id: Uuid, config: SessionConfig) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.connecting = true;
+        }
+        let _ = self.cmd_tx.send(UiCommand::Connect { tab_id, config });
+    }
+
+    /// Opens a session in a tab that is free for it, otherwise in a new one. As in the original, a
+    /// session that is open or just being opened is never replaced; only Reconnect does that.
+    fn open_session(&mut self, site_id: Option<Uuid>, config: SessionConfig, title: Option<String>) {
+        let (tab_id, new_dir) = match self.free_tab_for(&config) {
+            Some(idx) => {
+                self.active_tab = idx;
+                (self.tabs[idx].id, None)
+            }
+            None => {
+                let txt = UiText::for_lang(self.prefs.lang);
+                let title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| {
+                    if config.name.is_empty() {
+                        format!("{}@{}", config.username, config.host)
+                    } else {
+                        config.name.clone()
+                    }
+                });
+                let tab = SessionTab::new(title, txt.status_disconnected.into());
+                let new = (tab.id, Some(tab.local_dir.clone()));
+                self.tabs.push(tab);
+                self.active_tab = self.tabs.len() - 1;
+                new
+            }
+        };
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.site_id = site_id;
+            tab.color_hex = config.color_hex.clone();
+            tab.config = Some(config.clone());
+            tab.last_config = Some(config.clone());
+        }
+        // A directory of a site can have variables. The settings keep them.
+        let local_dir = config.initial_local_dir.as_deref().map(expand_local_path);
+        if let Some(path) = local_dir.or(new_dir) {
+            let _ = self.cmd_tx.send(UiCommand::ListLocal { tab_id, path });
+        }
+        self.connect_tab(tab_id, config);
+    }
+
+    /// The tab where something waits for this server, as it goes on with the new session, otherwise
+    /// the active one if it is free.
+    fn free_tab_for(&self, config: &SessionConfig) -> Option<usize> {
+        let is_free = |idx: &usize| self.is_free_for(&self.tabs[*idx], config);
+        let is_waiting = |idx: &usize| {
+            let servers = self.servers_waited_for(self.tabs[*idx].id);
+            is_free(idx) && servers.iter().any(|server| server.is_of(config))
+        };
+        let active = self.active_tab().and_then(|tab| self.tabs.iter().position(|t| t.id == tab.id));
+        let waiting = active.into_iter().chain(0..self.tabs.len()).find(is_waiting);
+        waiting.or_else(|| active.filter(is_free))
+    }
+
+    /// Whether a session can be opened in the tab without losing anything there.
+    fn is_free_for(&self, tab: &SessionTab, config: &SessionConfig) -> bool {
+        if tab.connected || tab.connecting {
+            return false;
+        }
+        let is_last_server = tab.server.as_ref().is_some_and(|server| server.is_of(config));
+        if !is_last_server && self.is_stopping_work(tab) {
+            return false;
+        }
+        // Nothing goes to another server than its own. There can be work for two of them, e.g. when
+        // another user name was typed during login. Then the tab is free for both, as otherwise none
+        // of it could ever be finished.
+        let waiting = self.servers_waited_for(tab.id);
+        waiting.is_empty() || waiting.iter().any(|server| server.is_of(config))
+    }
+
+    /// Whether something that belongs to the last session of the tab has not ended yet.
+    fn is_stopping_work(&self, tab: &SessionTab) -> bool {
+        tab.queue_items.iter().any(|item| crate::backend::is_unfinished(item.status))
+            || self.fg_runs.iter().any(|run| run.tab_id == tab.id)
+            || self.sync_dialog.is_executing(tab.id)
+            || self.command_runs.iter().any(|run| run.tab_id == tab.id && run.is_remote)
+            || self.is_working_on_server(tab.id)
+    }
+
+    /// Servers that the tab has to be connected to again: remote files are open in an editor, and
+    /// can be changed at any time, or something can be tried again there.
+    fn servers_waited_for(&self, tab_id: Uuid) -> Vec<ServerIdentity> {
+        let documents = self.multi_editor.servers_of(tab_id);
+        let mut servers: Vec<_> =
+            documents.chain(self.servers_of_reports(tab_id)).cloned().collect();
+        servers.extend(self.edited.servers_of(tab_id));
+        servers
+    }
+
+    fn server_of(&self, tab_id: Uuid) -> Option<ServerIdentity> {
+        self.tab_by_id(tab_id).and_then(|tab| tab.server.clone())
+    }
+
+    /// Whether the tab still has a session of the `server` that the user has chosen something on.
+    /// Tells the user if not: then nothing must be done, as the paths mean other files now.
+    fn is_still_connected_to(&mut self, tab_id: Uuid, server: Option<&ServerIdentity>) -> bool {
+        let session = self.tab_by_id(tab_id).filter(|t| t.connected).map(|t| t.server.as_ref());
+        let failure = match (session, server) {
+            (None, _) => NoSession::NotConnected,
+            (Some(Some(session)), Some(expected)) if session != expected => {
+                NoSession::OtherServer {
+                    expected: expected.clone(),
+                    session: session.clone(),
+                }
+            }
+            _ => return true,
+        };
+        self.report_refusal(&failure);
+        false
+    }
+
+    fn report_refusal(&mut self, failure: &NoSession) {
+        let message = no_session_text(failure, UiText::for_lang(self.prefs.lang));
+        // One action of the user can be many commands.
+        if self.error_messages.last() != Some(&message) {
+            self.log_error(message);
+        }
     }
 
     fn open_keep_up_to_date_dialog(&mut self) {
@@ -1666,9 +2336,16 @@ impl RustScpApp {
         let active = tab.keep_up_to_date;
         if self.kutd_dialog.owner_tab_id != Some(tab_id) {
             self.kutd_dialog.logs.clear();
+            self.kutd_dialog.time_offset_input = "0".into();
         }
         self.kutd_dialog.owner_tab_id = Some(tab_id);
         if !active {
+            // The files got their times with it, so without it they would differ.
+            let sync = &self.sync_dialog;
+            let offset = sync.time_offset_input.trim();
+            if sync.owner_tab_id == Some(tab_id) && offset.parse().is_ok_and(|secs: i64| secs != 0) {
+                self.kutd_dialog.time_offset_input = offset.to_string();
+            }
             self.kutd_dialog.local_dir = local_str;
             self.kutd_dialog.remote_dir = remote_str;
         }
@@ -1676,89 +2353,67 @@ impl RustScpApp {
         self.kutd_dialog.open = true;
     }
 
-    fn dispatch_next_foreground_item(&mut self) {
-        let Some(next) = self.fg_pending_queue.pop_front() else {
+    fn start_foreground_transfer(&mut self, pending: PendingTransfer, target_dir: &str) {
+        if !self.is_still_connected_to(pending.tab_id, pending.server.as_ref()) {
             return;
-        };
-        let item_id = Uuid::new_v4();
-        let speed_kb = next
-            .options
-            .speed_limit_bps
-            .map(|b| b / 1024)
-            .unwrap_or(0);
-        self.fg_progress = ForegroundProgressState {
-            open: true,
-            tab_id: Some(next.tab_id),
-            item_id: Some(item_id),
-            progress: None,
-            speed_limit_kb: speed_kb,
-            once_finished: self.prefs.queue_once_empty,
-            started_at: Some(Instant::now()),
-            error: None,
-            finished: false,
-        };
-        let _ = self.cmd_tx.send(UiCommand::ForegroundTransfer {
-            tab_id: next.tab_id,
-            item_id,
-            direction: next.direction,
-            source: next.source,
-            destination: next.destination,
-            is_dir: next.is_dir,
-            delete_source: next.delete_source,
-            options: next.options,
-        });
+        }
+        if let Some(items) = self.transfer_items(pending, target_dir) {
+            self.start_foreground_items(items);
+        }
     }
 
-    fn start_foreground_transfer(&mut self, pending: PendingTransfer, target_dir: &str) {
-        let Some(tab) = self.tab_by_id(pending.tab_id) else {
-            return;
-        };
-        if !tab.connected {
-            return;
-        }
-        let remote_dir = tab.remote_dir.clone();
-        let local_dir = tab.local_dir.clone();
-        let tab_id = tab.id;
-        let opts = self.effective_transfer_options();
-        let single_file = pending.items.len() == 1 && !pending.items[0].2;
-
-        self.fg_pending_queue.clear();
-        for (src_full, name, is_dir) in pending.items {
-            if pending.is_upload {
-                let dest = resolve_transfer_destination_remote(
+    /// What one action of the user transfers, with the settings of that action. The answer "all" to
+    /// a question about overwriting holds for these items only.
+    fn transfer_items(
+        &self,
+        pending: PendingTransfer,
+        target_dir: &str,
+    ) -> Option<Vec<PendingForegroundItem>> {
+        let tab = self.tab_by_id(pending.tab_id).filter(|t| t.connected)?;
+        let options = self.confirmed_options(pending.options);
+        let batch = TransferBatch::new();
+        let single_file = pending.items.len() == 1 && !pending.items[0].is_dir;
+        let items = pending.items.into_iter().map(|item| {
+            let TransferSource {
+                path: source,
+                name,
+                is_dir,
+                is_link,
+            } = item;
+            let (direction, destination) = if pending.is_upload {
+                let remote = resolve_transfer_destination_remote(
                     target_dir,
-                    &remote_dir,
+                    &tab.remote_dir,
                     &name,
                     single_file,
                 );
-                self.fg_pending_queue.push_back(PendingForegroundItem {
-                    tab_id,
-                    direction: TransferDirection::Upload,
-                    source: src_full,
-                    destination: dest,
-                    is_dir,
-                    delete_source: pending.is_move,
-                    options: opts.clone(),
-                });
+                (TransferDirection::Upload, remote)
             } else {
-                let dest = resolve_transfer_destination_local(
+                let local = resolve_transfer_destination_local(
                     target_dir,
-                    &local_dir,
+                    &tab.local_dir,
                     &name,
                     single_file,
                 );
-                self.fg_pending_queue.push_back(PendingForegroundItem {
-                    tab_id,
-                    direction: TransferDirection::Download,
-                    source: src_full,
-                    destination: dest.to_string_lossy().into_owned(),
-                    is_dir,
-                    delete_source: pending.is_move,
-                    options: opts.clone(),
-                });
+                (TransferDirection::Download, local.to_string_lossy().into_owned())
+            };
+            PendingForegroundItem {
+                id: Uuid::new_v4(),
+                tab_id: tab.id,
+                server: pending.server.clone(),
+                direction,
+                source,
+                destination,
+                is_dir,
+                is_link,
+                delete_source: pending.is_move,
+                options: options.clone(),
+                batch: batch.clone(),
+                rest: Default::default(),
+                is_retry: false,
             }
-        }
-        self.dispatch_next_foreground_item();
+        });
+        Some(items.collect())
     }
 
     fn active_tab(&self) -> Option<&SessionTab> {
@@ -1784,10 +2439,12 @@ impl RustScpApp {
     }
 
     fn drain_events(&mut self) {
+        let show_hidden = self.prefs.show_hidden_files;
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 AppEvent::Connected {
                     tab_id,
+                    server,
                     title,
                     protocol_label,
                     remote_pwd,
@@ -1795,19 +2452,44 @@ impl RustScpApp {
                     username,
                     security_info,
                 } => {
+                    // The user may have given it up in the meantime, and then it is being closed.
+                    if !self.tab_by_id(tab_id).is_some_and(SessionTab::can_disconnect) {
+                        continue;
+                    }
                     let max_c = self.prefs.max_concurrent_transfers.max(1);
+                    if self.sync_dialog.owner_tab_id == Some(tab_id) {
+                        self.sync_dialog.session_opened(&server);
+                    }
+                    self.end_watching_of_previous_session(tab_id, &server);
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if tab.server.as_ref() != Some(&server) {
+                            // Until the first listing comes, nothing may be chosen there.
+                            tab.remote_entries.clear();
+                            tab.remote_selected.clear();
+                            tab.remote_anchor = None;
+                        }
+                        if let Some(config) = tab.last_config.clone().filter(|c| server.is_of(c)) {
+                            tab.known_configs.retain(|known| !server.is_of(known));
+                            tab.known_configs.push(config);
+                        }
+                        tab.disconnects_when_idle = false;
+                        tab.server = Some(server);
                         tab.title = title;
                         tab.protocol_label = protocol_label;
                         tab.host_display = host_display;
                         tab.username = username;
+                        tab.connecting = false;
                         tab.connected = true;
                         tab.was_connected = true;
                         tab.connected_at = Some(Instant::now());
+                        // The queue of the session before was closed with it.
+                        tab.queue_items.clear();
+                        tab.queue_run = QueueRun::default();
+                        tab.queue_paused = false;
                         tab.last_auto_refresh = Instant::now();
                         tab.security_info = security_info;
-                        tab.remote_dir = remote_pwd.clone();
-                        tab.remote_path_input = remote_pwd;
+                        tab.remote_path_input = shown_name(&remote_pwd).into_owned();
+                        tab.remote_dir = remote_pwd;
                         if tab.color_hex.is_none() {
                             tab.color_hex =
                                 tab.last_config.as_ref().and_then(|c| c.color_hex.clone());
@@ -1826,13 +2508,22 @@ impl RustScpApp {
                     }
                 }
                 AppEvent::ConnectFailed { tab_id, error } => {
+                    if !self.tab_by_id(tab_id).is_some_and(SessionTab::can_disconnect) {
+                        continue;
+                    }
                     let txt = UiText::for_lang(self.prefs.lang);
                     let active_tab_id = self.active_tab().map(|t| t.id);
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.connecting = false;
                         tab.connected = false;
                         tab.connected_at = None;
                         tab.security_info = None;
+                        // It has ended with the session before.
+                        tab.keep_up_to_date = false;
                         tab.protocol_label = txt.status_conn_failed.into();
+                    }
+                    if self.kutd_dialog.owner_tab_id == Some(tab_id) {
+                        self.kutd_dialog.active = false;
                     }
                     if active_tab_id == Some(tab_id) {
                         self.login_form.status_msg = Some(error);
@@ -1863,6 +2554,7 @@ impl RustScpApp {
                         } else {
                             None
                         };
+                        let came_from = local_child_towards(&path, &tab.local_dir);
                         tab.local_dir = path.clone();
                         tab.local_path_input = path.to_string_lossy().into_owned();
                         tab.local_entries = entries;
@@ -1878,6 +2570,15 @@ impl RustScpApp {
                                 }
                             }
                         }
+                        let shown = ShownEntries::new(&tab.local_filter, show_hidden);
+                        tab.local_reveal.arrive(
+                            |dir| Path::new(dir) == path,
+                            came_from,
+                            &tab.local_entries,
+                            &mut tab.local_selected,
+                            &mut tab.local_anchor,
+                            |entry| shown.shows(entry),
+                        );
                     }
                 }
                 AppEvent::RemoteListing {
@@ -1905,8 +2606,9 @@ impl RustScpApp {
                         } else {
                             None
                         };
-                        tab.remote_dir = path.clone();
-                        tab.remote_path_input = path;
+                        let came_from = remote_child_towards(&path, &tab.remote_dir);
+                        tab.remote_path_input = shown_name(&path).into_owned();
+                        tab.remote_dir = path;
                         tab.remote_entries = entries;
                         tab.remote_selected.clear();
                         tab.remote_anchor = None;
@@ -1920,6 +2622,16 @@ impl RustScpApp {
                                 }
                             }
                         }
+                        let shown = ShownEntries::new(&tab.remote_filter, show_hidden);
+                        let listed = normalize_remote_path(&tab.remote_dir);
+                        tab.remote_reveal.arrive(
+                            |dir| dir == listed,
+                            came_from,
+                            &tab.remote_entries,
+                            &mut tab.remote_selected,
+                            &mut tab.remote_anchor,
+                            |entry| shown.shows(entry),
+                        );
                     }
                 }
                 AppEvent::RemoteTreeLoaded {
@@ -1931,36 +2643,26 @@ impl RustScpApp {
                         tab.remote_tree.insert(normalize_remote_path(&parent), subdirs);
                     }
                 }
-                AppEvent::FindResults { tab_id, items } => {
-                    if self.find_dialog.owner_tab_id == Some(tab_id) {
+                AppEvent::FindResults {
+                    tab_id,
+                    server,
+                    items,
+                } => {
+                    if self.find_dialog.owner_tab_id == Some(tab_id)
+                        && self.find_dialog.server == server
+                    {
                         self.find_dialog.searching = false;
                         self.find_dialog.results = items;
                         self.find_dialog.selected_idx =
                             (!self.find_dialog.results.is_empty()).then_some(0);
                     }
                 }
-                AppEvent::QueueUpdated { tab_id, items } => {
-                    let mut should_disconnect = false;
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        let had_active = tab.queue_items.iter().any(|i| {
-                            matches!(i.status, TransferStatus::Running | TransferStatus::Pending)
-                        });
-                        tab.queue_items = items;
-                        let has_active = tab.queue_items.iter().any(|i| {
-                            matches!(i.status, TransferStatus::Running | TransferStatus::Pending)
-                        });
-                        if had_active
-                            && !has_active
-                            && tab.connected
-                            && self.prefs.queue_once_empty == QueueOnceEmptyAction::Disconnect
-                        {
-                            should_disconnect = true;
-                        }
-                    }
-                    if should_disconnect {
-                        self.disconnect_tab_by_id(tab_id);
-                    }
-                }
+                AppEvent::QueueUpdated { tab_id, items } => self.queue_updated(tab_id, items),
+                AppEvent::QueueItemEnded {
+                    tab_id,
+                    item_id,
+                    tally,
+                } => self.queue_item_ended(tab_id, item_id, tally),
                 AppEvent::TransferCompleted {
                     tab_id,
                     refresh_local,
@@ -1975,11 +2677,11 @@ impl RustScpApp {
                         }
                     }
                 }
-                AppEvent::ConsoleRunning { tab_id, running } => {
-                    if self.console_dialog.owner_tab_id == Some(tab_id) {
-                        self.console_dialog.running = running;
-                    }
+                AppEvent::CommandBegun { id, index, output } => {
+                    self.command_begun(id, index, output);
                 }
+                AppEvent::CommandEnded { id, index, end } => self.command_ended(id, index, end),
+                AppEvent::CommandsOver { id } => self.commands_over(id),
                 AppEvent::HostKeyRequest(prompt) => {
                     self.pending_hostkeys.push_back(prompt);
                 }
@@ -1991,36 +2693,11 @@ impl RustScpApp {
                 AppEvent::AuthRequest(prompt) => {
                     self.pending_auth.push_back(prompt);
                 }
-                AppEvent::RemoteTextLoaded {
+                AppEvent::RemoteLinkIsFile {
                     tab_id,
-                    remote_path,
-                    content,
-                } => {
-                    let use_crlf = content.contains("\r\n");
-                    self.multi_editor.open_or_focus_doc(
-                        tab_id,
-                        remote_path,
-                        false,
-                        content,
-                        self.prefs.editor_default_encoding,
-                        use_crlf,
-                    );
-                }
-                AppEvent::LocalTextLoaded {
-                    tab_id,
-                    local_path,
-                    content,
-                } => {
-                    let use_crlf = content.contains("\r\n");
-                    self.multi_editor.open_or_focus_doc(
-                        tab_id,
-                        local_path.to_string_lossy().into_owned(),
-                        true,
-                        content,
-                        self.prefs.editor_default_encoding,
-                        use_crlf,
-                    );
-                }
+                    server,
+                    path,
+                } => self.open_remote_link_target(tab_id, &server, path),
                 AppEvent::ChecksumResult {
                     tab_id,
                     path,
@@ -2035,61 +2712,38 @@ impl RustScpApp {
                             Some(format!("{}: {}", alg.as_str().to_uppercase(), digest));
                     }
                 }
-                AppEvent::ConsoleOutput {
-                    tab_id,
-                    command: _,
-                    output,
+                AppEvent::SyncChecklistReady { id, server, found } => {
+                    let txt = UiText::for_lang(self.prefs.lang);
+                    self.sync_dialog.comparison_finished(id, server, found, txt);
+                }
+                AppEvent::SyncFinished {
+                    id,
+                    run,
+                    summary,
+                    undone,
+                    end,
+                    rest,
                 } => {
-                    if self.console_dialog.owner_tab_id == Some(tab_id) {
-                        if !output.stdout.is_empty() {
-                            self.console_dialog.history.push(output.stdout);
-                        }
-                        if !output.stderr.is_empty() {
-                            let missing_term =
-                                output.stderr.contains("TERM environment variable not set");
-                            self.console_dialog
-                                .history
-                                .push(format!("[stderr] {}", output.stderr));
-                            if missing_term {
-                                let txt = UiText::for_lang(self.prefs.lang);
-                                self.console_dialog
-                                    .history
-                                    .push(format!("[hint] {}", txt.console_term_hint));
-                            }
-                        }
-                        if let Some(code) = output.exit_code {
-                            if code != 0 {
-                                self.console_dialog
-                                    .history
-                                    .push(format!("[exit code: {code}]"));
-                            }
-                        }
+                    self.synchronization_ended(id, run, summary, undone, end, rest);
+                }
+                AppEvent::SyncProgress { id, progress } => {
+                    let txt = UiText::for_lang(self.prefs.lang);
+                    self.sync_dialog.progress_changed(id, progress, txt);
+                }
+                AppEvent::SyncFailed { id, failure } => {
+                    let message = sync_failure_text(&failure, UiText::for_lang(self.prefs.lang));
+                    let is_useless =
+                        matches!(failure, SyncFailure::OtherServer { .. } | SyncFailure::Aborted);
+                    if self.sync_dialog.work_failed(id, message.clone()) && is_useless {
+                        self.sync_dialog.checklist = None;
+                    }
+                    if failure == SyncFailure::Stopped {
+                        self.push_log(LogLevel::Info, message);
+                    } else {
+                        self.log_error(message);
                     }
                 }
-                AppEvent::SyncChecklistReady { tab_id, items } => {
-                    if self.sync_dialog.owner_tab_id == Some(tab_id) {
-                        let txt = UiText::for_lang(self.prefs.lang);
-                        self.sync_dialog.status = Some(format!(
-                            "{} {} {}",
-                            txt.sync_found_changes_prefix,
-                            items.len(),
-                            txt.sync_found_changes_suffix
-                        ));
-                        self.sync_dialog.checklist = items;
-                    }
-                }
-                AppEvent::SyncFinished { tab_id, summary } => {
-                    if self.sync_dialog.owner_tab_id == Some(tab_id) {
-                        self.sync_dialog.status = Some(summary);
-                        self.sync_dialog.checklist.clear();
-                    }
-                    self.refresh_tab(tab_id);
-                }
-                AppEvent::SyncFailed { tab_id, error } => {
-                    if self.sync_dialog.owner_tab_id == Some(tab_id) {
-                        self.sync_dialog.status = Some(error);
-                    }
-                }
+                AppEvent::CommandRefused { failure } => self.report_refusal(&failure),
                 AppEvent::KeepUpToDateState { tab_id, active } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.keep_up_to_date = active;
@@ -2179,52 +2833,45 @@ impl RustScpApp {
                 AppEvent::OverwritePrompt(req) => {
                     self.overwrite_prompt.queue.push_back(req);
                 }
-                AppEvent::ForegroundProgress { tab_id, progress } => {
-                    if self.fg_progress.item_id == Some(progress.item_id)
-                        || self.fg_progress.tab_id == Some(tab_id)
-                    {
-                        self.fg_progress.progress = Some(progress);
-                    }
+                AppEvent::ForegroundProgress { item_id, progress } => {
+                    self.foreground_progressed(item_id, progress);
                 }
                 AppEvent::ForegroundDone {
-                    tab_id,
                     item_id,
-                    ok,
-                    error,
-                } => {
-                    if self.fg_progress.item_id == Some(item_id) {
-                        if ok && !self.fg_pending_queue.is_empty() {
-                            self.dispatch_next_foreground_item();
-                        } else {
-                            self.fg_pending_queue.clear();
-                            self.fg_progress.finished = true;
-                            self.fg_progress.error = error;
-                            if ok
-                                && self.fg_progress.once_finished
-                                    == QueueOnceEmptyAction::Disconnect
-                            {
-                                self.disconnect_tab_by_id(tab_id);
-                            }
-                        }
-                    }
-                }
-                AppEvent::EditorFileLoaded {
+                    tally,
+                    end,
+                } => self.foreground_ended(item_id, tally, end),
+                AppEvent::ExternalEdit {
                     tab_id,
-                    path,
-                    is_local,
-                    content,
-                    detected_encoding,
-                    detected_crlf,
-                } => {
-                    self.multi_editor.open_or_focus_doc(
-                        tab_id,
-                        path,
-                        is_local,
-                        content,
-                        detected_encoding,
-                        detected_crlf,
-                    );
+                    server,
+                    event,
+                } => self.handle_external_edit(tab_id, server, event),
+                AppEvent::EditorFileLoaded(file) => self.multi_editor.open_or_focus_doc(file),
+                AppEvent::EditorOpenFailed { path, failure } => {
+                    let txt = UiText::for_lang(self.prefs.lang);
+                    self.log_error(editor_failure_text(txt.ed_err_open, &path, &failure, txt));
                 }
+                AppEvent::EditorSaveFinished {
+                    save_id,
+                    path,
+                    result,
+                } => self.finish_editor_save(save_id, &path, result),
+                AppEvent::RelocateFailed {
+                    op,
+                    from,
+                    to,
+                    failure,
+                    not_processed,
+                } => {
+                    let txt = UiText::for_lang(self.prefs.lang);
+                    let mut message = relocate_failure_text(op, &from, &to, &failure, txt);
+                    if not_processed > 0 {
+                        message += &format!(" {} {not_processed}.", txt.rl_not_processed);
+                    }
+                    self.log_error(message);
+                }
+                AppEvent::RemoteWorkProgress { id, done } => self.remote_work_went_on(id, done),
+                AppEvent::RemoteWorkEnded { id, end } => self.remote_work_ended(id, end),
                 AppEvent::MultiChecksumItem {
                     tab_id,
                     path,
@@ -2236,16 +2883,76 @@ impl RustScpApp {
                     }
                 }
                 AppEvent::KeepUpToDateLog { tab_id, line } => {
-                    if self.kutd_dialog.owner_tab_id == Some(tab_id)
-                        || self.kutd_dialog.owner_tab_id.is_none()
-                    {
-                        self.kutd_dialog.logs.push(line);
-                        if self.kutd_dialog.logs.len() > 500 {
-                            self.kutd_dialog.logs.drain(0..100);
-                        }
-                    }
+                    self.watch_errors.solve(tab_id, &line);
+                    self.log_watch_line(tab_id, line);
+                }
+                AppEvent::KeepUpToDateError { tab_id, line } => {
+                    self.log_watch_line(tab_id, line.clone());
+                    self.report_watch_error(tab_id, line);
                 }
             }
+        }
+    }
+
+    /// Keep up to Date ends with the session it was started in.
+    fn end_watching_of_previous_session(&mut self, tab_id: Uuid, server: &ServerIdentity) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        let was_active = std::mem::take(&mut tab.keep_up_to_date);
+        let other_server = tab.server.as_ref().is_some_and(|s| s != server);
+        if self.kutd_dialog.owner_tab_id == Some(tab_id) {
+            self.kutd_dialog.active = false;
+            if other_server {
+                // Its directories belong to the other server.
+                self.kutd_dialog.open = false;
+            }
+        }
+        if was_active {
+            let txt = UiText::for_lang(self.prefs.lang);
+            self.log_error(txt.kutd_stopped_by_login.into());
+        }
+    }
+
+    fn log_watch_line(&mut self, tab_id: Uuid, line: String) {
+        if self.kutd_dialog.owner_tab_id == Some(tab_id) || self.kutd_dialog.owner_tab_id.is_none()
+        {
+            self.kutd_dialog.logs.push(line);
+            if self.kutd_dialog.logs.len() > 500 {
+                self.kutd_dialog.logs.drain(0..100);
+            }
+        }
+    }
+
+    fn send_editor_save(&mut self, save: EditorSave) {
+        let (save_id, path) = (save.save_id, save.path.clone());
+        if self.cmd_tx.send(UiCommand::WriteFileFromEditor(save)).is_err() {
+            self.finish_editor_save(save_id, &path, Err(EditorFailure::NotConnected));
+        }
+    }
+
+    fn finish_editor_save(
+        &mut self,
+        save_id: Uuid,
+        path: &str,
+        result: Result<(), EditorFailure>,
+    ) {
+        if result == Err(EditorFailure::Declined) {
+            if let Some(next) = self.multi_editor.decline_save(save_id) {
+                self.send_editor_save(next);
+            }
+            return;
+        }
+        if let Err(failure) = &result {
+            let txt = UiText::for_lang(self.prefs.lang);
+            let mut message = editor_failure_text(txt.ed_err_save, path, failure, txt);
+            if self.multi_editor.is_saving(save_id) {
+                message += &format!(" {}", txt.ed_still_unsaved);
+            }
+            self.log_error(message);
+        }
+        if let Some(next) = self.multi_editor.finish_save(save_id, result.is_ok()) {
+            self.send_editor_save(next);
         }
     }
 
@@ -2272,6 +2979,7 @@ impl RustScpApp {
             tab.local_back.push(tab.local_dir.clone());
             tab.local_forward.clear();
         }
+        tab.local_reveal.expect_nothing();
         let tab_id = tab.id;
         let _ = self.cmd_tx.send(UiCommand::ListLocal {
             tab_id,
@@ -2298,6 +3006,7 @@ impl RustScpApp {
             tab.remote_back.push(tab.remote_dir.clone());
             tab.remote_forward.clear();
         }
+        tab.remote_reveal.expect_nothing();
         let _ = self.cmd_tx.send(UiCommand::ListRemote {
             tab_id,
             path: norm,
@@ -2378,6 +3087,10 @@ impl RustScpApp {
             || !self.pending_hostkeys.is_empty()
             || !self.pending_auth.is_empty()
             || !self.error_messages.is_empty()
+            || !self.failed_edits.is_empty()
+            || self.is_ending()
+            || !self.reports.is_empty()
+            || self.site_dialogs.any_open()
             || !self.overwrite_prompt.queue.is_empty()
             || self.fg_progress.open
             || self.kutd_dialog.open
@@ -2399,7 +3112,6 @@ impl RustScpApp {
             || self.cleanup_dialog.open
             || self.input_dialog.open
             || self.about_open
-            || self.close_confirm_open
     }
 
     fn move_selection_active_pane(&mut self, delta: isize, extend: bool, txt: &UiText) {
@@ -2412,11 +3124,12 @@ impl RustScpApp {
         if active_pane == ActivePane::Remote && !tab.connected {
             return;
         }
-        let (entries, selected, anchor, filter, sort_col, sort_asc) = match active_pane {
+        let (entries, selected, anchor, reveal, filter, sort_col, sort_asc) = match active_pane {
             ActivePane::Local => (
                 &tab.local_entries,
                 &mut tab.local_selected,
                 &mut tab.local_anchor,
+                &mut tab.local_reveal,
                 &tab.local_filter,
                 tab.local_sort_col,
                 tab.local_sort_asc,
@@ -2425,6 +3138,7 @@ impl RustScpApp {
                 &tab.remote_entries,
                 &mut tab.remote_selected,
                 &mut tab.remote_anchor,
+                &mut tab.remote_reveal,
                 &tab.remote_filter,
                 tab.remote_sort_col,
                 tab.remote_sort_asc,
@@ -2435,8 +3149,12 @@ impl RustScpApp {
         if visible.is_empty() {
             return;
         }
-        let cur_idx = primary_selected_index(selected, *anchor);
-        let next_pos = match cur_idx.and_then(|c| visible.iter().position(|&v| v == c)) {
+        let position = |index: usize| visible.iter().position(|&v| v == index);
+        // The current item does not have to be selected, e.g. after Insert.
+        let cur_pos = (*anchor)
+            .and_then(position)
+            .or_else(|| primary_selected_index(selected, *anchor).and_then(position));
+        let next_pos = match cur_pos {
             Some(pos) => (pos as isize + delta).clamp(0, (visible.len() - 1) as isize) as usize,
             None => {
                 if delta >= 0 {
@@ -2446,12 +3164,17 @@ impl RustScpApp {
                 }
             }
         };
-        let next_idx = visible[next_pos];
-        if !extend {
+        if extend {
+            // A page is more than one item.
+            let start_pos = cur_pos.unwrap_or(next_pos);
+            selected.extend(&visible[start_pos.min(next_pos)..=start_pos.max(next_pos)]);
+        } else {
             selected.clear();
         }
+        let next_idx = visible[next_pos];
         selected.insert(next_idx);
         *anchor = Some(next_idx);
+        reveal.show(&entries[next_idx]);
     }
 
     fn jump_selection_boundary(&mut self, to_end: bool, extend: bool, txt: &UiText) {
@@ -2464,11 +3187,12 @@ impl RustScpApp {
         if active_pane == ActivePane::Remote && !tab.connected {
             return;
         }
-        let (entries, selected, anchor, filter, sort_col, sort_asc) = match active_pane {
+        let (entries, selected, anchor, reveal, filter, sort_col, sort_asc) = match active_pane {
             ActivePane::Local => (
                 &tab.local_entries,
                 &mut tab.local_selected,
                 &mut tab.local_anchor,
+                &mut tab.local_reveal,
                 &tab.local_filter,
                 tab.local_sort_col,
                 tab.local_sort_asc,
@@ -2477,6 +3201,7 @@ impl RustScpApp {
                 &tab.remote_entries,
                 &mut tab.remote_selected,
                 &mut tab.remote_anchor,
+                &mut tab.remote_reveal,
                 &tab.remote_filter,
                 tab.remote_sort_col,
                 tab.remote_sort_asc,
@@ -2504,6 +3229,7 @@ impl RustScpApp {
             selected.insert(idx);
             *anchor = Some(idx);
         }
+        reveal.show(&entries[visible[target_pos]]);
     }
 
     fn toggle_insert_selection_active(&mut self, txt: &UiText) {
@@ -2516,11 +3242,12 @@ impl RustScpApp {
         if active_pane == ActivePane::Remote && !tab.connected {
             return;
         }
-        let (entries, selected, anchor, filter, sort_col, sort_asc) = match active_pane {
+        let (entries, selected, anchor, reveal, filter, sort_col, sort_asc) = match active_pane {
             ActivePane::Local => (
                 &tab.local_entries,
                 &mut tab.local_selected,
                 &mut tab.local_anchor,
+                &mut tab.local_reveal,
                 &tab.local_filter,
                 tab.local_sort_col,
                 tab.local_sort_asc,
@@ -2529,6 +3256,7 @@ impl RustScpApp {
                 &tab.remote_entries,
                 &mut tab.remote_selected,
                 &mut tab.remote_anchor,
+                &mut tab.remote_reveal,
                 &tab.remote_filter,
                 tab.remote_sort_col,
                 tab.remote_sort_asc,
@@ -2549,6 +3277,7 @@ impl RustScpApp {
         }
         let next_pos = (cur_pos + 1).min(visible.len() - 1);
         *anchor = Some(visible[next_pos]);
+        reveal.show(&entries[visible[next_pos]]);
     }
 
     fn apply_typeahead_jump(&mut self, next_match: bool, txt: &UiText) {
@@ -2565,11 +3294,12 @@ impl RustScpApp {
         if active_pane == ActivePane::Remote && !tab.connected {
             return;
         }
-        let (entries, selected, anchor, filter, sort_col, sort_asc) = match active_pane {
+        let (entries, selected, anchor, reveal, filter, sort_col, sort_asc) = match active_pane {
             ActivePane::Local => (
                 &tab.local_entries,
                 &mut tab.local_selected,
                 &mut tab.local_anchor,
+                &mut tab.local_reveal,
                 &tab.local_filter,
                 tab.local_sort_col,
                 tab.local_sort_asc,
@@ -2578,6 +3308,7 @@ impl RustScpApp {
                 &tab.remote_entries,
                 &mut tab.remote_selected,
                 &mut tab.remote_anchor,
+                &mut tab.remote_reveal,
                 &tab.remote_filter,
                 tab.remote_sort_col,
                 tab.remote_sort_asc,
@@ -2591,9 +3322,9 @@ impl RustScpApp {
         let matches: Vec<usize> = visible
             .iter()
             .copied()
-            .filter(|&i| entries[i].name.to_ascii_lowercase().starts_with(&query))
+            .filter(|&i| shown_name(&entries[i].name).to_ascii_lowercase().starts_with(&query))
             .chain(visible.iter().copied().filter(|&i| {
-                let low = entries[i].name.to_ascii_lowercase();
+                let low = shown_name(&entries[i].name).to_ascii_lowercase();
                 !low.starts_with(&query) && low.contains(&query)
             }))
             .collect();
@@ -2613,6 +3344,7 @@ impl RustScpApp {
         selected.clear();
         selected.insert(target);
         *anchor = Some(target);
+        reveal.show(&entries[target]);
     }
 
     fn open_local_entry(&mut self, idx: usize) {
@@ -2662,22 +3394,38 @@ impl RustScpApp {
                 path: entry.full_path,
             });
         } else {
-            match self.prefs.double_click_action {
-                DoubleClickAction::Copy => {
-                    self.active_pane = ActivePane::Remote;
-                    if let Some(tab) = self.active_tab_mut() {
-                        if !tab.remote_selected.contains(&idx) {
-                            tab.remote_selected.clear();
-                            tab.remote_selected.insert(idx);
-                            tab.remote_anchor = Some(idx);
-                        }
+            self.open_remote_file(tab_id, idx, entry.full_path);
+        }
+    }
+
+    fn open_remote_file(&mut self, tab_id: Uuid, idx: usize, path: String) {
+        match self.prefs.double_click_action {
+            DoubleClickAction::Copy => {
+                self.active_pane = ActivePane::Remote;
+                if let Some(tab) = self.active_tab_mut() {
+                    if !tab.remote_selected.contains(&idx) {
+                        tab.remote_selected.clear();
+                        tab.remote_selected.insert(idx);
+                        tab.remote_anchor = Some(idx);
                     }
-                    self.trigger_transfer_selected();
                 }
-                DoubleClickAction::Open | DoubleClickAction::Edit => {
-                    self.edit_file(tab_id, entry.full_path, false);
-                }
+                self.trigger_transfer_selected();
             }
+            DoubleClickAction::Open | DoubleClickAction::Edit => {
+                self.edit_file(tab_id, path, false);
+            }
+        }
+    }
+
+    /// A link that was opened leads to a file, so it is treated like one. The user may have gone
+    /// elsewhere before the server answered.
+    fn open_remote_link_target(&mut self, tab_id: Uuid, server: &ServerIdentity, path: String) {
+        let idx = self
+            .active_tab()
+            .filter(|t| t.id == tab_id && t.connected && t.server.as_ref() == Some(server))
+            .and_then(|t| t.remote_entries.iter().position(|e| e.full_path == path));
+        if let Some(idx) = idx {
+            self.open_remote_file(tab_id, idx, path);
         }
     }
 
@@ -2841,8 +3589,7 @@ impl RustScpApp {
         }
         // Ctrl+Alt+H: Toggle Hidden Files
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::H)) {
-            self.prefs.show_hidden_files = !self.prefs.show_hidden_files;
-            self.persist_prefs();
+            self.toggle_hidden_files();
         }
         // Ctrl+Alt+T: Toggle Local Tree
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::T)) {
@@ -2995,7 +3742,7 @@ impl RustScpApp {
         if ctx.input(|i| no_mods(i.modifiers) && i.key_pressed(Key::Backspace)) {
             self.go_parent_active();
         }
-        if ctx.input(|i| no_mods(i.modifiers) && i.key_pressed(Key::Enter)) {
+        if first_press(ctx, Key::Enter) {
             self.activate_selected_in_active_pane();
         }
         if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::ArrowUp)) {
@@ -3013,6 +3760,12 @@ impl RustScpApp {
         if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::End)) {
             let extend = ctx.input(|i| i.modifiers.shift);
             self.jump_selection_boundary(true, extend, txt);
+        }
+        for (key, down) in [(Key::PageUp, false), (Key::PageDown, true)] {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(key)) {
+                let extend = ctx.input(|i| i.modifiers.shift);
+                self.move_by_page(down, extend, txt);
+            }
         }
     }
 
@@ -3114,23 +3867,40 @@ impl RustScpApp {
         }
     }
 
+    fn forget_hidden_selections(&mut self) {
+        let show_hidden = self.prefs.show_hidden_files;
+        for tab in &mut self.tabs {
+            tab.forget_hidden_selection(show_hidden);
+        }
+    }
+
+    fn toggle_hidden_files(&mut self) {
+        self.prefs.show_hidden_files = !self.prefs.show_hidden_files;
+        self.forget_hidden_selections();
+        self.persist_prefs();
+    }
+
     fn select_same_ext_active(&mut self, is_select: bool) {
+        let show_hidden = self.prefs.show_hidden_files;
         let active_pane = self.active_pane;
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
-        let (entries, selected, anchor) = match active_pane {
+        let (entries, selected, anchor, filter) = match active_pane {
             ActivePane::Local => (
                 &tab.local_entries,
                 &mut tab.local_selected,
                 tab.local_anchor,
+                &tab.local_filter,
             ),
             ActivePane::Remote => (
                 &tab.remote_entries,
                 &mut tab.remote_selected,
                 tab.remote_anchor,
+                &tab.remote_filter,
             ),
         };
+        let shown = ShownEntries::new(filter, show_hidden);
         let Some(primary) = primary_selected_index(selected, anchor) else {
             return;
         };
@@ -3140,7 +3910,7 @@ impl RustScpApp {
         let target_is_dir = target_entry.is_dir();
         let target_ext = target_entry.extension().to_ascii_lowercase();
         for (i, entry) in entries.iter().enumerate() {
-            if entry.name == "." || entry.name == ".." {
+            if !shown.shows(entry) {
                 continue;
             }
             let matches = if target_is_dir {
@@ -3176,6 +3946,7 @@ impl RustScpApp {
             open: true,
             just_opened: true,
             tab_id,
+            server: self.server_of(tab_id),
             title: format!("{} (F7)", txt.act_new_directory),
             label: format!("{}:", txt.act_new_directory),
             value: String::new(),
@@ -3203,6 +3974,7 @@ impl RustScpApp {
             open: true,
             just_opened: true,
             tab_id,
+            server: self.server_of(tab_id),
             title: txt.act_new_file.to_string(),
             label: format!("{}:", txt.act_new_file),
             value: String::new(),
@@ -3221,6 +3993,7 @@ impl RustScpApp {
             open: true,
             just_opened: true,
             tab_id,
+            server: self.server_of(tab_id),
             title: txt.act_new_symlink.to_string(),
             label: txt.symlink_name_label.into(),
             value: String::new(),
@@ -3243,6 +4016,7 @@ impl RustScpApp {
             open: true,
             just_opened: true,
             tab_id,
+            server: self.server_of(tab_id),
             title: txt.act_edit_link.to_string(),
             label: txt.symlink_name_label.into(),
             value: entry.name.clone(),
@@ -3285,6 +4059,7 @@ impl RustScpApp {
             open: true,
             just_opened: true,
             tab_id,
+            server: self.server_of(tab_id),
             title: txt.tab_rename.to_string(),
             label: txt.prompt_new_name.into(),
             value: current,
@@ -3304,6 +4079,7 @@ impl RustScpApp {
             open: true,
             just_opened: true,
             tab_id,
+            server: self.server_of(tab_id),
             title: txt.ws_save_title.to_string(),
             label: txt.prompt_new_name.into(),
             value: format!("Workspace ({} tabs)", self.tabs.len()),
@@ -3313,22 +4089,36 @@ impl RustScpApp {
         };
     }
 
+    /// Not for changes in the dialog with the transfer settings, which can still take them back.
+    fn set_transfer_options(&mut self, options: TransferOptions) {
+        self.transfer_options = options;
+        self.transfer_opts_dialog.defaults_changed(&self.transfer_options);
+    }
+
+    /// Default settings of all transfers.
     fn open_transfer_options(&mut self) {
-        self.transfer_opts_dialog.speed_kb_input = self
-            .transfer_options
-            .speed_limit_bps
-            .map(|b| (b / 1024).to_string())
-            .unwrap_or_else(|| "0".into());
-        self.transfer_opts_dialog.mask_input = self.transfer_options.mask.raw.clone();
-        self.transfer_opts_dialog.text_mask_input = self.transfer_options.text_mask.raw.clone();
-        self.transfer_opts_dialog.open = true;
+        self.refresh_prefs();
+        self.transfer_opts_dialog.open_for(&self.transfer_options, false);
+    }
+
+    /// Settings of the transfer that is being confirmed.
+    fn open_options_of_pending_transfer(&mut self) {
+        let Some(pending) = &self.pending_transfer else {
+            return;
+        };
+        let defaults_were_open =
+            self.transfer_opts_dialog.open && !self.transfer_opts_dialog.for_transfer;
+        self.transfer_opts_dialog.open_for(&pending.options, true);
+        if defaults_were_open {
+            self.persist_transfer_options();
+        }
     }
 
     fn open_bookmarks(&mut self) {
         if let Some(remote_dir) = self.active_tab().map(|t| t.remote_dir.clone()) {
             self.bookmarks_dialog.open = true;
             self.bookmarks_dialog.manual_path = remote_dir;
-            self.bookmarks_dialog.selected_idx = None;
+            self.bookmarks_dialog.selected = None;
         }
     }
 
@@ -3346,6 +4136,7 @@ impl RustScpApp {
             self.find_dialog.searching = false;
         }
         self.find_dialog.open = true;
+        self.find_dialog.just_opened = true;
         self.find_dialog.owner_tab_id = Some(tab_id);
         self.find_dialog.search_path = search_path;
     }
@@ -3358,33 +4149,24 @@ impl RustScpApp {
         else {
             return;
         };
-        if self.sync_dialog.owner_tab_id != Some(tab_id) {
-            self.sync_dialog.checklist.clear();
-            self.sync_dialog.status = None;
+        if let Some(command) = self.sync_dialog.open_for(tab_id, &local_root, &remote_root) {
+            let _ = self.cmd_tx.send(command);
         }
-        self.sync_dialog.open = true;
-        self.sync_dialog.owner_tab_id = Some(tab_id);
-        self.sync_dialog.preview_local_root = local_root;
-        self.sync_dialog.preview_remote_root = remote_root;
     }
 
     fn open_console_dialog(&mut self) {
         let Some(tab_id) = self.active_tab().filter(|t| t.connected).map(|t| t.id) else {
             return;
         };
-        if self.console_dialog.owner_tab_id != Some(tab_id) {
-            self.console_dialog.running = false;
-        }
         self.console_dialog.open = true;
         self.console_dialog.owner_tab_id = Some(tab_id);
     }
 
     fn open_generate_url(&mut self) {
-        let cfg = self
-            .active_tab()
-            .and_then(|t| t.config.clone())
-            .unwrap_or_else(|| self.login_form.build_config());
-        self.genurl_dialog.open_for_config(cfg);
+        match self.active_tab().and_then(|t| t.config.clone()) {
+            Some(cfg) => self.genurl_dialog.open_for_config(cfg),
+            None => self.run_login_task(LoginTask::GenerateUrl),
+        }
     }
 
     fn trigger_transfer_selected(&mut self) {
@@ -3420,13 +4202,18 @@ impl RustScpApp {
         }
         let tab_id = tab.id;
         let is_upload = self.active_pane == ActivePane::Local;
-        let mut items: Vec<(String, String, bool)> = Vec::new();
+        let mut items = Vec::new();
         if is_upload {
             let mut sorted: Vec<usize> = tab.local_selected.iter().copied().collect();
             sorted.sort_unstable();
             for idx in sorted {
                 if let Some(entry) = tab.local_entries.get(idx) {
-                    items.push((entry.full_path.clone(), entry.name.clone(), entry.is_dir()));
+                    items.push(TransferSource {
+                        path: entry.full_path.clone(),
+                        name: entry.name.clone(),
+                        is_dir: command_runs::counts_as_directory(entry, true),
+                        is_link: false,
+                    });
                 }
             }
         } else {
@@ -3434,7 +4221,12 @@ impl RustScpApp {
             sorted.sort_unstable();
             for idx in sorted {
                 if let Some(entry) = tab.remote_entries.get(idx) {
-                    items.push((entry.full_path.clone(), entry.name.clone(), entry.is_dir()));
+                    items.push(TransferSource {
+                        path: entry.full_path.clone(),
+                        name: entry.name.clone(),
+                        is_dir: entry.is_dir(),
+                        is_link: entry.kind == EntryKind::Symlink,
+                    });
                 }
             }
         }
@@ -3453,7 +4245,16 @@ impl RustScpApp {
                 .into_owned()
         };
 
+        let pending = PendingTransfer {
+            tab_id,
+            server: tab.server.clone(),
+            is_upload,
+            is_move,
+            items,
+            options: self.transfer_options.clone(),
+        };
         if self.prefs.confirm_copy || is_move || force_confirm {
+            let items = &pending.items;
             let txt = UiText::for_lang(self.prefs.lang);
             let verb = match (is_move, is_upload) {
                 (true, true) => txt.xfer_op_move_up,
@@ -3467,7 +4268,7 @@ impl RustScpApp {
                 txt.xfer_dir_local
             };
             let summary = if items.len() == 1 {
-                format!("{verb} '{}' {dest_kind}:", items[0].1)
+                format!("{verb} '{}' {dest_kind}:", shown_name(&items[0].name))
             } else {
                 format!(
                     "{verb} {} {} {dest_kind}:",
@@ -3475,105 +4276,39 @@ impl RustScpApp {
                     txt.props_items_suffix
                 )
             };
-            self.pending_transfer = Some(PendingTransfer {
-                tab_id,
-                is_upload,
-                is_move,
-                items,
-            });
-            self.copy_confirm = CopyConfirmState {
-                open: true,
-                is_upload,
-                is_move,
-                source_summary: summary,
-                target: default_target,
-                background: self.prefs.transfer_in_background_default,
-                open_transfer_settings: false,
-            };
+            self.confirm_transfer(pending, summary, default_target);
         } else if self.prefs.transfer_in_background_default {
-            self.execute_transfer(
-                PendingTransfer {
-                    tab_id,
-                    is_upload,
-                    is_move,
-                    items,
-                },
-                &default_target,
-            );
+            self.execute_transfer(pending, &default_target);
         } else {
-            self.start_foreground_transfer(
-                PendingTransfer {
-                    tab_id,
-                    is_upload,
-                    is_move,
-                    items,
-                },
-                &default_target,
-            );
+            self.start_foreground_transfer(pending, &default_target);
         }
     }
 
-    fn execute_transfer(&self, pending: PendingTransfer, target_dir: &str) {
-        let Some(tab) = self.tab_by_id(pending.tab_id) else {
-            return;
+    fn confirm_transfer(&mut self, pending: PendingTransfer, summary: String, target: String) {
+        self.copy_confirm = CopyConfirmState {
+            open: true,
+            is_upload: pending.is_upload,
+            is_move: pending.is_move,
+            source_summary: summary,
+            target,
+            background: self.prefs.transfer_in_background_default,
+            open_transfer_settings: false,
+            save_settings: false,
+            just_opened: true,
         };
-        if !tab.connected {
+        self.pending_transfer = Some(pending);
+        if self.transfer_opts_dialog.for_transfer {
+            // It was about another transfer.
+            self.transfer_opts_dialog.open = false;
+        }
+    }
+
+    fn execute_transfer(&mut self, pending: PendingTransfer, target_dir: &str) {
+        if !self.is_still_connected_to(pending.tab_id, pending.server.as_ref()) {
             return;
         }
-        let opts = self.effective_transfer_options();
-        let single_file = pending.items.len() == 1 && !pending.items[0].2;
-        for (src_full, name, is_dir) in pending.items {
-            if pending.is_upload {
-                let remote = resolve_transfer_destination_remote(
-                    target_dir,
-                    &tab.remote_dir,
-                    &name,
-                    single_file,
-                );
-                let cmd = if pending.is_move {
-                    UiCommand::MoveLocalToRemote {
-                        tab_id: tab.id,
-                        local: PathBuf::from(src_full),
-                        remote,
-                        is_dir,
-                        options: opts.clone(),
-                    }
-                } else {
-                    UiCommand::Upload {
-                        tab_id: tab.id,
-                        local: PathBuf::from(src_full),
-                        remote,
-                        is_dir,
-                        options: opts.clone(),
-                    }
-                };
-                let _ = self.cmd_tx.send(cmd);
-            } else {
-                let local = resolve_transfer_destination_local(
-                    target_dir,
-                    &tab.local_dir,
-                    &name,
-                    single_file,
-                );
-                let cmd = if pending.is_move {
-                    UiCommand::MoveRemoteToLocal {
-                        tab_id: tab.id,
-                        remote: src_full,
-                        local,
-                        is_dir,
-                        options: opts.clone(),
-                    }
-                } else {
-                    UiCommand::Download {
-                        tab_id: tab.id,
-                        remote: src_full,
-                        local,
-                        is_dir,
-                        options: opts.clone(),
-                    }
-                };
-                let _ = self.cmd_tx.send(cmd);
-            }
+        for item in self.transfer_items(pending, target_dir).into_iter().flatten() {
+            let _ = self.cmd_tx.send(item.into_background());
         }
     }
 
@@ -3585,21 +4320,19 @@ impl RustScpApp {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let tab_id = tab.id;
+        let (tab_id, server) = (tab.id, tab.server.clone());
         let is_remote = pane == ActivePane::Remote;
         if is_remote && !tab.connected {
             return;
         }
 
         let mut items: Vec<(String, bool)> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
         if is_remote {
             let mut sorted: Vec<usize> = tab.remote_selected.iter().copied().collect();
             sorted.sort_unstable();
             for idx in sorted {
                 if let Some(entry) = tab.remote_entries.get(idx) {
                     items.push((entry.full_path.clone(), entry.is_dir()));
-                    names.push(entry.full_path.clone());
                 }
             }
         } else {
@@ -3608,7 +4341,6 @@ impl RustScpApp {
             for idx in sorted {
                 if let Some(entry) = tab.local_entries.get(idx) {
                     items.push((entry.full_path.clone(), entry.is_dir()));
-                    names.push(entry.full_path.clone());
                 }
             }
         }
@@ -3617,51 +4349,56 @@ impl RustScpApp {
             return;
         }
 
-        if self.prefs.confirm_delete {
-            self.pending_delete = Some(PendingDelete {
-                tab_id,
-                is_remote,
-                use_trash,
-                items,
-            });
-            self.delete_confirm = DeleteConfirmState {
-                open: true,
-                is_remote,
-                item_names: names,
-            };
-        } else {
-            self.execute_delete(PendingDelete {
-                tab_id,
-                is_remote,
-                use_trash,
-                items,
-            });
-        }
+        self.delete_or_ask(PendingDelete {
+            tab_id,
+            server,
+            is_remote,
+            use_trash,
+            items,
+        });
     }
 
-    fn execute_delete(&self, pending: PendingDelete) {
-        let Some(tab) = self.tab_by_id(pending.tab_id) else {
+    fn delete_or_ask(&mut self, pending: PendingDelete) {
+        if !self.prefs.confirm_delete {
+            self.execute_delete(pending);
+            return;
+        }
+        self.delete_confirm = DeleteConfirmState {
+            open: true,
+            is_remote: pending.is_remote,
+            use_trash: pending.use_trash && !pending.is_remote,
+            item_names: pending
+                .items
+                .iter()
+                .map(|(path, _)| shown_name(path).into_owned())
+                .collect(),
+        };
+        self.pending_delete = Some(pending);
+    }
+
+    fn execute_delete(&mut self, pending: PendingDelete) {
+        if pending.is_remote
+            && !self.is_still_connected_to(pending.tab_id, pending.server.as_ref())
+        {
+            return;
+        }
+        let Some(tab_id) = self.tab_by_id(pending.tab_id).map(|tab| tab.id) else {
             return;
         };
-        if pending.is_remote && !tab.connected {
-            return;
+        if pending.is_remote {
+            return self.start_remote_work(UiCommand::DeleteRemote {
+                id: Uuid::new_v4(),
+                tab_id,
+                server: pending.server,
+                items: pending.items,
+            });
         }
-        for (path, is_dir) in pending.items {
-            if pending.is_remote {
-                let _ = self.cmd_tx.send(UiCommand::DeleteRemote {
-                    tab_id: tab.id,
-                    path,
-                    is_dir,
-                });
-            } else {
-                let _ = self.cmd_tx.send(UiCommand::DeleteLocal {
-                    tab_id: tab.id,
-                    path: PathBuf::from(path),
-                    is_dir,
-                    use_trash: pending.use_trash,
-                });
-            }
-        }
+        let items = pending.items.into_iter().map(|(path, is_dir)| (path.into(), is_dir));
+        let _ = self.cmd_tx.send(UiCommand::DeleteLocal {
+            tab_id,
+            items: items.collect(),
+            use_trash: pending.use_trash,
+        });
     }
 
     fn trigger_rename_selected(&mut self, pane: ActivePane) {
@@ -3697,6 +4434,7 @@ impl RustScpApp {
                 open: true,
                 just_opened: true,
                 tab_id,
+                server: self.server_of(tab_id),
                 title: format!("{} (F2)", txt.act_rename),
                 label: txt.prompt_new_name.into(),
                 value,
@@ -3721,6 +4459,7 @@ impl RustScpApp {
                 open: true,
                 just_opened: true,
                 tab_id,
+                server: self.server_of(tab_id),
                 title: txt.act_duplicate.to_string(),
                 label: txt.prompt_target_path.into(),
                 value: format!("{name}_copy"),
@@ -3794,6 +4533,7 @@ impl RustScpApp {
             let entry_refs: Vec<&RemoteEntry> = selected_entries.iter().collect();
             self.props_dialog.open_for_entries(is_remote, &entry_refs);
             self.props_dialog.owner_tab_id = Some(tab_id);
+            self.props_dialog.server = self.server_of(tab_id);
             self.props_dialog.target_path = target_path;
         }
     }
@@ -3807,7 +4547,10 @@ impl RustScpApp {
         }
         let by_time = self.prefs.compare_by_time;
         let by_size = self.prefs.compare_by_size;
+        let show_hidden = self.prefs.show_hidden_files;
 
+        // Also of files that are not shown: one that the filter leaves out on a single side is not
+        // missing there.
         let mut local_map: HashMap<String, usize> = HashMap::new();
         for (i, entry) in tab.local_entries.iter().enumerate() {
             if entry.name == "." || entry.name == ".." || entry.is_dir() {
@@ -3874,15 +4617,21 @@ impl RustScpApp {
             }
         }
 
+        let found = tab.local_selected.len() + tab.remote_selected.len();
+        tab.forget_hidden_selection(show_hidden);
         let l_sel = tab.local_selected.len();
         let r_sel = tab.remote_selected.len();
-        let message = if l_sel == 0 && r_sel == 0 {
+        let not_shown = found - l_sel - r_sel;
+        let mut message = if found == 0 {
             "Directories are identical.".to_string()
         } else {
             format!(
                 "Compare Directories: {l_sel} local, {r_sel} remote newer/different item(s) selected."
             )
         };
+        if not_shown > 0 {
+            message += &format!(" {not_shown} more are not shown, so they were not selected.");
+        }
         self.logs.push(LogEntry {
             time: Local::now(),
             level: LogLevel::Info,
@@ -3892,101 +4641,11 @@ impl RustScpApp {
 
     fn open_select_mask_dialog(&mut self, is_select: bool) {
         self.select_mask_dialog.open = true;
+        self.select_mask_dialog.just_opened = true;
         self.select_mask_dialog.is_select = is_select;
         if self.select_mask_dialog.mask.trim().is_empty() {
             self.select_mask_dialog.mask = "*.*".to_string();
         }
-    }
-
-    fn run_custom_command(&mut self, cmd: CustomCommand) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        if cmd.remote && !tab.connected {
-            return;
-        }
-        let tab_id = tab.id;
-        let (base_dir, selected_names) = if cmd.remote {
-            let remote_dir = tab.remote_dir.clone();
-            let mut sorted: Vec<usize> = tab.remote_selected.iter().copied().collect();
-            sorted.sort_unstable();
-            let mut names: Vec<String> = sorted
-                .into_iter()
-                .filter_map(|i| tab.remote_entries.get(i).map(|e| e.name.clone()))
-                .collect();
-            if names.is_empty() {
-                names.push(remote_dir.clone());
-            }
-            (remote_dir, names)
-        } else {
-            let local_dir = tab.local_dir.to_string_lossy().into_owned();
-            let mut sorted: Vec<usize> = tab.local_selected.iter().copied().collect();
-            sorted.sort_unstable();
-            let mut names: Vec<String> = sorted
-                .into_iter()
-                .filter_map(|i| tab.local_entries.get(i).map(|e| e.full_path.clone()))
-                .collect();
-            if names.is_empty() {
-                names.push(local_dir.clone());
-            }
-            (local_dir, names)
-        };
-
-        let prompts = rscp_core::extract_custom_prompts(&cmd.command);
-        if !prompts.is_empty() {
-            let answers = prompts.iter().map(|p| p.default_value.clone()).collect();
-            self.custom_cmd_prompt_tab_id = Some(tab_id);
-            self.custom_cmd_prompt_show_results = cmd.show_results;
-            self.custom_cmd_prompt_remote = cmd.remote;
-            self.custom_cmd_prompt = CustomCmdPromptState {
-                open: true,
-                command_name: cmd.name,
-                template: cmd.command,
-                remote_dir: base_dir,
-                selected_names,
-                prompts,
-                answers,
-            };
-        } else {
-            let expanded = rscp_core::expand_custom_command_for_target(
-                &cmd.command,
-                &base_dir,
-                &selected_names,
-                &[],
-                cmd.remote,
-            );
-            if cmd.remote {
-                self.execute_expanded_custom_command(tab_id, expanded, cmd.show_results);
-            } else {
-                self.execute_local_custom_command(tab_id, expanded, cmd.show_results);
-            }
-        }
-    }
-
-    fn execute_local_custom_command(&mut self, tab_id: Uuid, expanded: String, show_results: bool) {
-        if expanded.trim().is_empty() {
-            return;
-        }
-        let cwd = self
-            .tab_by_id(tab_id)
-            .map(|t| t.local_dir.clone())
-            .unwrap_or_else(|| PathBuf::from("."));
-        self.logs.push(LogEntry {
-            time: Local::now(),
-            level: LogLevel::Info,
-            message: format!("Running local command: {expanded}"),
-        });
-        if show_results {
-            self.console_dialog.owner_tab_id = Some(tab_id);
-            self.console_dialog.history.push(format!("> {expanded}"));
-            self.console_dialog.open = true;
-        }
-        let _ = self.cmd_tx.send(UiCommand::RunLocalCommand {
-            tab_id,
-            command: expanded,
-            cwd,
-            show_results,
-        });
     }
 
     fn apply_select_mask(&mut self, mask_str: &str, is_select: bool, include_dirs: bool) {
@@ -3995,16 +4654,20 @@ impl RustScpApp {
             return;
         }
         let mask = FileMask::parse(mask_str);
+        let show_hidden = self.prefs.show_hidden_files;
         let active_pane = self.active_pane;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        let (entries, selected) = match active_pane {
-            ActivePane::Local => (&tab.local_entries, &mut tab.local_selected),
-            ActivePane::Remote => (&tab.remote_entries, &mut tab.remote_selected),
+        let (entries, selected, filter) = match active_pane {
+            ActivePane::Local => (&tab.local_entries, &mut tab.local_selected, &tab.local_filter),
+            ActivePane::Remote => {
+                (&tab.remote_entries, &mut tab.remote_selected, &tab.remote_filter)
+            }
         };
+        let shown = ShownEntries::new(filter, show_hidden);
         for (idx, entry) in entries.iter().enumerate() {
-            if entry.name == "." || entry.name == ".." {
+            if !shown.shows(entry) {
                 continue;
             }
             let is_dir = entry.is_dir();
@@ -4021,26 +4684,6 @@ impl RustScpApp {
         }
     }
 
-    fn execute_expanded_custom_command(
-        &mut self,
-        tab_id: Uuid,
-        expanded: String,
-        show_results: bool,
-    ) {
-        if expanded.trim().is_empty() {
-            return;
-        }
-        if show_results {
-            self.console_dialog.owner_tab_id = Some(tab_id);
-            self.console_dialog.history.push(format!("$ {expanded}"));
-            self.console_dialog.open = true;
-        }
-        let _ = self.cmd_tx.send(UiCommand::ExecCommand {
-            tab_id,
-            command: expanded,
-        });
-    }
-
     /// Terminal program from Preferences; `None` means the system terminal.
     fn terminal_program(&self) -> Option<PathBuf> {
         Some(self.prefs.custom_terminal_path.trim())
@@ -4048,26 +4691,18 @@ impl RustScpApp {
             .map(PathBuf::from)
     }
 
-    fn trigger_open_ssh_terminal(&self) {
-        if let Some(tab) = self.active_tab() {
-            self.trigger_open_ssh_terminal_for_tab(tab.id);
+    fn trigger_open_ssh_terminal(&mut self) {
+        if let Some(tab_id) = self.active_tab().map(|tab| tab.id) {
+            self.trigger_open_ssh_terminal_for_tab(tab_id);
         }
     }
 
-    fn trigger_open_ssh_terminal_for_tab(&self, tab_id: Uuid) {
-        let Some(tab) = self.tab_by_id(tab_id) else {
-            return;
-        };
-        if !tab.connected {
-            return;
-        }
-        if let Some(cfg) = &tab.config {
-            let _ = self.cmd_tx.send(UiCommand::OpenSshTerminal {
-                config: Box::new(cfg.clone()),
-                remote_dir: tab.remote_dir.clone(),
-                program: self.terminal_program(),
-            });
-        }
+    fn trigger_open_ssh_terminal_for_tab(&mut self, tab_id: Uuid) {
+        let site = self
+            .tab_by_id(tab_id)
+            .filter(|tab| tab.connected)
+            .and_then(|tab| Some((tab.config.clone()?, tab.remote_dir.clone())));
+        self.open_ssh_terminals(site);
     }
 
     fn duplicate_active_session(&mut self) {
@@ -4096,7 +4731,7 @@ impl RustScpApp {
         cfg.initial_remote_dir = Some(remote_dir);
         cfg.initial_local_dir = Some(local_dir.clone());
         self.create_new_tab(false);
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        let opened = self.tabs.get_mut(self.active_tab).map(|tab| {
             tab.site_id = site_id;
             tab.color_hex = color_hex;
             tab.config = Some(cfg.clone());
@@ -4107,10 +4742,10 @@ impl RustScpApp {
                 tab_id: tab.id,
                 path: local_dir,
             });
-            let _ = self.cmd_tx.send(UiCommand::Connect {
-                tab_id: tab.id,
-                config: cfg,
-            });
+            tab.id
+        });
+        if let Some(tab_id) = opened {
+            self.connect_tab(tab_id, cfg);
         }
     }
 
@@ -4267,30 +4902,54 @@ impl RustScpApp {
             return;
         }
         let keep_id = self.tabs[keep_idx].id;
-        let to_close: Vec<usize> = (0..self.tabs.len())
-            .filter(|&i| i != keep_idx)
-            .rev()
-            .collect();
-        for idx in to_close {
-            self.close_tab(idx);
-        }
+        let others = self.tabs.iter().map(|t| t.id).filter(|id| *id != keep_id);
+        self.close_tabs(others.collect());
         if let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) {
             self.active_tab = pos;
         }
     }
 
     fn close_tab(&mut self, idx: usize) {
-        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+        if self.tabs.len() > 1 && idx < self.tabs.len() {
+            self.close_tabs(vec![self.tabs[idx].id]);
+        }
+    }
+
+    /// Closes the tabs, except for those that something would be lost with: these ask first.
+    fn close_tabs(&mut self, ids: Vec<Uuid>) {
+        let (ask, free): (Vec<_>, Vec<_>) =
+            ids.into_iter().partition(|id| self.asks_before_closing_tab(*id));
+        for ids in [free, ask] {
+            if !ids.is_empty() {
+                self.begin_ending(EndAction::CloseTabs(ids));
+            }
+        }
+    }
+
+    fn close_tab_now(&mut self, tab_id: Uuid) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
+        };
+        // A document may have been changed while there was another question.
+        if self.tabs.len() <= 1 || self.multi_editor.hold_unsaved_for_tab(tab_id) {
+            self.edited.release_uploads(Some(&[tab_id]));
+            return;
+        }
+        self.give_up_foreground(tab_id);
+        self.give_up_commands(tab_id);
+        if self.fg_progress.tab_id == Some(tab_id) {
+            self.fg_progress.open = false;
         }
         self.remember_directories(idx);
         let removed = self.tabs.remove(idx);
         let _ = self
             .cmd_tx
             .send(UiCommand::Disconnect { tab_id: removed.id });
+        self.edited.close(Some(&[removed.id]));
         if self.sync_dialog.owner_tab_id == Some(removed.id) {
             self.sync_dialog.open = false;
             self.sync_dialog.owner_tab_id = None;
+            self.sync_dialog.clear();
         }
         if self.find_dialog.owner_tab_id == Some(removed.id) {
             self.find_dialog.open = false;
@@ -4810,7 +5469,8 @@ impl RustScpApp {
                     self.duplicate_active_session();
                     ui.close();
                 }
-                if icons::menu_item(ui, IconKind::Disconnect, txt.act_disconnect, "", connected)
+                let can_disconnect = self.active_tab().is_some_and(SessionTab::can_disconnect);
+                if icons::menu_item(ui, IconKind::Disconnect, txt.act_disconnect, "", can_disconnect)
                     .clicked()
                 {
                     if let Some(tab_id) = active_tab_id {
@@ -4821,7 +5481,7 @@ impl RustScpApp {
                 let can_reconnect = self
                     .tabs
                     .get(self.active_tab)
-                    .is_some_and(|t| t.last_config.is_some());
+                    .is_some_and(|t| self.reconnect_config(t).is_some());
                 if icons::menu_item(
                     ui,
                     IconKind::Refresh,
@@ -5204,6 +5864,8 @@ impl RustScpApp {
             .get(self.active_tab)
             .is_some_and(|t| t.sync_browsing);
 
+        let can_disconnect = self.active_tab().is_some_and(SessionTab::can_disconnect);
+
         ui.horizontal(|ui| {
             if icons::icon_button(ui, IconKind::Connect, txt.act_new_session, txt.act_new_session)
                 .clicked()
@@ -5211,7 +5873,7 @@ impl RustScpApp {
                 self.login_form.open = true;
             }
             if ui
-                .add_enabled_ui(connected, |ui| {
+                .add_enabled_ui(can_disconnect, |ui| {
                     icons::icon_button(ui, IconKind::Disconnect, "", txt.act_disconnect)
                 })
                 .inner
@@ -5411,6 +6073,7 @@ impl RustScpApp {
                 let tab_id = tab.id;
                 let has_cfg = tab.last_config.is_some() || tab.config.is_some();
                 let is_conn = tab.connected;
+                let can_disconnect = tab.can_disconnect();
                 let cur_color_hex = tab.color_hex.clone();
 
                 let tab_resp = Frame::new()
@@ -5456,7 +6119,7 @@ impl RustScpApp {
                                     IconKind::Refresh,
                                     txt.tab_reconnect,
                                     "Ctrl+Shift+R",
-                                    has_cfg,
+                                    self.reconnect_config(tab).is_some(),
                                 )
                                 .clicked()
                                 {
@@ -5591,7 +6254,7 @@ impl RustScpApp {
                                     IconKind::Disconnect,
                                     txt.act_disconnect,
                                     "",
-                                    is_conn,
+                                    can_disconnect,
                                 )
                                 .clicked()
                                 {
@@ -5684,8 +6347,7 @@ impl RustScpApp {
                         .get(i)
                         .and_then(|t| t.last_config.clone().or_else(|| t.config.clone()))
                     {
-                        self.login_form.load_from_session_config(&cfg);
-                        self.login_form.open = true;
+                        self.login_form.open_with(cfg, None);
                     }
                 }
                 TabPopupAction::SaveWorkspace => {
@@ -5721,10 +6383,10 @@ impl RustScpApp {
             }
         }
 
-        // Sleek 1-line Reconnect Banner when active tab is disconnected and has a saved config
+        // Sleek 1-line Reconnect Banner when active tab is disconnected and can be connected again
         let banner_info = self.active_tab().and_then(|t| {
             (!t.connected && t.was_connected)
-                .then(|| t.last_config.as_ref().map(|c| format!("{}@{}:{}", c.username, c.host, c.port)))
+                .then(|| self.reconnect_config(t).map(|c| format!("{}@{}:{}", c.username, c.host, c.port)))
                 .flatten()
         });
         if let Some(target_label) = banner_info {
@@ -5775,6 +6437,7 @@ impl RustScpApp {
         let mut jump_now = false;
         let mut next_match = false;
         let mut close_now = false;
+        let is_behind_dialog = self.any_modal_open();
 
         Frame::new()
             .fill(colors.statusbar_bg)
@@ -5800,7 +6463,7 @@ impl RustScpApp {
                         jump_now = true;
                         next_match = true;
                     }
-                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if !is_behind_dialog && ui.input(|i| i.key_pressed(Key::Escape)) {
                         close_now = true;
                     }
                     if icons::clear_inline_button(ui, txt.btn_close).clicked() {
@@ -6058,6 +6721,8 @@ impl RustScpApp {
                             let filter_w = ui.available_width().clamp(60.0, 120.0);
                             let filter_edit = ui.add(
                                 TextEdit::singleline(&mut tab.local_filter)
+                                    // Not from its position, which the button beside it changes.
+                                    .id_salt("local_filter")
                                     .hint_text(txt.filter_hint)
                                     .desired_width(filter_w),
                             );
@@ -6065,10 +6730,18 @@ impl RustScpApp {
                                 filter_edit.request_focus();
                                 self.focus_local_filter = false;
                             }
+                            follow_filter(
+                                &filter_edit,
+                                &tab.local_entries,
+                                &mut tab.local_selected,
+                                &mut tab.local_before_filter,
+                            );
                         });
                     });
                 });
 
+            // The filter may have been changed in this frame.
+            self.forget_hidden_selections();
             if do_upload {
                 self.trigger_transfer_selected();
             }
@@ -6144,6 +6817,7 @@ impl RustScpApp {
                     context_action: None,
                     prefs_changed: false,
                     dir_rows: Vec::new(),
+                    page_rows: 0,
                 };
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -6217,6 +6891,7 @@ impl RustScpApp {
                                     &tab.local_entries,
                                     &mut tab.local_selected,
                                     &mut tab.local_anchor,
+                                    &mut tab.local_reveal,
                                     &tab.local_filter,
                                     &mut self.prefs,
                                     &mut tab.local_sort_col,
@@ -6247,6 +6922,7 @@ impl RustScpApp {
                             &tab.local_entries,
                             &mut tab.local_selected,
                             &mut tab.local_anchor,
+                            &mut tab.local_reveal,
                             &tab.local_filter,
                             &mut self.prefs,
                             &mut tab.local_sort_col,
@@ -6285,8 +6961,10 @@ impl RustScpApp {
                 self.persist_prefs();
             }
             self.local_geometry.dir_rows = table_res.dir_rows;
+            self.local_geometry.page_rows = table_res.page_rows;
             if table_res.clicked_any {
                 self.active_pane = ActivePane::Local;
+                self.tabs[self.active_tab].local_reveal.expect_nothing();
             }
             if table_res.started_drag {
                 self.active_pane = ActivePane::Local;
@@ -6320,8 +6998,7 @@ impl RustScpApp {
                 )
             };
             if toggle_hidden {
-                self.prefs.show_hidden_files = !self.prefs.show_hidden_files;
-                self.persist_prefs();
+                self.toggle_hidden_files();
             }
             if clear_filter {
                 self.tabs[self.active_tab].local_filter.clear();
@@ -6412,7 +7089,8 @@ impl RustScpApp {
                             activate = true;
                         }
                         if path_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            nav_target = Some(tab.remote_path_input.trim().to_string());
+                            let typed = tab.remote_path_input.trim();
+                            nav_target = Some(typed_remote_path(typed, &tab.remote_dir));
                         }
 
                         if icons::header_icon_button(ui, IconKind::FolderUp, txt.act_up, is_active)
@@ -6572,6 +7250,7 @@ impl RustScpApp {
                             let filter_edit = ui.add_enabled(
                                 connected,
                                 TextEdit::singleline(&mut tab.remote_filter)
+                                    .id_salt("remote_filter")
                                     .hint_text(txt.filter_hint)
                                     .desired_width(filter_w),
                             );
@@ -6579,10 +7258,18 @@ impl RustScpApp {
                                 filter_edit.request_focus();
                                 self.focus_remote_filter = false;
                             }
+                            follow_filter(
+                                &filter_edit,
+                                &tab.remote_entries,
+                                &mut tab.remote_selected,
+                                &mut tab.remote_before_filter,
+                            );
                         });
                     });
                 });
 
+            // The filter may have been changed in this frame.
+            self.forget_hidden_selections();
             if do_download {
                 self.trigger_transfer_selected();
             }
@@ -6704,6 +7391,7 @@ impl RustScpApp {
                             context_action: None,
                             prefs_changed: false,
                             dir_rows: Vec::new(),
+                            page_rows: 0,
                         }
                     })
                     .inner
@@ -6720,6 +7408,7 @@ impl RustScpApp {
                     context_action: None,
                     prefs_changed: false,
                     dir_rows: Vec::new(),
+                    page_rows: 0,
                 };
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -6783,6 +7472,7 @@ impl RustScpApp {
                                     &tab.remote_entries,
                                     &mut tab.remote_selected,
                                     &mut tab.remote_anchor,
+                                    &mut tab.remote_reveal,
                                     &tab.remote_filter,
                                     &mut self.prefs,
                                     &mut tab.remote_sort_col,
@@ -6812,6 +7502,7 @@ impl RustScpApp {
                             &tab.remote_entries,
                             &mut tab.remote_selected,
                             &mut tab.remote_anchor,
+                            &mut tab.remote_reveal,
                             &tab.remote_filter,
                             &mut self.prefs,
                             &mut tab.remote_sort_col,
@@ -6853,8 +7544,10 @@ impl RustScpApp {
                 self.persist_prefs();
             }
             self.remote_geometry.dir_rows = table_res.dir_rows;
+            self.remote_geometry.page_rows = table_res.page_rows;
             if table_res.clicked_any {
                 self.active_pane = ActivePane::Remote;
+                self.tabs[self.active_tab].remote_reveal.expect_nothing();
             }
             if table_res.started_drag {
                 self.active_pane = ActivePane::Remote;
@@ -6889,8 +7582,7 @@ impl RustScpApp {
                 )
             };
             if toggle_hidden {
-                self.prefs.show_hidden_files = !self.prefs.show_hidden_files;
-                self.persist_prefs();
+                self.toggle_hidden_files();
             }
             if clear_filter {
                 self.tabs[self.active_tab].remote_filter.clear();
@@ -6912,7 +7604,7 @@ impl RustScpApp {
             TableContextAction::Edit => self.trigger_edit_selected(),
             TableContextAction::ExternalEdit(remote_path) => {
                 if let Some(tab_id) = self.tabs.get(self.active_tab).filter(|t| t.connected).map(|t| t.id) {
-                    self.open_external_editor_for_path(tab_id, remote_path, false);
+                    self.open_external_editor_for_path(tab_id, remote_path, false, None);
                 }
             }
             TableContextAction::OpenLocal(p) => {
@@ -7015,8 +7707,7 @@ impl RustScpApp {
                 ActivePane::Remote => self.focus_remote_filter = true,
             },
             TableContextAction::ToggleHidden => {
-                self.prefs.show_hidden_files = !self.prefs.show_hidden_files;
-                self.persist_prefs();
+                self.toggle_hidden_files();
             }
             TableContextAction::CustomCommand(cmd_id) => {
                 if let Some(cmd) = self
@@ -7303,7 +7994,8 @@ impl RustScpApp {
                         LogLevel::Warn => "WARN",
                         LogLevel::Error => "ERROR",
                     };
-                    format!("[{}] [{}] {}", e.time.format("%Y-%m-%d %H:%M:%S"), tag, e.message)
+                    let message = shown_text(&e.message);
+                    format!("[{}] [{tag}] {message}", e.time.format("%Y-%m-%d %H:%M:%S"))
                 })
                 .collect::<Vec<_>>()
                 .join("\r\n");
@@ -7411,12 +8103,14 @@ impl RustScpApp {
                                         ui.label(RichText::new(op_lbl).small());
                                     });
                                     row.col(|ui| {
-                                        ui.label(RichText::new(&item.source).small())
-                                            .on_hover_text(&item.source);
+                                        let source = shown_name(&item.source);
+                                        ui.label(RichText::new(&*source).small())
+                                            .on_hover_text(&*source);
                                     });
                                     row.col(|ui| {
-                                        ui.label(RichText::new(&item.destination).small())
-                                            .on_hover_text(&item.destination);
+                                        let destination = shown_name(&item.destination);
+                                        ui.label(RichText::new(&*destination).small())
+                                            .on_hover_text(&*destination);
                                     });
                                     row.col(|ui| {
                                         let txt_tr = if item.total_bytes > 0 {
@@ -7448,6 +8142,14 @@ impl RustScpApp {
                                             TransferStatus::Paused => {
                                                 (txt.q_status_paused.to_string(), None)
                                             }
+                                            TransferStatus::Running
+                                                if item.reconnecting.is_some() =>
+                                            {
+                                                (
+                                                    txt.q_status_reconnecting.to_string(),
+                                                    Some(Color32::from_rgb(196, 120, 0)),
+                                                )
+                                            }
                                             TransferStatus::Running => (
                                                 match item.eta_secs {
                                                     Some(s) => {
@@ -7463,7 +8165,8 @@ impl RustScpApp {
                                             rt = rt.color(c);
                                         }
                                         let resp = ui.label(rt);
-                                        if let Some(err) = &item.error {
+                                        if let Some(err) = item.reconnecting.as_ref().or(item.error.as_ref())
+                                        {
                                             resp.on_hover_text(err);
                                         }
                                     });
@@ -7560,7 +8263,10 @@ impl RustScpApp {
                                                     q_act = Some(QueuePopupAct::Cancel(tab_id, item_id));
                                                 }
                                             }
-                                            TransferStatus::Failed | TransferStatus::Cancelled => {
+                                            // Its queue is closed together with the session.
+                                            TransferStatus::Failed | TransferStatus::Cancelled
+                                                if tab.connected =>
+                                            {
                                                 if icons::icon_button(
                                                     ui,
                                                     IconKind::Retry,
@@ -7835,7 +8541,7 @@ impl RustScpApp {
                                         RichText::new(format!(
                                             "[{}] {}",
                                             entry.time.format("%H:%M:%S"),
-                                            entry.message
+                                            shown_text(&entry.message)
                                         ))
                                         .monospace()
                                         .small()
@@ -7978,6 +8684,7 @@ impl RustScpApp {
 
         ui.horizontal(|ui| {
             if let Some(tab) = self.tabs.get(self.active_tab) {
+                let tab_id = tab.id;
                 if tab.connected {
                     let is_encrypted = tab.security_info.is_some();
                     let (sec_icon, sec_label, sec_color) = if is_encrypted {
@@ -8061,6 +8768,7 @@ impl RustScpApp {
                         }
                     }
                 }
+                self.show_unwatched_work(ui, tab_id, txt);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8108,21 +8816,32 @@ impl RustScpApp {
         }
     }
 
-    fn render_all_dialogs(&mut self, ctx: &egui::Context, txt: &UiText) {
-        let active_tab_id = self
-            .tabs
-            .get(self.active_tab)
-            .map(|t| t.id)
-            .unwrap_or_else(Uuid::nil);
+    /// Sessions of a workspace that went through a proxy or a tunnel, which is not stored with them.
+    /// They must not connect without it, so the user gets the first one in the Login dialog.
+    fn ask_for_routes(&mut self, mut sessions: Vec<(String, SessionConfig)>) {
+        if sessions.is_empty() {
+            return;
+        }
+        let txt = UiText::for_lang(self.prefs.lang);
+        let names: Vec<_> = sessions.iter().map(|(name, _)| name.clone()).collect();
+        let message = format!("{}: {}", join_names(&names), txt.ws_needs_route);
+        if sessions.len() > 1 {
+            // The dialog has room for only one of them.
+            self.log_error(message);
+        } else {
+            self.push_log(LogLevel::Warn, message);
+        }
+        let told = self.login_form.status_msg.take();
+        if let Some(told) = told.filter(|_| self.login_form.open && self.login_form.status_is_error) {
+            // Which sites of the workspace were left out for another reason.
+            self.log_error(told);
+        }
+        let (_, config) = sessions.swap_remove(0);
+        self.login_form.open_with(config, Some(txt.ws_needs_route));
+    }
 
-        // Login dialog
-        match show_login_dialog(
-            ctx,
-            &mut self.login_form,
-            &mut self.site_store,
-            &mut self.vault,
-            txt,
-        ) {
+    fn handle_login_action(&mut self, action: LoginAction, txt: &UiText) {
+        match action {
             LoginAction::None => {}
             LoginAction::OpenPreferences => {
                 self.prefs_dialog.open = true;
@@ -8138,85 +8857,27 @@ impl RustScpApp {
             }
             LoginAction::OpenSshTerminal(cfg) => {
                 let remote_dir = cfg.initial_remote_dir.clone().unwrap_or_default();
-                let _ = self.cmd_tx.send(UiCommand::OpenSshTerminal {
-                    config: cfg,
-                    remote_dir,
-                    program: self.terminal_program(),
-                });
+                self.open_ssh_terminals([(*cfg, remote_dir)]);
             }
             LoginAction::OpenSshTerminalMultiple(cfgs) => {
-                for cfg in cfgs {
-                    if matches!(cfg.protocol, Protocol::Sftp | Protocol::Scp) {
-                        let remote_dir = cfg.initial_remote_dir.clone().unwrap_or_default();
-                        let _ = self.cmd_tx.send(UiCommand::OpenSshTerminal {
-                            config: Box::new(cfg),
-                            remote_dir,
-                            program: self.terminal_program(),
-                        });
-                    }
-                }
+                let is_ssh =
+                    |cfg: &SessionConfig| matches!(cfg.protocol, Protocol::Sftp | Protocol::Scp);
+                self.open_ssh_terminals(cfgs.into_iter().filter(is_ssh).map(|cfg| {
+                    let remote_dir = cfg.initial_remote_dir.clone().unwrap_or_default();
+                    (cfg, remote_dir)
+                }));
             }
             LoginAction::Connect(config) => {
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    tab.site_id = self.login_form.selected_site_id;
-                    tab.color_hex = config.color_hex.clone();
-                    tab.config = Some((*config).clone());
-                    tab.last_config = Some((*config).clone());
-                    if let Some(local_init) = &config.initial_local_dir {
-                        let _ = self.cmd_tx.send(UiCommand::ListLocal {
-                            tab_id: tab.id,
-                            path: local_init.clone(),
-                        });
-                    }
-                    let _ = self.cmd_tx.send(UiCommand::Connect {
-                        tab_id: tab.id,
-                        config: *config,
-                    });
-                }
+                self.open_session(self.login_form.selected_site_id, *config, None);
             }
             LoginAction::ConnectMultiple(items) => {
-                for (idx, (site_id, cfg)) in items.into_iter().enumerate() {
-                    let reuse_active = idx == 0
-                        && self
-                            .tabs
-                            .get(self.active_tab)
-                            .is_some_and(|t| !t.connected);
-                    let tab_idx = if reuse_active {
-                        self.active_tab
-                    } else {
-                        let title = if cfg.name.is_empty() {
-                            format!("{}@{}", cfg.username, cfg.host)
-                        } else {
-                            cfg.name.clone()
-                        };
-                        let new_tab =
-                            SessionTab::new(title, txt.status_disconnected.into());
-                        self.tabs.push(new_tab);
-                        self.active_tab = self.tabs.len() - 1;
-                        self.active_tab
-                    };
-                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                        tab.site_id = site_id;
-                        tab.color_hex = cfg.color_hex.clone();
-                        tab.config = Some(cfg.clone());
-                        tab.last_config = Some(cfg.clone());
-                        let local_path = cfg
-                            .initial_local_dir
-                            .clone()
-                            .unwrap_or_else(|| tab.local_dir.clone());
-                        let _ = self.cmd_tx.send(UiCommand::ListLocal {
-                            tab_id: tab.id,
-                            path: local_path,
-                        });
-                        let _ = self.cmd_tx.send(UiCommand::Connect {
-                            tab_id: tab.id,
-                            config: cfg,
-                        });
-                    }
+                for (site_id, cfg) in items {
+                    self.open_session(site_id, cfg, None);
                 }
             }
             LoginAction::OpenWorkspace(ws) => {
-                for (idx, wt) in ws.tabs.into_iter().enumerate() {
+                let mut without_route = Vec::new();
+                for wt in ws.tabs {
                     let resolved: Option<(Option<Uuid>, SessionConfig)> = wt
                         .site_id
                         .and_then(|sid| self.site_store.list().iter().find(|s| s.id == sid))
@@ -8242,45 +8903,13 @@ impl RustScpApp {
                     if let Some(r) = wt.remote_dir.filter(|s| !s.trim().is_empty()) {
                         cfg.initial_remote_dir = Some(r);
                     }
-                    let reuse_active = idx == 0
-                        && self
-                            .tabs
-                            .get(self.active_tab)
-                            .is_some_and(|t| !t.connected);
-                    let tab_idx = if reuse_active {
-                        self.active_tab
+                    if wt.needs_route && site_id.is_none() {
+                        without_route.push((wt.site_name, cfg));
                     } else {
-                        let title = if !wt.site_name.is_empty() {
-                            wt.site_name
-                        } else if !cfg.name.is_empty() {
-                            cfg.name.clone()
-                        } else {
-                            format!("{}@{}", cfg.username, cfg.host)
-                        };
-                        let new_tab = SessionTab::new(title, txt.status_disconnected.into());
-                        self.tabs.push(new_tab);
-                        self.active_tab = self.tabs.len() - 1;
-                        self.active_tab
-                    };
-                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                        tab.site_id = site_id;
-                        tab.color_hex = cfg.color_hex.clone();
-                        tab.config = Some(cfg.clone());
-                        tab.last_config = Some(cfg.clone());
-                        let local_path = cfg
-                            .initial_local_dir
-                            .clone()
-                            .unwrap_or_else(|| tab.local_dir.clone());
-                        let _ = self.cmd_tx.send(UiCommand::ListLocal {
-                            tab_id: tab.id,
-                            path: local_path,
-                        });
-                        let _ = self.cmd_tx.send(UiCommand::Connect {
-                            tab_id: tab.id,
-                            config: cfg,
-                        });
+                        self.open_session(site_id, cfg, Some(wt.site_name));
                     }
                 }
+                self.ask_for_routes(without_route);
             }
             LoginAction::OpenAbout => {
                 self.about_open = true;
@@ -8289,100 +8918,41 @@ impl RustScpApp {
                 self.prefs_dialog.page = PrefsPage::Logging;
                 self.prefs_dialog.open = true;
             }
-            LoginAction::ExportFullBackup => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("RustSCP Backup", &["json"])
-                    .set_file_name("rustscp_backup.json")
-                    .save_file()
-                {
-                    let prefs_json = serde_json::to_value(&self.prefs).ok();
-                    match self
-                        .site_store
-                        .export_full_backup_json(self.custom_cmd_store.list(), prefs_json)
-                        .and_then(|json| {
-                            std::fs::write(&path, json.as_bytes()).map_err(Into::into)
-                        }) {
-                        Ok(()) => {
-                            let msg = format!("Exported full configuration backup to {}", path.display());
-                            self.login_form.status_msg = Some(msg.clone());
-                            self.login_form.status_is_error = false;
-                            self.logs.push(LogEntry {
-                                time: Local::now(),
-                                level: LogLevel::Success,
-                                message: msg,
-                            });
-                        }
-                        Err(e) => {
-                            let msg = format!("{}: {e}", txt.err_export_prefix);
-                            self.login_form.status_msg = Some(msg.clone());
-                            self.login_form.status_is_error = true;
-                            self.logs.push(LogEntry {
-                                time: Local::now(),
-                                level: LogLevel::Error,
-                                message: msg,
-                            });
-                        }
-                    }
-                }
-            }
-            LoginAction::ImportFullBackup(backup) => {
-                let FullConfigBackup {
-                    sites,
-                    workspaces,
-                    shared_bookmarks,
-                    shared_location_profiles,
-                    custom_commands,
-                    preferences,
-                    ..
-                } = backup;
-                let site_count = sites.len();
-                for mut site in sites {
-                    site.sanitize_plaintext_secrets();
-                    self.site_store.upsert_importing(site);
-                }
-                for ws in workspaces {
-                    self.site_store.upsert_workspace(ws);
-                }
-                for bm in shared_bookmarks {
-                    self.site_store.add_shared_bookmark(bm);
-                }
-                for lp in shared_location_profiles {
-                    self.site_store.add_shared_location_profile(lp);
-                }
-                if !custom_commands.is_empty() {
-                    for cmd in custom_commands {
-                        self.custom_cmd_store.upsert(cmd);
-                    }
-                    let _ = self.custom_cmd_store.save();
-                }
-                if let Some(prefs_val) = preferences {
-                    if let Ok(loaded_prefs) = serde_json::from_value::<AppPreferences>(prefs_val) {
-                        self.prefs = loaded_prefs;
-                        self.persist_prefs();
-                        self.sync_prefs_runtime();
-                    }
-                }
-                let _ = self.site_store.save();
-                let msg = format!("{} ({site_count})", txt.msg_imported_sites);
-                self.login_form.status_msg = Some(msg.clone());
-                self.login_form.status_is_error = false;
-                self.logs.push(LogEntry {
-                    time: Local::now(),
-                    level: LogLevel::Success,
-                    message: msg,
-                });
-            }
+            LoginAction::Import(kind) => self.start_import(kind),
+            LoginAction::Export(full) => self.start_export(full),
+            LoginAction::Unlock(password) => self.unlock_from_login(&password, txt),
             LoginAction::SetShowLoginOnStartup(show) => {
                 self.prefs.show_login_on_startup = show;
                 self.login_form.show_login_on_startup = show;
                 self.persist_prefs();
             }
         }
+    }
+
+    fn render_all_dialogs(&mut self, ctx: &egui::Context, txt: &UiText) {
+        let active_tab_id = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.id)
+            .unwrap_or_else(Uuid::nil);
+
+        // Login dialog
+        self.login_form.blocked = self.site_dialogs.any_open();
+        let action = show_login_dialog(
+            ctx,
+            &mut self.login_form,
+            &mut self.site_store,
+            &mut self.vault,
+            txt,
+        );
+        self.take_vault_request();
+        self.handle_login_action(action, txt);
 
         // Advanced Site Settings dialog
         show_advanced_site_dialog(ctx, &mut self.login_form, txt);
 
         // Host Key Verification dialog (FIFO queue for concurrent multi-site logins)
+        self.pending_hostkeys.retain(|prompt| !prompt.responder.is_closed());
         if let Some(front) = self.pending_hostkeys.pop_front() {
             let mut slot = Some(front);
             show_host_key_dialog(ctx, &mut slot, txt);
@@ -8395,7 +8965,15 @@ impl RustScpApp {
         if self.pending_hostkeys.is_empty() {
             show_auth_dialog(ctx, &mut self.pending_auth, txt);
         }
+        self.render_site_dialogs(ctx, txt);
+        self.show_unsolved_watch_errors(ctx, txt);
+        for message in &mut self.error_messages {
+            if let Cow::Owned(shown) = shown_text(message) {
+                *message = shown;
+            }
+        }
         show_error_dialog(ctx, &mut self.error_messages, txt);
+        self.render_edit_dialogs(ctx, txt);
 
         // Interactive Overwrite Confirmation Prompt
         show_overwrite_prompt_dialog(ctx, &mut self.overwrite_prompt, txt);
@@ -8403,57 +8981,13 @@ impl RustScpApp {
         // Foreground Transfer Progress Modal
         match show_foreground_progress_dialog(ctx, &mut self.fg_progress, txt) {
             ForegroundProgressAction::None => {}
-            ForegroundProgressAction::Cancel(item_id) => {
-                self.fg_pending_queue.clear();
-                let _ = self
-                    .cmd_tx
-                    .send(UiCommand::ForegroundTransferCancel { item_id });
-            }
+            ForegroundProgressAction::Cancel(item_id) => self.cancel_foreground(item_id),
             ForegroundProgressAction::SetSpeed(item_id, speed_limit_bps) => {
-                let _ = self.cmd_tx.send(UiCommand::ForegroundTransferSetSpeed {
-                    item_id,
-                    speed_limit_bps,
-                });
+                self.set_foreground_speed(item_id, speed_limit_bps);
             }
-            ForegroundProgressAction::ProceedInBackground => {
-                // Enqueue any remaining items into the background transfer queue
-                self.prefs.show_queue_panel = true;
-                self.bottom_tab_queue = true;
-                while let Some(rem) = self.fg_pending_queue.pop_front() {
-                    let cmd = match (rem.direction, rem.delete_source) {
-                        (TransferDirection::Upload, true) => UiCommand::MoveLocalToRemote {
-                            tab_id: rem.tab_id,
-                            local: PathBuf::from(rem.source),
-                            remote: rem.destination,
-                            is_dir: rem.is_dir,
-                            options: rem.options,
-                        },
-                        (TransferDirection::Upload, false) => UiCommand::Upload {
-                            tab_id: rem.tab_id,
-                            local: PathBuf::from(rem.source),
-                            remote: rem.destination,
-                            is_dir: rem.is_dir,
-                            options: rem.options,
-                        },
-                        (TransferDirection::Download, true) => UiCommand::MoveRemoteToLocal {
-                            tab_id: rem.tab_id,
-                            remote: rem.source,
-                            local: PathBuf::from(rem.destination),
-                            is_dir: rem.is_dir,
-                            options: rem.options,
-                        },
-                        (TransferDirection::Download, false) => UiCommand::Download {
-                            tab_id: rem.tab_id,
-                            remote: rem.source,
-                            local: PathBuf::from(rem.destination),
-                            is_dir: rem.is_dir,
-                            options: rem.options,
-                        },
-                    };
-                    let _ = self.cmd_tx.send(cmd);
-                }
-            }
+            ForegroundProgressAction::ProceedInBackground => self.hide_foreground(),
         }
+        self.render_reports(ctx, txt);
 
         // Keep Remote Directory Up to Date Dialog
         match show_keep_up_to_date_dialog(
@@ -8473,6 +9007,7 @@ impl RustScpApp {
                 self.kutd_dialog.active = true;
                 let _ = self.cmd_tx.send(UiCommand::ToggleKeepUpToDate {
                     tab_id,
+                    server: self.server_of(tab_id),
                     enable: true,
                     local_root,
                     remote_root,
@@ -8483,6 +9018,7 @@ impl RustScpApp {
                 self.kutd_dialog.active = false;
                 let _ = self.cmd_tx.send(UiCommand::ToggleKeepUpToDate {
                     tab_id,
+                    server: None,
                     enable: false,
                     local_root: PathBuf::from(&self.kutd_dialog.local_dir),
                     remote_root: self.kutd_dialog.remote_dir.clone(),
@@ -8493,20 +9029,28 @@ impl RustScpApp {
         }
 
         // Copy / Transfer Confirmation dialog
+        let options_of_transfer = self
+            .pending_transfer
+            .as_ref()
+            .map_or(&self.transfer_options, |pending| &pending.options);
         let copy_act =
-            show_copy_confirm_dialog(ctx, &mut self.copy_confirm, &self.transfer_options, txt);
-        if self.copy_confirm.open_transfer_settings {
-            self.copy_confirm.open_transfer_settings = false;
-            self.open_transfer_options();
+            show_copy_confirm_dialog(ctx, &mut self.copy_confirm, options_of_transfer, txt);
+        if std::mem::take(&mut self.copy_confirm.open_transfer_settings) {
+            self.open_options_of_pending_transfer();
         }
         if let CopyConfirmAction::Confirmed {
             target,
             background,
             delete_source,
+            save_settings,
         } = copy_act
         {
             if let Some(mut pending) = self.pending_transfer.take() {
                 pending.is_move = delete_source;
+                if save_settings {
+                    self.set_transfer_options(pending.options.clone());
+                    self.persist_transfer_options();
+                }
                 if background {
                     self.execute_transfer(pending, &target);
                 } else {
@@ -8518,12 +9062,7 @@ impl RustScpApp {
         }
 
         // Delete Confirmation dialog
-        if let Some(confirmed) = show_delete_confirm_dialog(
-            ctx,
-            &mut self.delete_confirm,
-            self.prefs.use_recycle_bin,
-            txt,
-        ) {
+        if let Some(confirmed) = show_delete_confirm_dialog(ctx, &mut self.delete_confirm, txt) {
             if confirmed {
                 if let Some(pending) = self.pending_delete.take() {
                     self.execute_delete(pending);
@@ -8535,58 +9074,56 @@ impl RustScpApp {
 
         // Find Files dialog
         let find_tab_id = self.find_dialog.owner_tab_id.unwrap_or(active_tab_id);
-        match show_find_dialog(ctx, &mut self.find_dialog, find_tab_id, &self.cmd_tx, txt) {
+        let session = self.server_of(find_tab_id);
+        let mut find_action =
+            show_find_dialog(ctx, &mut self.find_dialog, find_tab_id, session, &self.cmd_tx, txt);
+        // The results may be older than the session.
+        let found_on = self.find_dialog.server.clone();
+        if !matches!(find_action, FindDialogAction::None)
+            && !self.is_still_connected_to(find_tab_id, found_on.as_ref())
+        {
+            find_action = FindDialogAction::None;
+        }
+        match find_action {
             FindDialogAction::None => {}
-            FindDialogAction::GoTo(nav_dir) => {
-                self.navigate_remote_for_tab(find_tab_id, nav_dir, true);
-            }
+            FindDialogAction::GoTo { dir, file } => self.go_to_found(find_tab_id, dir, file),
             FindDialogAction::Download(entries) => {
                 if let Some(local_dir) = self.tab_by_id(find_tab_id).map(|t| t.local_dir.clone()) {
                     let opts = self.effective_transfer_options();
+                    let batch = TransferBatch::new();
                     for entry in entries {
                         let is_dir = entry.is_dir();
+                        let is_link = entry.kind == EntryKind::Symlink;
                         let local = local_dir.join(sanitize_windows_filename(&entry.name));
                         let _ = self.cmd_tx.send(UiCommand::Download {
                             tab_id: find_tab_id,
+                            server: found_on.clone(),
                             remote: entry.full_path,
                             local,
                             is_dir,
+                            is_link,
                             options: opts.clone(),
+                            batch: batch.clone(),
                         });
                     }
                 }
             }
             FindDialogAction::Edit(entry) => {
-                let _ = self.cmd_tx.send(UiCommand::ReadFileForEditor {
-                    tab_id: find_tab_id,
-                    path: entry.full_path,
-                    is_local: false,
-                    preferred_encoding: self.prefs.editor_default_encoding,
-                });
+                self.open_in_internal_editor(find_tab_id, entry.full_path, false);
             }
             FindDialogAction::Delete(entries) => {
                 let items: Vec<(String, bool)> = entries
                     .iter()
                     .map(|e| (e.full_path.clone(), e.is_dir()))
                     .collect();
-                let names: Vec<String> = entries.into_iter().map(|e| e.full_path).collect();
                 if !items.is_empty() {
-                    let pending = PendingDelete {
+                    self.delete_or_ask(PendingDelete {
                         tab_id: find_tab_id,
+                        server: found_on,
                         is_remote: true,
-                        use_trash: self.prefs.use_recycle_bin,
+                        use_trash: false,
                         items,
-                    };
-                    if self.prefs.confirm_delete {
-                        self.pending_delete = Some(pending);
-                        self.delete_confirm = DeleteConfirmState {
-                            open: true,
-                            is_remote: true,
-                            item_names: names,
-                        };
-                    } else {
-                        self.execute_delete(pending);
-                    }
+                    });
                 }
             }
         }
@@ -8614,6 +9151,9 @@ impl RustScpApp {
                 self.navigate_remote(remote, true);
             }
         }
+        if std::mem::take(&mut self.bookmarks_dialog.changed) {
+            self.save_sites();
+        }
 
         // Generate Session URL / Code dialog
         show_generate_url_dialog(ctx, &mut self.genurl_dialog, txt);
@@ -8621,10 +9161,12 @@ impl RustScpApp {
         // Multi-Page Preferences dialog
         let has_mp = self.site_store.has_master_password();
         if self.prefs_dialog.open && self.prefs_snapshot.is_none() {
-            self.prefs_snapshot = Some(Box::new((
-                self.prefs.clone(),
-                self.transfer_options.clone(),
-            )));
+            self.refresh_prefs();
+            self.prefs_snapshot = Some(Box::new(PrefsSnapshot {
+                prefs: self.prefs.clone(),
+                transfer_options: self.transfer_options.clone(),
+                transfer_options_before: self.transfer_opts_dialog.taken_back_to(),
+            }));
         }
         let prefs_action = show_preferences_dialog(
             ctx,
@@ -8638,7 +9180,10 @@ impl RustScpApp {
             // Edits are applied live as a preview, so everything but OK has to undo them.
             if let Some(before) = self.prefs_snapshot.take() {
                 if prefs_action != PreferencesAction::Applied {
-                    (self.prefs, self.transfer_options) = *before;
+                    self.prefs = before.prefs;
+                    self.transfer_options = before.transfer_options;
+                    self.transfer_opts_dialog
+                        .defaults_restored(&self.transfer_options, before.transfer_options_before);
                 }
             }
         }
@@ -8646,6 +9191,7 @@ impl RustScpApp {
             PreferencesAction::None => {}
             PreferencesAction::Applied => {
                 self.persist_transfer_options();
+                self.transfer_opts_dialog.defaults_changed(&self.transfer_options);
                 self.sync_prefs_runtime();
             }
             PreferencesAction::OpenCleanup => {
@@ -8655,58 +9201,16 @@ impl RustScpApp {
                 current,
                 new_password,
             } => {
-                if self.site_store.has_master_password()
-                    && !self.site_store.verify_master_password(&current)
-                {
-                    self.prefs_dialog.mp_status =
-                        Some((false, "Current master password is incorrect.".into()));
-                } else {
-                    let new_vault = Vault::from_master_password(&new_password);
-                    match self
-                        .site_store
-                        .reencrypt_all_secrets(&self.vault, &new_vault, true)
-                        .and_then(|()| self.site_store.save())
-                    {
-                        Ok(()) => {
-                            self.vault = new_vault;
-                            self.prefs_dialog.mp_current.clear();
-                            self.prefs_dialog.mp_new.clear();
-                            self.prefs_dialog.mp_confirm.clear();
-                            self.prefs_dialog.mp_status =
-                                Some((true, txt.login_msg_vault_updated.to_string()));
-                        }
-                        Err(e) => {
-                            self.prefs_dialog.mp_status = Some((false, e.to_string()));
-                        }
-                    }
-                }
+                let changed = self.site_store.change_master_password(
+                    &mut self.vault,
+                    &current,
+                    &new_password,
+                );
+                self.master_password_changed(changed, txt);
             }
             PreferencesAction::MasterPasswordRemove { current } => {
-                if !self.site_store.has_master_password()
-                    || !self.site_store.verify_master_password(&current)
-                {
-                    self.prefs_dialog.mp_status =
-                        Some((false, "Current master password is incorrect.".into()));
-                } else {
-                    let new_vault = Vault::new_machine_default();
-                    match self
-                        .site_store
-                        .reencrypt_all_secrets(&self.vault, &new_vault, false)
-                        .and_then(|()| self.site_store.save())
-                    {
-                        Ok(()) => {
-                            self.vault = new_vault;
-                            self.prefs_dialog.mp_current.clear();
-                            self.prefs_dialog.mp_new.clear();
-                            self.prefs_dialog.mp_confirm.clear();
-                            self.prefs_dialog.mp_status =
-                                Some((true, txt.login_msg_vault_updated.to_string()));
-                        }
-                        Err(e) => {
-                            self.prefs_dialog.mp_status = Some((false, e.to_string()));
-                        }
-                    }
-                }
+                let removed = self.site_store.remove_master_password(&mut self.vault, &current);
+                self.master_password_changed(removed, txt);
             }
         }
 
@@ -8723,6 +9227,7 @@ impl RustScpApp {
                 &local_dir,
                 &remote_dir,
                 &self.transfer_options,
+                self.prefs.use_recycle_bin,
                 &self.cmd_tx,
                 txt,
             );
@@ -8731,77 +9236,77 @@ impl RustScpApp {
         // Multi-Tab Internal Editor window
         match show_multi_editor_window(ctx, &mut self.multi_editor, txt) {
             MultiEditorAction::None => {}
-            MultiEditorAction::Save {
-                tab_id,
-                path,
-                is_local,
-                content,
-                encoding,
-            } => {
-                let _ = self.cmd_tx.send(UiCommand::WriteFileFromEditor {
-                    tab_id,
-                    path: path.clone(),
-                    is_local,
-                    content,
-                    encoding,
-                });
-                self.multi_editor.mark_saved(tab_id, &path, is_local);
-            }
+            MultiEditorAction::Save(save) => self.send_editor_save(save),
             MultiEditorAction::Reload {
+                token,
                 tab_id,
                 path,
-                is_local,
+                origin,
                 encoding,
             } => {
                 let _ = self.cmd_tx.send(UiCommand::ReadFileForEditor {
                     tab_id,
+                    server: None,
                     path,
-                    is_local,
+                    is_local: origin == DocOrigin::Local,
                     preferred_encoding: encoding,
+                    reload: Some((token, origin)),
                 });
             }
             MultiEditorAction::OpenExternal {
                 tab_id,
                 path,
-                is_local,
-            } => {
-                self.open_external_editor_for_path(tab_id, path, is_local);
-            }
+                origin,
+            } => match origin {
+                DocOrigin::Local => self.open_external_editor_for_path(tab_id, path, true, None),
+                DocOrigin::Remote(server) => {
+                    self.open_external_editor_for_path(tab_id, path, false, Some(server));
+                }
+            },
         }
 
         // Properties / Chmod dialog
         let props_tab_id = self.props_dialog.owner_tab_id.unwrap_or(active_tab_id);
-        show_properties_dialog(ctx, &mut self.props_dialog, props_tab_id, &self.cmd_tx, txt);
+        let (props, cmd_tx) = (&mut self.props_dialog, &self.cmd_tx);
+        if let Some(work) = show_properties_dialog(ctx, props, props_tab_id, cmd_tx, txt) {
+            self.start_remote_work(work);
+        }
 
         // Console / Remote Terminal dialog
-        let console_tab_id = self.console_dialog.owner_tab_id.unwrap_or(active_tab_id);
-        let (console_cwd, console_cfg) = self
-            .tab_by_id(console_tab_id)
-            .map(|t| (t.remote_dir.clone(), t.config.clone()))
-            .unwrap_or_else(|| ("/".to_string(), None));
-        if show_console_dialog(
-            ctx,
-            &mut self.console_dialog,
-            console_tab_id,
-            &console_cwd,
-            console_cfg.as_ref(),
-            &self.cmd_tx,
-            txt,
-        ) == ConsoleDialogAction::OpenSshTerminal
-        {
-            self.trigger_open_ssh_terminal_for_tab(console_tab_id);
-        }
+        self.render_console(ctx, active_tab_id, txt);
 
         // Transfer Options dialog
         let transfer_opts_were_open = self.transfer_opts_dialog.open;
-        show_transfer_options_dialog(
-            ctx,
-            &mut self.transfer_opts_dialog,
-            &mut self.transfer_options,
-            txt,
-        );
-        if transfer_opts_were_open && !self.transfer_opts_dialog.open {
-            self.persist_transfer_options();
+        if self.transfer_opts_dialog.for_transfer {
+            match &mut self.pending_transfer {
+                Some(pending) => {
+                    show_transfer_options_dialog(
+                        ctx,
+                        &mut self.transfer_opts_dialog,
+                        &mut pending.options,
+                        txt,
+                    );
+                }
+                // The transfer has been started or cancelled.
+                None => self.transfer_opts_dialog.open = false,
+            }
+        } else {
+            let is_confirmed = show_transfer_options_dialog(
+                ctx,
+                &mut self.transfer_opts_dialog,
+                &mut self.transfer_options,
+                txt,
+            );
+            if is_confirmed {
+                self.persist_transfer_options();
+            } else if transfer_opts_were_open && !self.transfer_opts_dialog.open {
+                // Changes from before the Preferences were opened do not come back with them.
+                if let Some(snapshot) = &mut self.prefs_snapshot {
+                    if snapshot.transfer_options_before.take().is_some() {
+                        snapshot.transfer_options.clone_from(&self.transfer_options);
+                    }
+                }
+            }
         }
 
         // Select / Unselect Files by Mask dialog
@@ -8822,27 +9327,13 @@ impl RustScpApp {
         ) {
             self.run_custom_command(cmd);
         }
+        if std::mem::take(&mut self.custom_cmds_dialog.changed) {
+            self.save_custom_commands();
+        }
 
         // Custom Command Parameter Prompt dialog
-        if show_custom_cmd_prompt_dialog(ctx, &mut self.custom_cmd_prompt, txt).is_some() {
-            let target_tab_id = self
-                .custom_cmd_prompt_tab_id
-                .take()
-                .unwrap_or(active_tab_id);
-            let show_results = self.custom_cmd_prompt_show_results;
-            let is_remote_cmd = self.custom_cmd_prompt_remote;
-            let expanded = rscp_core::expand_custom_command_for_target(
-                &self.custom_cmd_prompt.template,
-                &self.custom_cmd_prompt.remote_dir,
-                &self.custom_cmd_prompt.selected_names,
-                &self.custom_cmd_prompt.answers,
-                is_remote_cmd,
-            );
-            if is_remote_cmd {
-                self.execute_expanded_custom_command(target_tab_id, expanded, show_results);
-            } else {
-                self.execute_local_custom_command(target_tab_id, expanded, show_results);
-            }
+        if show_custom_cmd_prompt_dialog(ctx, &mut self.custom_cmd_prompt, txt) {
+            self.run_prompted_command();
         } else if !self.custom_cmd_prompt.open {
             self.custom_cmd_prompt_tab_id = None;
         }
@@ -8874,9 +9365,6 @@ impl RustScpApp {
         // About modal
         self.render_about_modal(ctx, txt);
 
-        // Close confirmation modal when open sessions exist
-        self.render_close_confirm_modal(ctx, txt);
-
         // Visual audit showcase: floating Remote Context Menu card
         if self.audit_context_menu_showcase {
             egui::Area::new(egui::Id::new("audit_context_menu_showcase"))
@@ -8899,73 +9387,12 @@ impl RustScpApp {
         }
     }
 
-    fn render_close_confirm_modal(&mut self, ctx: &egui::Context, txt: &UiText) {
-        if !self.close_confirm_open {
-            return;
-        }
-        let mut open = self.close_confirm_open;
-        let mut confirm_yes = false;
-        let mut confirm_no = false;
-
-        egui::Window::new(txt.act_quit)
-            .id(egui::Id::new("winscp_confirm_close_sessions_v1"))
-            .open(&mut open)
-            .default_pos(centered_window_pos(ctx, 420.0, 155.0))
-            .default_width(420.0)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    icons::draw_icon(ui, IconKind::Warning, 24.0);
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(txt.confirm_close_sessions_msg).wrap());
-                });
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if icons::dialog_button(
-                            ui,
-                            None,
-                            txt.btn_no,
-                            DialogBtnStyle::Standard,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            confirm_no = true;
-                        }
-                        if icons::dialog_button(
-                            ui,
-                            Some(IconKind::Quit),
-                            txt.btn_yes,
-                            DialogBtnStyle::Danger,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            confirm_yes = true;
-                        }
-                    });
-                });
-            });
-
-        if confirm_yes {
-            self.force_close_confirmed = true;
-            self.close_confirm_open = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if confirm_no || !open {
-            self.close_confirm_open = false;
-        }
-    }
-
     fn render_about_modal(&mut self, ctx: &egui::Context, txt: &UiText) {
         if !self.about_open {
             return;
         }
         let mut open = self.about_open;
+        let keys = dialog_keys(ctx, "rustscp_about_dialog_v2");
         let mut win = egui::Window::new(txt.about_title)
             .id(egui::Id::new("rustscp_about_dialog_v2"))
             .open(&mut open)
@@ -9049,7 +9476,7 @@ impl RustScpApp {
                 });
             });
         });
-        self.about_open = self.about_open && open;
+        self.about_open = self.about_open && open && !keys.enter && !keys.escape;
     }
 
     fn render_input_modal(&mut self, ctx: &egui::Context, txt: &UiText) {
@@ -9058,7 +9485,8 @@ impl RustScpApp {
         }
         let mut open = self.input_dialog.open;
         let mut submit = false;
-        let mut cancel = false;
+        let keys = dialog_keys(ctx, "winscp_prompt_input_dialog_v2");
+        let mut cancel = keys.escape;
 
         let header_icon = match self.input_dialog.kind {
             PromptKind::MkdirLocal | PromptKind::MkdirRemote => IconKind::NewFolder,
@@ -9108,7 +9536,7 @@ impl RustScpApp {
             } else {
                 Color32::from_rgb(189, 189, 189)
             };
-            let mut enter_primary = false;
+            let mut enter_primary = keys.enter;
             let mut enter_secondary = false;
 
             Frame::group(ui.style())
@@ -9128,7 +9556,7 @@ impl RustScpApp {
                         resp.request_focus();
                         self.input_dialog.just_opened = false;
                     }
-                    enter_primary = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    enter_primary |= resp.lost_focus() && keys.enter_in_text;
 
                     if let Some(sec_lbl) = &self.input_dialog.secondary_label {
                         ui.add_space(6.0);
@@ -9138,8 +9566,7 @@ impl RustScpApp {
                             TextEdit::singleline(&mut self.input_dialog.secondary_value)
                                 .desired_width(f32::INFINITY),
                         );
-                        enter_secondary =
-                            r2.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        enter_secondary = r2.lost_focus() && keys.enter_in_text;
                     }
                 });
 
@@ -9184,6 +9611,11 @@ impl RustScpApp {
             let sec = self.input_dialog.secondary_value.trim().to_string();
             let kind = std::mem::take(&mut self.input_dialog.kind);
             let target_tab_id = self.input_dialog.tab_id;
+            let server = self.input_dialog.server.take();
+            if kind.is_remote() && !self.is_still_connected_to(target_tab_id, server.as_ref()) {
+                self.input_dialog.open = false;
+                return;
+            }
             match kind {
                 PromptKind::RenameTab(tid) => {
                     if let Some(tab) = self.tab_by_id_mut(tid) {
@@ -9195,15 +9627,14 @@ impl RustScpApp {
                         .tabs
                         .iter()
                         .map(|t| {
-                            let url = t
-                                .last_config
-                                .as_ref()
-                                .or(t.config.as_ref())
-                                .map(|c| rscp_script::generate_session_url(c, false));
+                            let config = t.last_config.as_ref().or(t.config.as_ref());
                             WorkspaceTabEntry {
+                                // Of a saved site as well, which can be deleted later on.
+                                needs_route: config.is_some_and(needs_route),
                                 site_id: t.site_id,
                                 site_name: t.display_title().to_string(),
-                                session_url: url,
+                                session_url: config
+                                    .map(|c| rscp_script::generate_session_url(c, false)),
                                 local_dir: Some(t.local_dir.to_string_lossy().into_owned()),
                                 remote_dir: Some(t.remote_dir.clone()),
                             }
@@ -9217,12 +9648,9 @@ impl RustScpApp {
                         created_at: Utc::now(),
                     };
                     self.site_store.upsert_workspace(ws);
-                    let _ = self.site_store.save();
-                    self.logs.push(LogEntry {
-                        time: Local::now(),
-                        level: LogLevel::Success,
-                        message: format!("Saved workspace '{val}'."),
-                    });
+                    if self.save_sites() {
+                        self.push_log(LogLevel::Success, format!("Saved workspace '{val}'."));
+                    }
                 }
                 other_kind => {
                     if let Some((tab_id, local_dir, remote_dir)) = self
@@ -9231,21 +9659,27 @@ impl RustScpApp {
                     {
                         match other_kind {
                             PromptKind::MkdirLocal if !val.is_empty() => {
-                                let _ = self.cmd_tx.send(UiCommand::MkdirLocal {
-                                    tab_id,
-                                    path: local_dir.join(val),
-                                });
+                                let path = local_dir.join(val);
+                                let new = path.to_string_lossy().into_owned();
+                                self.expect_new_entry(tab_id, ActivePane::Local, &new);
+                                let _ =
+                                    self.cmd_tx.send(UiCommand::MkdirLocal { tab_id, path });
                             }
                             PromptKind::MkdirRemote if !val.is_empty() => {
+                                let path = join_remote_path(&remote_dir, &val);
+                                self.expect_new_entry(tab_id, ActivePane::Remote, &path);
                                 let _ = self.cmd_tx.send(UiCommand::MkdirRemote {
                                     tab_id,
-                                    path: join_remote_path(&remote_dir, &val),
+                                    server,
+                                    path,
                                 });
                             }
                             PromptKind::NewFileLocal if !val.is_empty() => {
                                 let path = local_dir.join(sanitize_windows_filename(&val));
                                 match std::fs::File::create_new(&path) {
                                     Ok(_) => {
+                                        let new = path.to_string_lossy();
+                                        self.expect_new_entry(tab_id, ActivePane::Local, &new);
                                         let _ = self.cmd_tx.send(UiCommand::ListLocal {
                                             tab_id,
                                             path: local_dir,
@@ -9258,7 +9692,6 @@ impl RustScpApp {
                             }
                             PromptKind::NewFileRemote if !val.is_empty() => {
                                 let remote_path = join_remote_path(&remote_dir, &val);
-                                let enc = self.prefs.editor_default_encoding;
                                 let exists = self.tab_by_id(tab_id).is_some_and(|t| {
                                     val.contains('/')
                                         || t.remote_entries.iter().any(|e| e.name == val)
@@ -9269,33 +9702,27 @@ impl RustScpApp {
                                     self.edit_file(tab_id, remote_path, false);
                                     return;
                                 }
-                                let _ = self.cmd_tx.send(UiCommand::WriteFileFromEditor {
+                                self.expect_new_entry(tab_id, ActivePane::Remote, &remote_path);
+                                let _ = self.cmd_tx.send(UiCommand::CreateRemoteFile {
                                     tab_id,
-                                    path: remote_path.clone(),
-                                    is_local: false,
-                                    content: String::new(),
-                                    encoding: enc,
+                                    server,
+                                    path: remote_path,
+                                    encoding: self.prefs.editor_default_encoding,
                                 });
-                                self.multi_editor.open_or_focus_doc(
-                                    tab_id,
-                                    remote_path,
-                                    false,
-                                    String::new(),
-                                    enc,
-                                    false,
-                                );
                             }
                             PromptKind::RenameLocal(from) if !val.is_empty() => {
                                 let to = from
                                     .parent()
                                     .unwrap_or(&local_dir)
                                     .join(sanitize_windows_filename(&val));
+                                let new = to.to_string_lossy();
+                                self.expect_new_entry(tab_id, ActivePane::Local, &new);
                                 let _ = self
                                     .cmd_tx
                                     .send(UiCommand::RenameLocal { tab_id, from, to });
                             }
                             PromptKind::MoveRemoteTo(items) if !val.is_empty() => {
-                                self.execute_move_remote(tab_id, items, &val);
+                                self.execute_move_remote(tab_id, server, items, &val);
                             }
                             PromptKind::RenameRemote(from)
                                 if !val.is_empty() =>
@@ -9306,9 +9733,13 @@ impl RustScpApp {
                                 } else {
                                     join_remote_path(&parent, &val)
                                 };
-                                let _ = self
-                                    .cmd_tx
-                                    .send(UiCommand::RenameRemote { tab_id, from, to });
+                                self.expect_new_entry(tab_id, ActivePane::Remote, &to);
+                                self.start_remote_work(UiCommand::RenameRemote {
+                                    id: Uuid::new_v4(),
+                                    tab_id,
+                                    server,
+                                    items: vec![(from, to)],
+                                });
                             }
                             PromptKind::DuplicateRemote(from) if !val.is_empty() => {
                                 let parent = parent_remote_path(&from);
@@ -9317,14 +9748,21 @@ impl RustScpApp {
                                 } else {
                                     join_remote_path(&parent, &val)
                                 };
-                                let _ = self
-                                    .cmd_tx
-                                    .send(UiCommand::DuplicateRemote { tab_id, from, to });
+                                self.expect_new_entry(tab_id, ActivePane::Remote, &to);
+                                self.start_remote_work(UiCommand::DuplicateRemote {
+                                    id: Uuid::new_v4(),
+                                    tab_id,
+                                    server,
+                                    from,
+                                    to,
+                                });
                             }
                             PromptKind::CreateSymlink if !val.is_empty() && !sec.is_empty() => {
                                 let link_path = join_remote_path(&remote_dir, &val);
+                                self.expect_new_entry(tab_id, ActivePane::Remote, &link_path);
                                 let _ = self.cmd_tx.send(UiCommand::CreateSymlink {
                                     tab_id,
+                                    server,
                                     target: sec,
                                     link_path,
                                     replaces: None,
@@ -9339,8 +9777,10 @@ impl RustScpApp {
                                 } else {
                                     join_remote_path(&parent, &val)
                                 };
+                                self.expect_new_entry(tab_id, ActivePane::Remote, &new_link);
                                 let _ = self.cmd_tx.send(UiCommand::CreateSymlink {
                                     tab_id,
+                                    server,
                                     target: sec,
                                     link_path: new_link,
                                     replaces: Some(old_link),
@@ -9361,6 +9801,7 @@ impl RustScpApp {
 impl eframe::App for RustScpApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.filter_raw_input(ctx, raw_input);
+        self.keyboard.route(ctx, raw_input, self.raw_keys.has_just_got_focus());
     }
 
     fn on_exit(&mut self) {
@@ -9368,7 +9809,14 @@ impl eframe::App for RustScpApp {
             for idx in 0..self.tabs.len() {
                 self.remember_directories(idx);
             }
+            // Transfers stop in an orderly way, and leave no incomplete files where it can be helped.
+            let (done, closed) = std::sync::mpsc::channel();
+            if self.cmd_tx.send(UiCommand::Shutdown { done }).is_ok() {
+                // A session takes up to 11 seconds when its server does not answer.
+                let _ = closed.recv_timeout(Duration::from_secs(12));
+            }
         }
+        self.edited.close(None);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -9378,18 +9826,21 @@ impl eframe::App for RustScpApp {
             return;
         }
 
-        // Confirm closing application when open sessions exist
+        // Confirm closing application when open sessions or unsaved documents exist
         if self.audit.is_none()
-            && self.prefs.confirm_close_open_sessions
-            && !self.force_close_confirmed
             && ctx.input(|i| i.viewport().close_requested())
-            && self.tabs.iter().any(|t| t.connected)
+            && self.asks_before_closing()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_confirm_open = true;
         }
 
         self.drain_events();
+        self.follow_other_windows(&ctx);
+        if self.prefs.view_mode == ViewMode::Explorer {
+            // Nothing may be done with files of the panel that is not there.
+            self.active_pane = ActivePane::Remote;
+        }
+        self.forget_hidden_selections();
 
         // Periodic auto-refresh timer for active connected remote pane
         if self.audit.is_none() && self.prefs.auto_refresh_secs > 0 {
@@ -9639,6 +10090,7 @@ impl eframe::App for RustScpApp {
 
         // 7. All Dialogs
         self.render_all_dialogs(&ctx, txt);
+        self.keyboard.end_frame(&ctx);
 
         // 8. Visual audit screenshot stepping
         self.process_audit_post_frame(&ctx);
@@ -9792,6 +10244,7 @@ fn render_file_table(
     entries: &[RemoteEntry],
     selected: &mut HashSet<usize>,
     anchor: &mut Option<usize>,
+    reveal: &mut Reveal,
     filter: &str,
     prefs: &mut AppPreferences,
     sort_col: &mut SortColumn,
@@ -9822,7 +10275,9 @@ fn render_file_table(
         context_action: None,
         prefs_changed: false,
         dir_rows: Vec::new(),
+        page_rows: 0,
     };
+    let row_to_show = reveal.take_row(entries, &visible);
 
     let mut active_cols = vec![FileTableCol::Name];
     if prefs.col_show_ext {
@@ -9879,6 +10334,7 @@ fn render_file_table(
         .auto_shrink([false, true])
         .show(ui, |ui| {
     ui.set_min_width(columns_w.max(table_avail_w));
+    let row_gap = ui.spacing().item_spacing.y;
     let mut builder = TableBuilder::new(ui)
         .id_salt((id_salt, col_mask))
         .striped(true)
@@ -9886,7 +10342,13 @@ fn render_file_table(
         .auto_shrink([false, false])
         .min_scrolled_height(body_h)
         .max_scroll_height(body_h)
+        // Every key press would start from where the animation of the one before happens to be.
+        .animate_scrolling(false)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    if let Some(row) = row_to_show {
+        // Not further than needed.
+        builder = builder.scroll_to_row(row, None);
+    }
 
     for &col in &active_cols {
         builder = match col {
@@ -9902,7 +10364,7 @@ fn render_file_table(
         };
     }
 
-    builder
+    let shown = builder
         .sense(Sense::click_and_drag())
         .header(header_h, |mut header| {
             for &col in &active_cols {
@@ -10032,10 +10494,10 @@ fn render_file_table(
                         FileTableCol::Name => {
                             row.col(|ui| {
                                 icons::draw_icon(ui, icons::icon_for_entry(entry), 14.0);
-                                let display_name = if let Some(target) = &entry.symlink_target {
-                                    format!("{} -> {}", entry.name, target)
-                                } else {
-                                    entry.name.clone()
+                                let name = shown_name(&entry.name);
+                                let display_name = match &entry.symlink_target {
+                                    Some(target) => format!("{name} -> {}", shown_name(target)),
+                                    None => name.into_owned(),
                                 };
                                 ui.label(display_name);
                             });
@@ -10046,7 +10508,7 @@ fn render_file_table(
                                     ui.label("");
                                 } else {
                                     ui.label(
-                                        RichText::new(entry.extension())
+                                        RichText::new(shown_name(entry.extension()))
                                             .small()
                                             .color(colors.muted_text),
                                     );
@@ -10221,6 +10683,7 @@ fn render_file_table(
                 });
             });
         });
+    res.page_rows = ((shown.inner_rect.height() + row_gap) / (row_h + row_gap)) as usize;
 
         });
 
@@ -10507,7 +10970,7 @@ fn entry_type_label(entry: &RemoteEntry, txt: &UiText) -> String {
             if ext.is_empty() {
                 txt.type_file.to_string()
             } else {
-                format!("{} {}", ext.to_ascii_uppercase(), txt.type_file)
+                format!("{} {}", shown_name(ext).to_ascii_uppercase(), txt.type_file)
             }
         }
     }
@@ -10530,16 +10993,14 @@ fn render_pane_status_bar(
 
     let mut hidden_count = 0usize;
     let mut filtered_count = 0usize;
-    let trimmed_filter = filter.trim();
+    let shown = ShownEntries::new(filter, show_hidden);
     for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
         }
-        if !show_hidden && entry.name.starts_with('.') {
+        if shown.hides(entry) {
             hidden_count += 1;
-            continue;
-        }
-        if !trimmed_filter.is_empty() && !matches_entry_filter(entry, trimmed_filter) {
+        } else if !shown.shows(entry) {
             filtered_count += 1;
         }
     }
@@ -10694,7 +11155,7 @@ fn render_local_tree_node(
                 }
                 render_local_tree_node(
                     ui,
-                    &child.name,
+                    &shown_name(&child.name),
                     &child_path,
                     depth + 1,
                     current_dir,
@@ -10771,7 +11232,7 @@ fn render_tree_node(
                 }
                 render_tree_node(
                     ui,
-                    &child.name,
+                    &shown_name(&child.name),
                     &child_path,
                     depth + 1,
                     current_dir,
@@ -10786,6 +11247,59 @@ fn render_tree_node(
     }
 }
 
+/// A name or path of a server as the user can read it. When it is not UTF-8, it is shown in the code
+/// page of Windows, like in the original. Only for showing: it does not lead to the file.
+pub(crate) fn shown_name(name: &str) -> Cow<'_, str> {
+    show_raw_parts(name, |c| c == '/')
+}
+
+/// The same for a message, where only the names in it can be something else than UTF-8.
+pub(crate) fn shown_text(text: &str) -> Cow<'_, str> {
+    show_raw_parts(text, |c| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"'))
+}
+
+fn show_raw_parts(text: &str, is_separator: impl Fn(char) -> bool) -> Cow<'_, str> {
+    fn show(part: &str, shown: &mut String) {
+        if has_raw_bytes(part) {
+            shown.push_str(&rscp_win_shell::decode_ansi(&encode_name(part)));
+        } else {
+            shown.push_str(part);
+        }
+    }
+    if !has_raw_bytes(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut shown = String::with_capacity(text.len());
+    let (mut start, mut is_after_raw) = (0, false);
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        // A backslash can also be the second byte of a character in the code page.
+        if is_separator(c) || (c == '\\' && !is_after_raw) {
+            show(&text[start..at], &mut shown);
+            shown.push(c);
+            start = end;
+        }
+        is_after_raw = has_raw_bytes(&text[at..end]);
+    }
+    show(&text[start..], &mut shown);
+    Cow::Owned(shown)
+}
+
+/// The path that is meant by a text in the path bar, which shows `current` in a readable form.
+fn typed_remote_path(typed: &str, current: &str) -> String {
+    if !has_raw_bytes(current) {
+        return typed.to_string();
+    }
+    let mut known = current.split('/');
+    let mut is_same = true;
+    let names = typed.split('/').map(|part| {
+        let name = known.next().filter(|name| is_same && shown_name(name) == part);
+        is_same = name.is_some();
+        name.unwrap_or(part)
+    });
+    names.collect::<Vec<_>>().join("/")
+}
+
 fn primary_selected_index(selected: &HashSet<usize>, anchor: Option<usize>) -> Option<usize> {
     if let Some(a) = anchor {
         if selected.contains(&a) {
@@ -10795,22 +11309,66 @@ fn primary_selected_index(selected: &HashSet<usize>, anchor: Option<usize>) -> O
     selected.iter().copied().min()
 }
 
-fn matches_entry_filter(entry: &RemoteEntry, trimmed_filter: &str) -> bool {
-    if trimmed_filter.is_empty() {
-        return true;
+/// Every letter that is typed into a filter starts from what was selected before the first one.
+fn follow_filter(
+    field: &egui::Response,
+    entries: &[RemoteEntry],
+    selected: &mut HashSet<usize>,
+    before: &mut Option<HashSet<String>>,
+) {
+    if field.changed() {
+        let paths = || {
+            let selected = selected.iter().filter_map(|index| entries.get(*index));
+            selected.map(|entry| entry.full_path.clone()).collect()
+        };
+        let before = before.get_or_insert_with(paths);
+        let entries = entries.iter().enumerate();
+        *selected = entries
+            .filter(|(_, entry)| before.contains(&entry.full_path))
+            .map(|(index, _)| index)
+            .collect();
+    } else if !field.has_focus() {
+        *before = None;
     }
-    if trimmed_filter.contains(['*', '?', ';', '|', '<', '>']) {
-        FileMask::parse(trimmed_filter).matches_entry(
-            &entry.name,
-            entry.is_dir(),
-            Some(entry.size),
-            entry.modified,
-        )
-    } else {
-        entry
-            .name
-            .to_ascii_lowercase()
-            .contains(&trimmed_filter.to_ascii_lowercase())
+}
+
+/// Which entries are shown in a panel.
+struct ShownEntries {
+    show_hidden: bool,
+    /// The filter, when it is more than a part of a name.
+    mask: Option<FileMask>,
+    part_of_name: String,
+}
+
+impl ShownEntries {
+    fn new(filter: &str, show_hidden: bool) -> Self {
+        let filter = filter.trim();
+        Self {
+            show_hidden,
+            mask: filter
+                .contains(['*', '?', ';', '|', '<', '>'])
+                .then(|| FileMask::parse(filter)),
+            part_of_name: filter.to_ascii_lowercase(),
+        }
+    }
+
+    /// Whether it is a hidden file, and these are not shown.
+    fn hides(&self, entry: &RemoteEntry) -> bool {
+        !self.show_hidden && entry.name.starts_with('.')
+    }
+
+    fn shows(&self, entry: &RemoteEntry) -> bool {
+        if entry.name == "." || entry.name == ".." || self.hides(entry) {
+            return false;
+        }
+        // The filter is typed for what can be read in the panel.
+        let name = shown_name(&entry.name);
+        match &self.mask {
+            Some(mask) => {
+                mask.matches_entry(&name, entry.is_dir(), Some(entry.size), entry.modified)
+            }
+            None => name.to_ascii_lowercase().contains(&self.part_of_name),
+        }
     }
 }
 
@@ -10823,29 +11381,9 @@ fn sorted_visible_indices(
     natural: bool,
     txt: &UiText,
 ) -> Vec<usize> {
-    let trimmed = filter.trim();
-    let parsed_mask = (!trimmed.is_empty() && trimmed.contains(['*', '?', ';', '|', '<', '>']))
-        .then(|| FileMask::parse(trimmed));
-    let filter_low = trimmed.to_ascii_lowercase();
-
-    let mut visible: Vec<usize> = (0..entries.len())
-        .filter(|&i| {
-            let entry = &entries[i];
-            if entry.name == "." || entry.name == ".." {
-                return false;
-            }
-            if !show_hidden && entry.name.starts_with('.') {
-                return false;
-            }
-            if trimmed.is_empty() {
-                true
-            } else if let Some(mask) = &parsed_mask {
-                mask.matches_entry(&entry.name, entry.is_dir(), Some(entry.size), entry.modified)
-            } else {
-                entry.name.to_ascii_lowercase().contains(&filter_low)
-            }
-        })
-        .collect();
+    let shown = ShownEntries::new(filter, show_hidden);
+    let mut visible: Vec<usize> =
+        (0..entries.len()).filter(|&i| shown.shows(&entries[i])).collect();
 
     visible.sort_by(|&a, &b| {
         let ea = &entries[a];
@@ -10978,9 +11516,242 @@ pub(crate) fn resolve_transfer_destination_local(
 
 #[cfg(test)]
 mod tests {
+    use super::commands::tests::{sent, Headless};
     use super::*;
-    use rscp_core::{HostKeyDecision, HostKeyInfo};
+    use rscp_core::{decode_name, HostKeyDecision, HostKeyInfo, ProxyConfig};
     use tokio::sync::oneshot;
+
+    /// A name in GBK: the first two characters of it are not UTF-8.
+    const GBK_NAME: &[u8] = b"\xCE\xE4\xC1\xD6.txt";
+
+    fn file(dir: &str, name: &[u8]) -> RemoteEntry {
+        let name = decode_name(name);
+        RemoteEntry {
+            full_path: join_remote_path(dir, &name),
+            name,
+            kind: EntryKind::File,
+            size: 1,
+            modified: None,
+            permissions: None,
+            owner: None,
+            group: None,
+            symlink_target: None,
+            time_precision: Default::default(),
+        }
+    }
+
+    /// Host and tab of the session that is opened next.
+    fn connected_host(cmd: UiCommand) -> Option<String> {
+        match cmd {
+            UiCommand::Connect { config, .. } => Some(config.host),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_are_shown_in_the_code_page() {
+        let readable = rscp_win_shell::decode_ansi(GBK_NAME);
+        let name = decode_name(GBK_NAME);
+        assert_eq!(shown_name(&name), readable);
+        assert!(!has_raw_bytes(&readable));
+        let usual = "/Tài liệu/báo cáo.txt";
+        assert!(matches!(shown_name(usual), Cow::Borrowed(text) if text == usual));
+
+        // The other parts are UTF-8, and stay so.
+        assert_eq!(shown_name(&format!("/Tài liệu/{name}")), format!("/Tài liệu/{readable}"));
+        assert_eq!(shown_text(&format!("Lỗi: '/a/{name}'")), format!("Lỗi: '/a/{readable}'"));
+        let local = format!("C:\\Tải về\\{name}");
+        assert_eq!(shown_name(&local), format!("C:\\Tải về\\{readable}"));
+        // The backslash belongs to the character before it.
+        let tricky = decode_name(b"\x81\\x");
+        assert_eq!(shown_name(&tricky), rscp_win_shell::decode_ansi(b"\x81\\x"));
+    }
+
+    #[test]
+    fn path_bar_leads_back_to_the_name_of_the_server() {
+        let dir = format!("/Tài liệu/{}", decode_name(b"\xCE\xE4"));
+        let shown = shown_name(&dir).into_owned();
+        assert_ne!(shown, dir);
+        assert_eq!(typed_remote_path(&shown, &dir), dir);
+        assert_eq!(typed_remote_path(&format!("{shown}/sub"), &dir), format!("{dir}/sub"));
+        assert_eq!(typed_remote_path("/Tài liệu", &dir), "/Tài liệu");
+        assert_eq!(typed_remote_path("/other/x", &dir), "/other/x");
+        // Only at the same place.
+        let name = shown.rsplit('/').next().unwrap();
+        assert_eq!(typed_remote_path(&format!("/x/{name}"), &dir), format!("/x/{name}"));
+        assert_eq!(typed_remote_path("/a/b", "/a"), "/a/b");
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_can_be_read_and_used() {
+        let mut ui = Headless::new();
+        let (events, mut commands) = ui.detach_backend();
+        let tab_id = ui.app.tabs[0].id;
+        let dir = format!("/{}", decode_name(b"\xCE\xE4"));
+        let entry = file(&dir, GBK_NAME);
+        let readable = rscp_win_shell::decode_ansi(GBK_NAME);
+        let _ = events.send(AppEvent::RemoteListing {
+            tab_id,
+            path: dir.clone(),
+            entries: vec![entry.clone()],
+        });
+        let _ = events.send(AppEvent::Log {
+            level: LogLevel::Error,
+            message: format!("Cannot delete '{}'", entry.full_path),
+        });
+        ui.settle();
+        assert!(ui.shows(&readable) && ui.shows(&shown_name(&dir)));
+        let shown_path = shown_name(&entry.full_path);
+        assert_eq!(ui.app.error_messages, [format!("Cannot delete '{shown_path}'")]);
+        ui.app.bottom_tab_queue = false;
+        ui.app.error_messages.clear();
+        ui.settle();
+        assert!(ui.shows_part(&format!("Cannot delete '{shown_path}'")), "session log");
+
+        // What goes to the server is still the name that it has there.
+        ui.app.tabs[0].remote_filter = readable.chars().take(1).collect();
+        ui.app.active_pane = ActivePane::Remote;
+        ui.press(egui::Modifiers::CTRL, Key::A);
+        ui.app.prefs.confirm_copy = false;
+        ui.press(egui::Modifiers::NONE, Key::F5);
+        let source = sent(&mut commands, |cmd| match cmd {
+            UiCommand::Download { remote, .. } => Some(remote),
+            _ => None,
+        });
+        assert_eq!(source, Some(entry.full_path));
+        ui.app.focus_remote_path = true;
+        ui.settle();
+        ui.press(egui::Modifiers::NONE, Key::Enter);
+        let listed = sent(&mut commands, |cmd| match cmd {
+            UiCommand::ListRemote { path, .. } => Some(path),
+            _ => None,
+        });
+        assert_eq!(listed, Some(dir));
+    }
+
+    #[test]
+    fn transfers_wait_as_long_as_the_preferences_say() {
+        let mut prefs = AppPreferences::default();
+        assert_eq!(transfer_wait(&prefs), Duration::from_secs(120));
+        prefs.transfer_reconnect_secs = 0;
+        assert_eq!(transfer_wait(&prefs), Duration::MAX, "no limit");
+    }
+
+    #[test]
+    fn program_starts_with_the_settings_for_new_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sites = SiteStore::load(dir.path().join("sites.json")).unwrap();
+        sites.set_default_site_template(Some(SessionConfig {
+            username: "deploy".into(),
+            port: 2222,
+            ..Default::default()
+        }));
+        let mut prefs = AppPreferences::default();
+        for show in [true, false] {
+            prefs.show_login_on_startup = show;
+            let form = first_login_form(&prefs, &sites);
+            assert_eq!((form.username.as_str(), form.port.as_str()), ("deploy", "2222"));
+            assert_eq!(form.open, show);
+        }
+    }
+
+    #[test]
+    fn damaged_files_are_told_at_the_start_and_stay() {
+        crate::isolate_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let sites = dir.path().join("audit_sites.json");
+        let commands = dir.path().join("audit_custom_commands.json");
+        for path in [&sites, &commands] {
+            std::fs::write(path, "{ damaged").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let app = RustScpApp::new(&cc, Some(dir.path().to_path_buf()), None);
+        // Not to a file elsewhere, which nobody would find.
+        assert_eq!(app.site_store.path(), sites);
+        assert_eq!(app.custom_cmd_store.path(), commands);
+        assert_eq!(app.error_messages.len(), 2);
+        for (message, path) in app.error_messages.iter().zip([&sites, &commands]) {
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "{ damaged");
+        }
+    }
+
+    #[test]
+    fn requested_site_is_opened_or_its_absence_is_told() {
+        let mut ui = Headless::new();
+        let (_events, mut commands) = ui.detach_backend();
+        let txt = UiText::for_lang(Lang::En);
+        for (folder, host) in [("Prod", "one"), ("Staging", "two")] {
+            let config = SessionConfig {
+                name: "Web".into(),
+                host: host.into(),
+                username: "me".into(),
+                ..Default::default()
+            };
+            let site = SiteEntry::from_config(&config, folder, &ui.app.vault).unwrap();
+            ui.app.site_store.upsert(site).unwrap();
+        }
+        ui.app.open_requested_site("Staging/Web");
+        assert_eq!(sent(&mut commands, connected_host).as_deref(), Some("two"));
+        let is_warned = |ui: &Headless| {
+            let mut logs = ui.app.logs.iter();
+            logs.any(|log| log.level == LogLevel::Warn && log.message.contains("Prod/Web, Staging/Web"))
+        };
+        assert!(!is_warned(&ui) && !ui.app.login_form.open);
+        ui.app.open_requested_site("web");
+        assert!(sent(&mut commands, connected_host).is_some() && is_warned(&ui));
+
+        // Never another site of the same name.
+        ui.app.open_requested_site("Old/Web");
+        assert_eq!(sent(&mut commands, connected_host), None);
+        assert!(ui.app.login_form.open && ui.app.login_form.status_is_error);
+        let status = ui.app.login_form.status_msg.as_deref();
+        assert_eq!(status, Some(format!("{} Old/Web", txt.err_site_not_found).as_str()));
+    }
+
+    #[test]
+    fn workspace_does_not_go_around_the_proxy_of_a_session() {
+        let mut ui = Headless::new();
+        let (_events, mut commands) = ui.detach_backend();
+        let txt = UiText::for_lang(Lang::En);
+        let session = |host: &str, proxy| SessionConfig {
+            host: host.into(),
+            username: "me".into(),
+            proxy,
+            ..Default::default()
+        };
+        let proxy = ProxyConfig::Socks5 {
+            host: "proxy".into(),
+            port: 1080,
+            username: None,
+            password: None,
+        };
+        ui.app.tabs.truncate(1);
+        ui.app.active_tab = 0;
+        let inner = [session("inner", proxy.clone()), session("other", proxy)];
+        for config in inner.into_iter().chain([session("outer", ProxyConfig::None)]) {
+            let mut tab = SessionTab::new(config.host.clone(), String::new());
+            tab.last_config = Some(config);
+            ui.app.tabs.push(tab);
+        }
+        ui.app.open_save_workspace_prompt();
+        ui.app.input_dialog.value = "Work".into();
+        ui.click_button(txt.btn_ok, txt.btn_cancel);
+        let workspace = ui.app.site_store.workspaces().last().expect("workspace").clone();
+        let needs: Vec<_> = workspace.tabs.iter().map(|tab| tab.needs_route).collect();
+        // The first one goes through the tunnel of a saved site.
+        assert_eq!(needs, [true, true, true, false]);
+
+        let _ = sent(&mut commands, |_| None::<()>);
+        ui.app.handle_login_action(LoginAction::OpenWorkspace(workspace), txt);
+        let hosts: Vec<_> =
+            std::iter::from_fn(|| sent(&mut commands, connected_host)).collect();
+        assert_eq!(hosts, ["prod-eu-01.example.com", "outer"], "the site is still there");
+        assert!(ui.app.login_form.open && ui.app.login_form.host == "inner");
+        assert_eq!(ui.app.login_form.status_msg.as_deref(), Some(txt.ws_needs_route));
+        assert_eq!(ui.app.error_messages, [format!("inner, other: {}", txt.ws_needs_route)]);
+    }
 
     #[test]
     fn resolve_transfer_destination_remote_handles_custom_filename_wildcard_and_multi_file() {

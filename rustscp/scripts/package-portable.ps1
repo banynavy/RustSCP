@@ -1,11 +1,15 @@
 param(
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.1.3",
+    # Where rscp.exe and rscp-gui.exe are. Cargo cannot replace the ones in target\release while they are running.
+    [string]$ReleaseDir
 )
 
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
-$ReleaseDir = Join-Path $RootDir "target\release"
+if (-not $ReleaseDir) {
+    $ReleaseDir = Join-Path $RootDir "target\release"
+}
 $DistDir = Join-Path $RootDir "dist"
 $StagingRoot = Join-Path $DistDir "staging"
 $PackageName = "RustSCP-$Version-win64-portable"

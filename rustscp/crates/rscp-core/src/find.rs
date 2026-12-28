@@ -1,7 +1,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::fs::RemoteFileSystem;
 use crate::masks::FileMask;
-use crate::model::{EntryKind, RemoteEntry};
+use crate::model::{EntryKind, FilePermissions, ModeChange, RemoteEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use tokio::io::AsyncReadExt;
@@ -250,14 +250,18 @@ pub fn apply_dir_execute_bits(mode: u32) -> u32 {
     m
 }
 
-/// Apply `chmod` to `paths` (and recursively to descendants when `recursive` is true).
+/// Apply `change` to the permissions of `items` (and recursively to descendants when `recursive` is
+/// true). Each item comes with the permissions that the caller has seen, which are used only when
+/// the server does not tell the current ones.
 /// Skips symlinks and applies `chmod` to directories in post-order (after traversing children)
 /// so tightening permissions never blocks listing subdirectories.
+/// Changing only some of the bits is an error where the current permissions are not known. Then
+/// nothing is changed among the `items`, or in the directory that was just listed.
 /// Returns the total number of items updated.
 pub async fn chmod_recursive(
     fs: &dyn RemoteFileSystem,
-    paths: &[String],
-    mode: u32,
+    items: &[(String, Option<u32>)],
+    change: ModeChange,
     recursive: bool,
     add_x_to_dirs: bool,
     cancel: CancellationToken,
@@ -266,19 +270,28 @@ pub async fn chmod_recursive(
         return Err(CoreError::Cancelled);
     }
 
-    let file_mode = mode & 0o7777;
-    let dir_mode = if add_x_to_dirs {
-        apply_dir_execute_bits(mode)
-    } else {
-        file_mode
+    let new_mode = |path: &str, is_dir: bool, current: Option<u32>| {
+        if current.is_none() && !change.is_exact() {
+            return Err(CoreError::UnsupportedCapability(format!(
+                "changing only some of the permissions of {path}, because the server does not tell \
+                 the current ones"
+            )));
+        }
+        let mode = change.apply(current.unwrap_or_default());
+        Ok(if is_dir && add_x_to_dirs {
+            apply_dir_execute_bits(mode)
+        } else {
+            mode
+        })
     };
 
     let mut updated = 0u64;
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
+    let mut files_to_chmod = Vec::new();
     let mut dirs_to_chmod = Vec::new();
 
-    for path in paths {
+    for (path, seen_mode) in items {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -288,6 +301,7 @@ pub async fn chmod_recursive(
         }
         let is_dir = entry.is_dir();
         let is_file = entry.is_file();
+        let current = entry.permissions.map(FilePermissions::mode).or(*seen_mode);
         let target = if entry.full_path.is_empty() {
             path.clone()
         } else {
@@ -295,50 +309,58 @@ pub async fn chmod_recursive(
         };
         if is_dir {
             if visited.insert(target.clone()) {
-                dirs_to_chmod.push(target.clone());
+                dirs_to_chmod.push((target.clone(), new_mode(&target, true, current)?));
                 if recursive {
                     queue.push_back(target);
                 }
             }
         } else if is_file {
-            fs.chmod(&target, file_mode).await?;
-            updated += 1;
+            let mode = new_mode(&target, false, current)?;
+            files_to_chmod.push((target, mode));
         }
     }
 
-    while let Some(dir) = queue.pop_front() {
-        if cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        let entries = fs.list_dir(&dir).await?;
-        for entry in entries {
+    loop {
+        for (file, mode) in files_to_chmod.drain(..) {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            fs.chmod(&file, mode).await?;
+            updated += 1;
+        }
+        let Some(dir) = queue.pop_front() else {
+            break;
+        };
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        for entry in fs.list_dir(&dir).await? {
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
             if entry.kind == EntryKind::Symlink {
                 continue;
             }
+            let current = entry.permissions.map(FilePermissions::mode);
             if entry.is_dir() {
                 if visited.insert(entry.full_path.clone()) {
-                    dirs_to_chmod.push(entry.full_path.clone());
+                    let mode = new_mode(&entry.full_path, true, current)?;
+                    dirs_to_chmod.push((entry.full_path.clone(), mode));
                     queue.push_back(entry.full_path);
                 }
             } else if entry.is_file() {
-                fs.chmod(&entry.full_path, file_mode).await?;
-                updated += 1;
+                let mode = new_mode(&entry.full_path, false, current)?;
+                files_to_chmod.push((entry.full_path, mode));
             }
         }
     }
 
     // Apply directory permissions in reverse BFS order (strictly post-order: children before parents).
-    for dir in dirs_to_chmod.into_iter().rev() {
+    for (dir, mode) in dirs_to_chmod.into_iter().rev() {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        fs.chmod(&dir, dir_mode).await?;
+        fs.chmod(&dir, mode).await?;
         updated += 1;
     }
 
@@ -440,6 +462,7 @@ pub async fn chown_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::mem::MemFs;
     use crate::local::LocalFileSystem;
     use crate::model::{FsCapabilities, Protocol};
     use async_trait::async_trait;
@@ -455,6 +478,8 @@ mod tests {
     struct ChmodRecordingFs {
         inner: LocalFileSystem,
         calls: Mutex<Vec<(String, u32)>>,
+        /// The server does not tell permissions.
+        hides_modes: bool,
     }
 
     impl ChmodRecordingFs {
@@ -462,11 +487,19 @@ mod tests {
             Self {
                 inner,
                 calls: Mutex::new(Vec::new()),
+                hides_modes: false,
             }
         }
 
         fn recorded(&self) -> Vec<(String, u32)> {
             self.calls.lock().expect("chmod calls lock").clone()
+        }
+
+        fn shown(&self, mut entry: RemoteEntry) -> RemoteEntry {
+            if self.hides_modes {
+                entry.permissions = None;
+            }
+            entry
         }
     }
 
@@ -489,11 +522,12 @@ mod tests {
         }
 
         async fn list_dir(&self, path: &str) -> CoreResult<Vec<RemoteEntry>> {
-            self.inner.list_dir(path).await
+            let entries = self.inner.list_dir(path).await?;
+            Ok(entries.into_iter().map(|entry| self.shown(entry)).collect())
         }
 
         async fn stat(&self, path: &str) -> CoreResult<RemoteEntry> {
-            self.inner.stat(path).await
+            Ok(self.shown(self.inner.stat(path).await?))
         }
 
         async fn mkdir(&self, path: &str) -> CoreResult<()> {
@@ -715,8 +749,8 @@ mod tests {
 
         let updated = chmod_recursive(
             &fs,
-            std::slice::from_ref(&root),
-            0o644,
+            &[(root.clone(), None)],
+            ModeChange::exact(0o644),
             true,
             true,
             CancellationToken::new(),
@@ -742,8 +776,8 @@ mod tests {
 
         let non_rec = chmod_recursive(
             &fs,
-            &[root],
-            0o644,
+            &[(root, None)],
+            ModeChange::exact(0o644),
             false,
             false,
             CancellationToken::new(),
@@ -766,8 +800,8 @@ mod tests {
 
         let updated = chmod_recursive(
             &fs,
-            std::slice::from_ref(&root),
-            0o644,
+            &[(root.clone(), None)],
+            ModeChange::exact(0o644),
             true,
             false,
             CancellationToken::new(),
@@ -785,6 +819,97 @@ mod tests {
         assert!(pos_leaf < pos_deep);
         assert!(pos_deep < pos_sub);
         assert!(pos_sub < pos_root);
+    }
+
+    #[tokio::test]
+    async fn partial_change_keeps_the_other_bits_of_each_file() {
+        let chmod = |fs: MemFs, items: Vec<(String, Option<u32>)>, change, recursive, add_x| async move {
+            let cancel = CancellationToken::new();
+            let updated = chmod_recursive(&fs, &items, change, recursive, add_x, cancel);
+            (updated.await.unwrap(), fs)
+        };
+        let files = [("/a", 0o600), ("/b", 0o644), ("/c", 0o755), ("/d", 0o4711)];
+        let group_may_write = ModeChange {
+            set: 0o020,
+            clear: 0,
+        };
+        let fs = MemFs::new();
+        for (path, mode) in files {
+            fs.file(path, b"");
+            fs.set_mode(path, mode);
+        }
+        // What the server tells is newer than what the caller has seen.
+        let items = files.map(|(path, _)| (path.to_string(), Some(0o777))).to_vec();
+        let (updated, fs) = chmod(fs, items, group_may_write, false, false).await;
+        assert_eq!(updated, 4);
+        assert_eq!(files.map(|(path, _)| fs.mode(path)), [0o620, 0o664, 0o775, 0o4731]);
+
+        let fs = MemFs::new();
+        for (path, mode) in [("/dir", 0o744), ("/dir/sub", 0o700)] {
+            fs.dir(path);
+            fs.set_mode(path, mode);
+        }
+        for (path, mode) in [("/dir/a", 0o600), ("/dir/sub/b", 0o755)] {
+            fs.file(path, b"");
+            fs.set_mode(path, mode);
+        }
+        let paths = ["/dir", "/dir/sub", "/dir/a", "/dir/sub/b"];
+        let items = vec![("/dir".to_string(), None)];
+        let (updated, fs) = chmod(fs, items.clone(), group_may_write, true, false).await;
+        assert_eq!(updated, 4);
+        assert_eq!(paths.map(|path| fs.mode(path)), [0o764, 0o720, 0o620, 0o775]);
+
+        // The directories may be entered by who may read them, the files are not affected by that.
+        let nobody_else_writes = ModeChange {
+            set: 0,
+            clear: 0o022,
+        };
+        let (_, fs) = chmod(fs, items, nobody_else_writes, true, true).await;
+        assert_eq!(paths.map(|path| fs.mode(path)), [0o755, 0o700, 0o600, 0o755]);
+    }
+
+    #[tokio::test]
+    async fn partial_change_needs_known_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalFileSystem::new(dir.path());
+        local.mkdir("sub").await.unwrap();
+        for path in ["a.txt", "b.txt", "sub/c.txt"] {
+            write_bytes(&local, path, b"a").await;
+        }
+        let root = local.pwd().await.unwrap();
+        let mut fs = ChmodRecordingFs::new(local);
+        fs.hides_modes = true;
+        let change = ModeChange {
+            set: 0o020,
+            clear: 0o001,
+        };
+        let cases: [(&[(&str, Option<u32>)], bool, &str); 3] = [
+            (&[("a.txt", None)], false, "a.txt"),
+            // Not even the one that is known is changed then.
+            (&[("a.txt", Some(0o600)), ("b.txt", None)], false, "b.txt"),
+            (&[("sub", Some(0o755))], true, "c.txt"),
+        ];
+        for (items, recursive, unknown) in cases {
+            let items: Vec<_> = items.iter().map(|(p, mode)| (p.to_string(), *mode)).collect();
+            let cancel = CancellationToken::new();
+            let refused = chmod_recursive(&fs, &items, change, recursive, false, cancel).await;
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains(unknown), "{error}");
+            assert_eq!(fs.recorded(), []);
+        }
+
+        let seen = [("a.txt".to_string(), Some(0o601))];
+        let updated =
+            chmod_recursive(&fs, &seen, change, false, false, CancellationToken::new()).await;
+        assert_eq!(updated.unwrap(), 1);
+        assert_eq!(fs.recorded()[0].1, 0o620);
+
+        let all = [(root, None)];
+        let exact = ModeChange::exact(0o640);
+        let updated = chmod_recursive(&fs, &all, exact, true, true, CancellationToken::new()).await;
+        assert_eq!(updated.unwrap(), 5);
+        let modes: Vec<u32> = fs.recorded()[1..].iter().map(|(_, mode)| *mode).collect();
+        assert_eq!(modes, [0o640, 0o640, 0o640, 0o750, 0o750]);
     }
 
     struct DeniedSubdirFs {

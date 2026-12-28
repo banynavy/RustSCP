@@ -1,11 +1,14 @@
+use crate::console::CommandOutputLog;
 use crate::i18n::Lang;
 use crate::theme::UiTheme;
 use chrono::{DateTime, Local};
 use rscp_core::{
-    AuthPromptRequest, ChecksumAlg, CommandOutput, FindOptions, HostKeyDecision, HostKeyInfo, OverwriteChoice,
-    OverwriteQuery, QueueItemSnapshot, RemoteEntry, SessionConfig, SizeFormatMode,
-    SyncChecklistItem, SyncOptions, TransferDirection, TransferOptions, TransferProgress,
+    AuthPromptRequest, ChecksumAlg, EditorEvent, FindOptions, HostKeyDecision, HostKeyInfo, ModeChange, OverwriteChoice,
+    OverwriteQuery, Protocol, ProxyConfig, QueueItemSnapshot, RemoteEntry, SessionConfig, SizeFormatMode,
+    SyncChecklistItem, SyncComparison, SyncOptions, SyncSummary, TransferBatch, TransferDirection,
+    TransferOptions, TransferProgress, TransferRest,
 };
+use rscp_core::sync::{ScannedDir, SyncItemStart, UndoneSyncItem};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -42,11 +45,411 @@ pub struct ExternalEditorRule {
     pub enabled: bool,
 }
 
+/// Operation that takes files to a new name on the same side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocateOp {
+    /// Rename, or move when the directory changes.
+    Rename,
+    Duplicate,
+}
+
+/// What asks before overwriting; decides which answers are offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwritePromptKind {
+    Transfer,
+    /// `many`: the same user action has more items, so an answer for all of them makes sense.
+    Relocate { op: RelocateOp, many: bool },
+    /// A document of the internal editor goes to another file.
+    SaveAs,
+}
+
 #[allow(dead_code)]
 pub struct OverwritePromptRequest {
     pub tab_id: Uuid,
+    pub kind: OverwritePromptKind,
     pub query: OverwriteQuery,
     pub responder: oneshot::Sender<OverwriteChoice>,
+}
+
+/// Why an item was not renamed, moved or duplicated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelocateFailure {
+    NotConnected,
+    /// The new name belongs to a directory, which is never replaced.
+    TargetIsDirectory,
+    /// Source and target are one file, so overwriting would destroy it.
+    SameFile,
+    ConnectionLost(String),
+    Other(String),
+}
+
+impl std::fmt::Display for RelocateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("not connected"),
+            Self::TargetIsDirectory => f.write_str("a directory with this name already exists"),
+            Self::SameFile => f.write_str("source and target are the same file"),
+            Self::ConnectionLost(e) | Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Server and account behind a session. Stays equal when the session is opened again, and
+/// differs for any other server or user, even in the same tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// What else decides which files a path leads to: SSH tunnel, proxy, S3 endpoint and bucket,
+    /// WebDAV root.
+    pub scope: String,
+}
+
+impl ServerIdentity {
+    /// `login_name` is the user name typed during login when the site has none.
+    pub fn new(config: &SessionConfig, login_name: Option<&str>) -> Self {
+        let mut scope: Vec<String> = Vec::new();
+        if let Some(tunnel) = &config.ssh_tunnel {
+            if tunnel.enabled && !tunnel.host.is_empty() {
+                scope.push(format!("via {}:{}", tunnel.host.to_lowercase(), tunnel.port));
+            }
+        }
+        // A private address means another machine in another network.
+        let proxy = match &config.proxy {
+            ProxyConfig::None => None,
+            ProxyConfig::Socks5 { host, port, .. } => Some(("SOCKS5", host, port)),
+            ProxyConfig::HttpConnect { host, port, .. } => Some(("HTTP", host, port)),
+        };
+        if let Some((kind, host, port)) = proxy.filter(|(_, host, _)| !host.trim().is_empty()) {
+            scope.push(format!("via {kind} proxy {}:{port}", host.trim().to_lowercase()));
+        }
+        match config.protocol {
+            Protocol::S3 => scope.extend(
+                [&config.s3_endpoint, &config.s3_bucket, &config.aws_profile]
+                    .into_iter()
+                    .flatten()
+                    .map(|part| part.trim().to_string()),
+            ),
+            Protocol::WebDav | Protocol::WebDavs => {
+                scope.extend(config.webdav_base_path.as_ref().map(|p| p.trim().to_string()));
+            }
+            _ => {}
+        }
+        scope.retain(|part| !part.is_empty());
+        let username = match config.username.trim() {
+            "" => login_name.unwrap_or("").trim(),
+            name => name,
+        };
+        Self {
+            protocol: config.protocol,
+            host: config.host.trim().to_lowercase(),
+            port: config.port,
+            username: username.to_string(),
+            scope: scope.join(", "),
+        }
+    }
+
+    /// Whether a session with these settings is one of this server. When they have no user name,
+    /// the one that will be typed during login is taken for the same.
+    pub fn is_of(&self, config: &SessionConfig) -> bool {
+        *self == Self::new(config, Some(&self.username))
+    }
+}
+
+impl std::fmt::Display for ServerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.protocol.display_name())?;
+        if !self.host.is_empty() {
+            f.write_str(" ")?;
+            if !self.username.is_empty() {
+                write!(f, "{}@", self.username)?;
+            }
+            write!(f, "{}:{}", self.host, self.port)?;
+        }
+        if !self.scope.is_empty() {
+            write!(f, " ({})", self.scope)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why the tab has no session that a command could use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoSession {
+    NotConnected,
+    /// The tab is now used for another server than the one the command is for.
+    OtherServer {
+        expected: ServerIdentity,
+        session: ServerIdentity,
+    },
+}
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("not connected"),
+            Self::OtherServer { expected, session } => write!(
+                f,
+                "this was for {expected}, but the session is connected to {session}"
+            ),
+        }
+    }
+}
+
+/// Where a document of the internal editor lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocOrigin {
+    Local,
+    Remote(ServerIdentity),
+}
+
+/// Text read for the internal editor.
+#[derive(Debug, Clone)]
+pub struct EditorFile {
+    pub tab_id: Uuid,
+    /// Request of an open document that this is the answer to; `None` opens the file.
+    pub reload: Option<Uuid>,
+    pub origin: DocOrigin,
+    pub path: String,
+    pub content: String,
+    pub encoding: EditorEncoding,
+    pub use_crlf: bool,
+    /// The file goes on after `content`, so writing `content` back would cut it.
+    pub truncated: bool,
+}
+
+/// Request to write a document of the internal editor.
+#[derive(Debug, Clone)]
+pub struct EditorSave {
+    /// Comes back with the result.
+    pub save_id: Uuid,
+    pub tab_id: Uuid,
+    pub origin: DocOrigin,
+    pub path: String,
+    /// Set by Save As to the path of the document. A file that is at `path` then belongs to
+    /// something else, so it is replaced only after a question.
+    pub saved_as_from: Option<String>,
+    pub content: String,
+    pub encoding: EditorEncoding,
+    pub truncated: bool,
+}
+
+/// Why the backend did not do what the internal editor asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorFailure {
+    NotConnected,
+    /// The tab is now used for another server than the one the document came from.
+    OtherServer {
+        document: ServerIdentity,
+        session: ServerIdentity,
+    },
+    /// Only the beginning of the file was loaded.
+    Truncated,
+    TargetIsDirectory,
+    /// The user did not want to replace the file. Nothing was written.
+    Declined,
+    /// The encoding of the document does not have this character. Nothing was written.
+    NotEncodable(char),
+    Other(String),
+}
+
+impl From<NoSession> for EditorFailure {
+    fn from(failure: NoSession) -> Self {
+        match failure {
+            NoSession::NotConnected => Self::NotConnected,
+            NoSession::OtherServer { expected, session } => Self::OtherServer {
+                document: expected,
+                session,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for EditorFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("not connected"),
+            Self::OtherServer { document, session } => write!(
+                f,
+                "the document belongs to {document}, but the session is connected to {session}"
+            ),
+            Self::Truncated => f.write_str("only the beginning of the file is loaded"),
+            Self::TargetIsDirectory => f.write_str("a directory with this name already exists"),
+            Self::Declined => f.write_str("the existing file was kept"),
+            Self::NotEncodable(ch) => write!(
+                f,
+                "the character U+{:04X} does not exist in the encoding of the document",
+                u32::from(*ch)
+            ),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// What directories are compared in, and how. A checklist is valid only for this.
+#[derive(Debug, Clone)]
+pub struct SyncScope {
+    pub tab_id: Uuid,
+    pub local_root: PathBuf,
+    pub remote_root: String,
+    pub options: SyncOptions,
+}
+
+/// One execution of a checklist.
+#[derive(Debug, Clone)]
+pub struct SyncRun {
+    /// What the checklist was made for, together with the server.
+    pub scope: SyncScope,
+    pub server: ServerIdentity,
+    /// Whether local files are deleted to the Recycle Bin.
+    pub use_trash: bool,
+}
+
+/// How the execution of a checklist has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEnd {
+    /// Everything was tried.
+    Finished,
+    /// With an error after which the rest would have failed as well.
+    Stopped(String),
+    /// By the user, or because the session was closed.
+    Cancelled,
+}
+
+/// How far a comparison or a synchronization has got.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncProgress {
+    /// Directory that a comparison is reading.
+    pub dir: Option<ScannedDir>,
+    /// What a synchronization is doing.
+    pub item: Option<SyncItemStart>,
+    /// How much of the file of `item` was transferred, and its size.
+    pub bytes: Option<(u64, u64)>,
+    /// Why the connection was lost, while waiting until it is restored.
+    pub reconnecting: Option<String>,
+}
+
+/// Where commands of the user are run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandPlace {
+    /// In this directory of the server, wherever the panel goes in the meantime.
+    Remote {
+        server: Option<ServerIdentity>,
+        dir: String,
+    },
+    Local { dir: PathBuf },
+}
+
+/// How a command has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandEnd {
+    /// With this exit code. A server does not tell any for a command that was killed.
+    Exited(Option<i32>),
+    /// By the user, or because the session was closed.
+    Stopped,
+    ConnectionLost(String),
+    /// It was not run.
+    Failed(String),
+    /// By an error of the program.
+    Aborted,
+}
+
+/// What transfers have done.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferTally {
+    pub files: u64,
+    /// Complete directories, about which it is not known how many files they have.
+    pub folders: u64,
+    /// There may be more files than `files`.
+    pub at_least: bool,
+    /// Path of the source and the reason, for everything that was not transferred.
+    pub failed: Vec<(String, String)>,
+}
+
+impl TransferTally {
+    pub fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.folders += other.folders;
+        self.at_least |= other.at_least;
+        self.failed.extend(other.failed);
+    }
+}
+
+/// What the end of a transfer in the foreground means for the others of the same action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundEnd {
+    /// They go on, even when something has failed.
+    Finished,
+    /// They would fail as well, e.g. because the connection is lost.
+    Hopeless,
+    Cancelled,
+    NotConnected,
+    /// The tab is now used for another server. Nothing was done.
+    OtherServer,
+}
+
+/// How work on files of the server has ended: deleting, moving, duplicating or changing them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteWorkEnd {
+    /// Everything was tried, or nothing was begun. What has failed was told already.
+    Finished,
+    /// Before everything was done.
+    Stopped {
+        /// Items that may be done only in part.
+        partly: Vec<String>,
+        /// How many of the following ones were not begun.
+        not_begun: usize,
+        /// The error that has stopped it. `None` when the user has stopped it, or when the session
+        /// was closed.
+        reason: Option<String>,
+    },
+    /// The program has failed. It is not known how much was done.
+    Aborted,
+}
+
+/// Why a synchronization was not done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncFailure {
+    NotConnected,
+    /// The tab is now used for another server than the one the checklist was made for.
+    OtherServer {
+        checklist: ServerIdentity,
+        session: ServerIdentity,
+    },
+    /// The comparison was stopped by the user, or because the session was closed.
+    Stopped,
+    /// The program has failed. It is not known how much was done.
+    Aborted,
+    Other(String),
+}
+
+impl From<NoSession> for SyncFailure {
+    fn from(failure: NoSession) -> Self {
+        match failure {
+            NoSession::NotConnected => Self::NotConnected,
+            NoSession::OtherServer { expected, session } => Self::OtherServer {
+                checklist: expected,
+                session,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for SyncFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("not connected"),
+            Self::OtherServer { checklist, session } => write!(
+                f,
+                "the checklist was made for {checklist}, but the session is connected to {session}"
+            ),
+            Self::Stopped => f.write_str("stopped"),
+            Self::Aborted => f.write_str("ended unexpectedly, a part of it may have been done"),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -98,6 +501,10 @@ fn default_true() -> bool {
 
 fn default_max_concurrent() -> usize {
     3
+}
+
+fn default_transfer_reconnect_secs() -> u64 {
+    120
 }
 
 fn default_reconnect_retries() -> usize {
@@ -153,6 +560,9 @@ pub struct AppPreferences {
     pub show_remote_tree_commander: bool,
     #[serde(default = "default_reconnect_retries")]
     pub reconnect_max_retries: usize,
+    /// How long a transfer waits for the connection, in seconds. 0 = no limit.
+    #[serde(default = "default_transfer_reconnect_secs")]
+    pub transfer_reconnect_secs: u64,
     #[serde(default)]
     pub external_editors: Vec<ExternalEditorRule>,
     #[serde(default)]
@@ -226,6 +636,7 @@ impl Default for AppPreferences {
             show_local_tree: false,
             show_remote_tree_commander: false,
             reconnect_max_retries: 2,
+            transfer_reconnect_secs: default_transfer_reconnect_secs(),
             external_editors: Vec::new(),
             editor_word_wrap: false,
             editor_line_numbers: true,
@@ -265,14 +676,23 @@ pub struct AuthPrompt {
     pub responder: oneshot::Sender<Option<Vec<String>>>,
 }
 
+/// Where a command has a `server`, it is the one that the user has seen when choosing what to do. The
+/// tab may have been connected to another one since then, e.g. while a question was open. Then
+/// nothing is done, and [`AppEvent::CommandRefused`] tells about it. `None` means any server.
 #[allow(dead_code)]
 pub enum UiCommand {
+    /// Closes the session that the tab has, like `Disconnect`, and opens another one.
     Connect {
         tab_id: Uuid,
         config: SessionConfig,
     },
+    /// Cancels everything that runs in the session, and closes it. Also an attempt to connect.
     Disconnect {
         tab_id: Uuid,
+    },
+    /// Closes all sessions. `done` gets an answer when it is over.
+    Shutdown {
+        done: std::sync::mpsc::Sender<()>,
     },
     ListLocal {
         tab_id: Uuid,
@@ -286,33 +706,46 @@ pub enum UiCommand {
         tab_id: Uuid,
         path: String,
     },
+    /// Like the other transfers, `batch` is common to everything started by one user action.
     Upload {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         local: PathBuf,
         remote: String,
         is_dir: bool,
         options: TransferOptions,
+        batch: TransferBatch,
     },
     Download {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         remote: String,
         local: PathBuf,
         is_dir: bool,
+        /// The source is a symbolic link, and only the server knows where it leads to.
+        is_link: bool,
         options: TransferOptions,
+        batch: TransferBatch,
     },
     MoveLocalToRemote {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         local: PathBuf,
         remote: String,
         is_dir: bool,
         options: TransferOptions,
+        batch: TransferBatch,
     },
     MoveRemoteToLocal {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         remote: String,
         local: PathBuf,
         is_dir: bool,
+        /// The source is a symbolic link, and only the server knows where it leads to.
+        is_link: bool,
         options: TransferOptions,
+        batch: TransferBatch,
     },
     MkdirLocal {
         tab_id: Uuid,
@@ -320,6 +753,7 @@ pub enum UiCommand {
     },
     MkdirRemote {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         path: String,
     },
     RenameLocal {
@@ -327,33 +761,50 @@ pub enum UiCommand {
         from: PathBuf,
         to: PathBuf,
     },
+    /// Renames or moves the items of one user action, in this order. This and the other work on
+    /// files of the server that can take long is always answered by [`AppEvent::RemoteWorkEnded`]
+    /// with the same id.
     RenameRemote {
+        id: Uuid,
         tab_id: Uuid,
-        from: String,
-        to: String,
+        server: Option<ServerIdentity>,
+        /// Old and new full path of each item.
+        items: Vec<(String, String)>,
     },
+    /// Answered like `RenameRemote`.
     DuplicateRemote {
+        id: Uuid,
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         from: String,
         to: String,
     },
     CreateSymlink {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         target: String,
         link_path: String,
         /// Existing link that the new one replaces.
         replaces: Option<String>,
     },
+    /// Deletes the local items of one user action. The panel is listed again once at the end.
     DeleteLocal {
         tab_id: Uuid,
-        path: PathBuf,
-        is_dir: bool,
+        /// Each item, and whether it is a directory.
+        items: Vec<(PathBuf, bool)>,
         use_trash: bool,
     },
+    /// Deletes the items of one user action. Answered like `RenameRemote`.
     DeleteRemote {
+        id: Uuid,
         tab_id: Uuid,
-        path: String,
-        is_dir: bool,
+        server: Option<ServerIdentity>,
+        /// Full path of each item, and whether it is a directory.
+        items: Vec<(String, bool)>,
+    },
+    /// Stops the work on the server with this id. It is still answered by `RemoteWorkEnded`.
+    StopRemoteWork {
+        id: Uuid,
     },
     ChmodRemote {
         tab_id: Uuid,
@@ -365,12 +816,22 @@ pub enum UiCommand {
         path: String,
         alg: ChecksumAlg,
     },
-    ExecCommand {
+    /// Runs the commands one after another, however long they take. One that fails does not stop
+    /// the others, unless they would fail as well. Always answered by [`AppEvent::CommandsOver`]
+    /// with the same id.
+    RunCommands {
+        id: Uuid,
         tab_id: Uuid,
-        command: String,
+        place: CommandPlace,
+        commands: Vec<String>,
+        /// Otherwise a local command can be a program with a window, which goes on when RustSCP
+        /// ends.
+        shows_results: bool,
     },
-    CancelConsoleCommand {
-        tab_id: Uuid,
+    StopCommands {
+        id: Uuid,
+        /// The command that is running goes on, but it is the last one.
+        after_current: bool,
     },
     OpenSshTerminal {
         config: Box<SessionConfig>,
@@ -378,34 +839,15 @@ pub enum UiCommand {
         /// Terminal program chosen in Preferences; `None` uses the system terminal.
         program: Option<PathBuf>,
     },
-    ReadRemoteText {
-        tab_id: Uuid,
-        remote_path: String,
-    },
-    WriteRemoteText {
-        tab_id: Uuid,
-        remote_path: String,
-        content: String,
-    },
+    /// Enters the directory that the link leads to; answered by [`AppEvent::RemoteLinkIsFile`]
+    /// when it is not one.
     OpenRemoteSymlink {
         tab_id: Uuid,
         path: String,
     },
-    ReadLocalText {
-        tab_id: Uuid,
-        local_path: PathBuf,
-    },
-    WriteLocalText {
-        tab_id: Uuid,
-        local_path: PathBuf,
-        content: String,
-    },
-    OpenExternalEditor {
-        tab_id: Uuid,
-        remote_path: String,
-    },
     FindFiles {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         root: String,
         options: FindOptions,
     },
@@ -416,21 +858,30 @@ pub enum UiCommand {
     OpenLocalInExplorer {
         path: PathBuf,
     },
+    /// Always answered by [`AppEvent::SyncChecklistReady`] or [`AppEvent::SyncFailed`] with the same
+    /// id. Until then there can be [`AppEvent::SyncProgress`].
     SyncPreview {
-        tab_id: Uuid,
-        local_root: PathBuf,
-        remote_root: String,
-        options: SyncOptions,
+        id: Uuid,
+        scope: SyncScope,
     },
+    /// Always answered by [`AppEvent::SyncFinished`] or [`AppEvent::SyncFailed`] with the same id.
+    /// Until then there can be [`AppEvent::SyncProgress`].
     SyncExecute {
-        tab_id: Uuid,
-        local_root: PathBuf,
-        remote_root: String,
+        id: Uuid,
+        run: SyncRun,
         items: Vec<SyncChecklistItem>,
-        options: SyncOptions,
+        /// From the execution that has not done these items, otherwise an empty one.
+        rest: TransferRest,
     },
+    /// Stops a comparison or a synchronization, which is then answered as said there.
+    SyncStop {
+        id: Uuid,
+    },
+    /// Always answered by [`AppEvent::KeepUpToDateState`], unless the session is closed meanwhile or
+    /// the opposite is wanted.
     ToggleKeepUpToDate {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         enable: bool,
         local_root: PathBuf,
         remote_root: String,
@@ -458,15 +909,20 @@ pub enum UiCommand {
     CancelFind {
         tab_id: Uuid,
     },
+    /// Answered like `RenameRemote`.
     ChmodRecursive {
+        id: Uuid,
         tab_id: Uuid,
-        paths: Vec<String>,
-        mode: u32,
+        server: Option<ServerIdentity>,
+        /// Path of each item, and its permissions as far as they are known.
+        items: Vec<(String, Option<u32>)>,
+        change: ModeChange,
         recursive: bool,
         add_x_to_dirs: bool,
     },
     CalculateRemoteSize {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         paths: Vec<String>,
     },
     QueueRetryItem {
@@ -480,8 +936,11 @@ pub enum UiCommand {
         clear_known_hosts: bool,
         clear_temp_files: bool,
     },
+    /// Answered like `RenameRemote`.
     ChownRecursive {
+        id: Uuid,
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         paths: Vec<String>,
         owner: Option<String>,
         group: Option<String>,
@@ -489,12 +948,14 @@ pub enum UiCommand {
     },
     SetModifiedTime {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         path: String,
         is_remote: bool,
         mtime: SystemTime,
     },
     ComputeMultiChecksum {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         paths: Vec<String>,
         is_remote: bool,
         alg: ChecksumAlg,
@@ -510,20 +971,32 @@ pub enum UiCommand {
         tab_id: Uuid,
         remote_path: String,
         editor_cmd: Option<String>,
+        server: Option<ServerIdentity>,
+    },
+    /// Uploads changes made in an external editor that are not on the server yet.
+    RetryEditedFile {
+        local_path: PathBuf,
     },
     ReadFileForEditor {
         tab_id: Uuid,
+        /// Of a remote file. That of an open document is in `reload`.
+        server: Option<ServerIdentity>,
         path: String,
         is_local: bool,
         preferred_encoding: EditorEncoding,
+        /// Request of an open document and the place it came from; `None` opens the file.
+        reload: Option<(Uuid, DocOrigin)>,
     },
-    WriteFileFromEditor {
+    /// Creates an empty file and opens it in the internal editor. A file that exists is only
+    /// opened.
+    CreateRemoteFile {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         path: String,
-        is_local: bool,
-        content: String,
         encoding: EditorEncoding,
     },
+    /// Always answered by [`AppEvent::EditorSaveFinished`].
+    WriteFileFromEditor(EditorSave),
     QueueSetMaxConcurrent {
         tab_id: Uuid,
         max_concurrent: usize,
@@ -560,15 +1033,22 @@ pub enum UiCommand {
         enable_xml_log: bool,
         xml_log_path: String,
     },
+    /// Always answered by [`AppEvent::ForegroundDone`].
     ForegroundTransfer {
         tab_id: Uuid,
+        server: Option<ServerIdentity>,
         item_id: Uuid,
         direction: TransferDirection,
         source: String,
         destination: String,
         is_dir: bool,
+        /// See `Download`.
+        is_link: bool,
         delete_source: bool,
         options: TransferOptions,
+        batch: TransferBatch,
+        /// What is left of an earlier run. The same one is passed again to try again.
+        rest: TransferRest,
     },
     ForegroundTransferCancel {
         item_id: Uuid,
@@ -593,12 +1073,6 @@ pub enum UiCommand {
         dest_dir: PathBuf,
         move_items: bool,
     },
-    RunLocalCommand {
-        tab_id: Uuid,
-        command: String,
-        cwd: PathBuf,
-        show_results: bool,
-    },
     SetLocalReadonly {
         tab_id: Uuid,
         paths: Vec<PathBuf>,
@@ -610,6 +1084,7 @@ pub enum UiCommand {
 pub enum AppEvent {
     Connected {
         tab_id: Uuid,
+        server: ServerIdentity,
         title: String,
         protocol_label: String,
         remote_pwd: String,
@@ -638,33 +1113,50 @@ pub enum AppEvent {
     },
     FindResults {
         tab_id: Uuid,
+        /// As in the command.
+        server: Option<ServerIdentity>,
         items: Vec<RemoteEntry>,
     },
     QueueUpdated {
         tab_id: Uuid,
         items: Vec<QueueItemSnapshot>,
     },
+    /// An item was completed or has failed. Comes before the update that follows from it.
+    QueueItemEnded {
+        tab_id: Uuid,
+        item_id: Uuid,
+        tally: TransferTally,
+    },
     TransferCompleted {
         tab_id: Uuid,
         refresh_local: bool,
         refresh_remote: bool,
     },
-    ConsoleRunning {
-        tab_id: Uuid,
-        running: bool,
+    /// The command with this index has begun. `output` grows as long as it runs.
+    CommandBegun {
+        id: Uuid,
+        index: usize,
+        output: CommandOutputLog,
+    },
+    /// Comes for every command that has begun.
+    CommandEnded {
+        id: Uuid,
+        index: usize,
+        end: CommandEnd,
+    },
+    /// None of the commands is running any more, and those that have not begun are given up. Always
+    /// comes last.
+    CommandsOver {
+        id: Uuid,
     },
     HostKeyRequest(HostKeyPrompt),
     AuthRequest(AuthPrompt),
     DragOutReady(std::sync::Arc<crate::drag_contents::RemoteDragContents>),
-    RemoteTextLoaded {
+    /// A symbolic link that was opened does not lead to a directory.
+    RemoteLinkIsFile {
         tab_id: Uuid,
-        remote_path: String,
-        content: String,
-    },
-    LocalTextLoaded {
-        tab_id: Uuid,
-        local_path: PathBuf,
-        content: String,
+        server: ServerIdentity,
+        path: String,
     },
     ChecksumResult {
         tab_id: Uuid,
@@ -672,22 +1164,29 @@ pub enum AppEvent {
         alg: ChecksumAlg,
         digest: String,
     },
-    ConsoleOutput {
-        tab_id: Uuid,
-        command: String,
-        output: CommandOutput,
-    },
     SyncChecklistReady {
-        tab_id: Uuid,
-        items: Vec<SyncChecklistItem>,
+        id: Uuid,
+        server: ServerIdentity,
+        found: SyncComparison,
     },
+    /// The checklist was executed, but maybe not completely.
     SyncFinished {
-        tab_id: Uuid,
-        summary: String,
+        id: Uuid,
+        run: Box<SyncRun>,
+        summary: SyncSummary,
+        undone: Vec<UndoneSyncItem>,
+        end: SyncEnd,
+        /// For the execution of the undone items.
+        rest: TransferRest,
     },
+    SyncProgress {
+        id: Uuid,
+        progress: SyncProgress,
+    },
+    /// Nothing was done, unless it was [aborted](SyncFailure::Aborted).
     SyncFailed {
-        tab_id: Uuid,
-        error: String,
+        id: Uuid,
+        failure: SyncFailure,
     },
     KeepUpToDateState {
         tab_id: Uuid,
@@ -729,22 +1228,53 @@ pub enum AppEvent {
     },
     OverwritePrompt(OverwritePromptRequest),
     ForegroundProgress {
-        tab_id: Uuid,
+        /// The transfer; in a directory every file has an id of its own in `progress`.
+        item_id: Uuid,
         progress: TransferProgress,
     },
     ForegroundDone {
-        tab_id: Uuid,
         item_id: Uuid,
-        ok: bool,
-        error: Option<String>,
+        tally: TransferTally,
+        end: ForegroundEnd,
     },
-    EditorFileLoaded {
+    /// About a file of `server` opened in an external editor.
+    ExternalEdit {
         tab_id: Uuid,
+        server: ServerIdentity,
+        event: EditorEvent,
+    },
+    EditorFileLoaded(EditorFile),
+    /// A file could not be opened or loaded again.
+    EditorOpenFailed {
         path: String,
-        is_local: bool,
-        content: String,
-        detected_encoding: EditorEncoding,
-        detected_crlf: bool,
+        failure: EditorFailure,
+    },
+    EditorSaveFinished {
+        save_id: Uuid,
+        path: String,
+        result: Result<(), EditorFailure>,
+    },
+    /// A command was not done, see [`UiCommand`].
+    CommandRefused {
+        failure: NoSession,
+    },
+    RelocateFailed {
+        op: RelocateOp,
+        from: String,
+        to: String,
+        failure: RelocateFailure,
+        /// Following items of the same action that were given up.
+        not_processed: usize,
+    },
+    /// How many items were dealt with so far. Only while items are deleted.
+    RemoteWorkProgress {
+        id: Uuid,
+        done: usize,
+    },
+    /// Always comes last.
+    RemoteWorkEnded {
+        id: Uuid,
+        end: RemoteWorkEnd,
     },
     MultiChecksumItem {
         tab_id: Uuid,
@@ -753,6 +1283,11 @@ pub enum AppEvent {
         digest: String,
     },
     KeepUpToDateLog {
+        tab_id: Uuid,
+        line: String,
+    },
+    /// Failure in a running Keep up to Date. Unlike other errors it can repeat for every file.
+    KeepUpToDateError {
         tab_id: Uuid,
         line: String,
     },

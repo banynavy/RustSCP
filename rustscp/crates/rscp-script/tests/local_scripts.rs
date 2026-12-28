@@ -93,8 +93,12 @@ echo never printed
     assert!(f.output_has("deploy.txt") && !f.output_has("never printed"));
     let xml = read(&f.xml);
     assert!(xml.contains("xmlns=\"http://winscp.net/schema/session/1.0\""));
-    for tag in ["<upload>", "<download>", "<rm>"] {
+    for tag in ["<upload>", "<download>", "<rm>", "<mkdir>", "<ls>"] {
         assert!(xml.contains(tag), "{tag}");
+    }
+    // These are not in the schema.
+    for text in ["<find>", "message=", "nosession", "<failure>"] {
+        assert!(!xml.contains(text), "{text}: {xml}");
     }
 }
 
@@ -167,6 +171,8 @@ async fn mistakes_are_reported() {
     // The file listed after the missing one stays, nothing starts before all files are found.
     let script = "option batch continue\nrm missing.txt a.txt\necho after_error";
     assert!(f.engine.execute_script(script).await.is_err());
+    let xml = read(&f.xml);
+    assert_eq!(xml.matches("<failure>").count(), 1, "{xml}");
     assert!(f.remote.join("a.txt").exists() && f.output_has("after_error"));
 }
 

@@ -103,6 +103,8 @@ pub struct ReplayingVerifier {
     cache: AnswerCache,
     asked: Mutex<HashSet<AnswerKey>>,
     cancelled: AtomicBool,
+    /// Only the answers in the cache are given, and they stay there.
+    quiet: bool,
 }
 
 impl ReplayingVerifier {
@@ -112,6 +114,17 @@ impl ReplayingVerifier {
             cache,
             asked: Mutex::new(HashSet::new()),
             cancelled: AtomicBool::new(false),
+            quiet: false,
+        }
+    }
+
+    /// For a further connection next to one that is logged in. The user is not asked for anything
+    /// that is not in the cache, only `inner` still decides about host keys. A refusal says nothing
+    /// about the answers, because the server may just have too many connections.
+    pub fn without_questions(inner: Arc<dyn HostKeyVerifier>, cache: AnswerCache) -> Self {
+        Self {
+            quiet: true,
+            ..Self::new(inner, cache)
         }
     }
 
@@ -119,7 +132,7 @@ impl ReplayingVerifier {
     /// next reconnect asks again. A login the user cancelled (for example at the one-time code)
     /// says nothing about the password, which therefore stays cached.
     pub fn login_refused(&self) {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.quiet || self.cancelled.load(Ordering::Relaxed) {
             return;
         }
         let mut answers = lock(&self.cache.0);
@@ -129,6 +142,9 @@ impl ReplayingVerifier {
     }
 
     async fn ask_user(&self, request: &AuthPromptRequest) -> Option<Vec<String>> {
+        if self.quiet {
+            return None;
+        }
         let answers = self.inner.prompt_credentials(request).await;
         if answers.is_none() {
             self.cancelled.store(true, Ordering::Relaxed);
@@ -151,7 +167,7 @@ impl HostKeyVerifier for ReplayingVerifier {
             if let Some(answer) = lock(&self.cache.0).get(&key) {
                 return Some(vec![answer.clone()]);
             }
-        } else {
+        } else if !self.quiet {
             lock(&self.cache.0).remove(&key);
         }
         let answers = self.ask_user(request).await;
@@ -252,6 +268,32 @@ mod tests {
 
         let third = ReplayingVerifier::new(user.clone(), cache.clone());
         assert_eq!(third.prompt_credentials(&password).await.unwrap(), ["second"]);
+    }
+
+    #[tokio::test]
+    async fn quiet_verifier_never_asks_and_never_forgets() {
+        // Any further question fails the test.
+        let user = Scripted::new(&[Some("secret")]);
+        let cache = AnswerCache::default();
+        let password = request(AuthPromptKind::Password, "Password");
+        let initial = ReplayingVerifier::new(user.clone(), cache.clone());
+        initial.prompt_credentials(&password).await.unwrap();
+
+        for _connection in 0..2 {
+            let quiet = ReplayingVerifier::without_questions(user.clone(), cache.clone());
+            assert_eq!(quiet.prompt_credentials(&password).await.unwrap(), ["secret"]);
+            assert!(quiet.prompt_credentials(&password).await.is_none());
+            for (kind, label) in [
+                (AuthPromptKind::KeyboardInteractive, "Verification code: "),
+                (AuthPromptKind::Passphrase, "Passphrase"),
+            ] {
+                assert!(quiet.prompt_credentials(&request(kind, label)).await.is_none());
+            }
+            quiet.login_refused();
+        }
+
+        let reconnect = ReplayingVerifier::new(user.clone(), cache.clone());
+        assert_eq!(reconnect.prompt_credentials(&password).await.unwrap(), ["secret"]);
     }
 
     #[tokio::test]

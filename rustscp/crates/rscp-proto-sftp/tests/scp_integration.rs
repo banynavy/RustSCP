@@ -184,6 +184,7 @@ impl russh::server::Handler for SshSession {
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         let mut child = tokio::process::Command::new(&self.server.shell)
             .arg(script)
+            .current_dir(&self.server.dir)
             .env("PATH", std::env::join_paths(path)?)
             // Real symbolic links instead of copies.
             .env("MSYS", "winsymlinks:lnk")
@@ -294,6 +295,20 @@ async fn linked_directory_lists_its_contents_and_failures_are_errors() {
 }
 
 #[tokio::test]
+async fn home_is_known_in_a_session_with_a_directory() {
+    let Some(mut server) = TestServer::start().await else {
+        return;
+    };
+    let fs = server.connect().await;
+    let home = fs.home_dir().await.unwrap().unwrap();
+    fs.cd(&home).await.unwrap();
+    assert_eq!(names(&fs, ".").await, ["bin", "root", "scripts"]);
+
+    server.config.initial_remote_dir = None;
+    assert_eq!(server.connect().await.pwd().await.unwrap(), home);
+}
+
+#[tokio::test]
 async fn failed_ls_is_never_an_empty_directory() {
     let Some(server) = TestServer::start().await else {
         return;
@@ -360,6 +375,37 @@ async fn server_without_full_time_uses_its_zone() {
     assert_eq!(entries.len(), 1);
     // 05:30 at +0330 is 02:00 UTC.
     assert_eq!(seconds(entries[0].modified.unwrap()), 1_766_628_000);
+}
+
+/// The zone of the server is not known, but a time that was set has to be read back. Otherwise the
+/// file would differ in the next synchronization.
+#[tokio::test]
+async fn upload_time_is_read_back_from_a_server_with_an_unknown_zone() {
+    let Some(server) = TestServer::start().await else {
+        return;
+    };
+    let real = "PATH=${PATH#*:}; export TZ PATH";
+    server.replace_command(
+        "ls",
+        &format!("case \"$*\" in *--full-time*) exit 2;; esac; TZ=SRV-9; {real}; exec ls \"$@\""),
+    );
+    server.replace_command(
+        "touch",
+        &format!("[ \"$TZ\" = UTC0 ] || TZ=SRV-9; {real}; exec touch \"$@\""),
+    );
+    server.replace_command("date", "echo %z");
+    // Listed with minutes only, and without them when it is older.
+    let days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+    let time = UNIX_EPOCH + Duration::from_secs(seconds(days_ago) as u64 / 60 * 60);
+    for is_listed_before in [true, false] {
+        let fs = server.connect().await;
+        write_file(&fs, "file", b"content").await;
+        if is_listed_before {
+            fs.list_dir(".").await.unwrap();
+        }
+        fs.set_modified("file", time).await.unwrap();
+        assert_eq!(fs.stat("file").await.unwrap().modified, Some(time), "{is_listed_before}");
+    }
 }
 
 #[tokio::test]

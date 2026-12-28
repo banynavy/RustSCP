@@ -88,7 +88,9 @@ impl DragContents for RemoteDragContents {
             Ok(plan) if plan.is_empty() => {
                 self.log(
                     LogLevel::Error,
-                    "There is nothing to copy: links to directories are not followed.".into(),
+                    "There is nothing to copy: the transfer settings leave out the dragged files, or \
+                     they are links that lead nowhere."
+                        .into(),
                 );
                 None
             }
@@ -212,9 +214,28 @@ mod tests {
         assert!(read == data);
         assert!(events.try_recv().is_err(), "nothing to report");
 
+        // Without a file it is told why.
+        let nothing = runtime.block_on(async {
+            let root = fs.pwd().await.unwrap();
+            let sources = fs.list_dir(&root).await.unwrap();
+            let options = TransferOptions {
+                mask: rscp_core::FileMask::parse("|docs/"),
+                ..Default::default()
+            };
+            let event_tx = contents.event_tx.clone();
+            RemoteDragContents::new(fs.clone(), sources, options, event_tx, Default::default())
+        });
+        assert!(nothing.files().is_none());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AppEvent::Log { level: LogLevel::Error, message }) if message.contains("leave out")
+        ));
+
         // Whoever still holds a stream after the drag has ended does not wait forever.
         let mut reader = contents.open(2).unwrap();
         drop(contents);
-        assert!(reader.read(&mut [0u8; 16]).is_err());
+        // What has arrived already can be read, but a part never looks like the whole file.
+        let mut read = Vec::new();
+        assert!(reader.read_to_end(&mut read).is_err() || read == data);
     }
 }

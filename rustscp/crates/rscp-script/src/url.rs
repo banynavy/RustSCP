@@ -1,4 +1,5 @@
 use rscp_core::{AuthMethod, CoreError, CoreResult, Protocol, ProxyConfig, SessionConfig, SshTunnelConfig};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use url::Url;
 
@@ -40,6 +41,10 @@ fn invalid(message: impl Into<String>) -> CoreError {
     CoreError::InvalidConfig(message.into())
 }
 
+fn is_ssh(protocol: Protocol) -> bool {
+    matches!(protocol, Protocol::Sftp | Protocol::Scp)
+}
+
 /// Parse a WinSCP-style session URL into a `SessionConfig`.
 ///
 /// Supported schemes: `sftp://`, `scp://`, `ftp://`, `ftps://`, `ftpes://`, `dav://`, `davs://`,
@@ -47,6 +52,9 @@ fn invalid(message: impl Into<String>) -> CoreError {
 ///
 /// Like in WinSCP, the user part can carry `;fingerprint=<host key>` and `;x-<raw setting>=<value>`,
 /// and the path can be followed by `;save`. Error messages never repeat the URL, it may hold a password.
+///
+/// With `?privatekey=<file>`, the password is the passphrase of that key. The one for the server can
+/// be given next to it by `;x-PasswordPlain=`.
 pub fn parse_session_url(input: &str) -> CoreResult<SessionConfig> {
     let trimmed = input.trim();
 
@@ -124,6 +132,9 @@ pub fn parse_session_url(input: &str) -> CoreResult<SessionConfig> {
         None => (user_info, ""),
     };
     let (username, password) = match credentials.split_once(':') {
+        // RustSCP 0.1.0 and 0.1.1 wrote this in place of a password they left out, also to saved
+        // workspaces. A password that really is `***` is encoded in generated URLs.
+        Some((u, "***")) => (percent_decode(u), None),
         Some((u, p)) => (percent_decode(u), Some(percent_decode(p))),
         None => (percent_decode(credentials), None),
     };
@@ -154,11 +165,7 @@ pub fn parse_session_url(input: &str) -> CoreResult<SessionConfig> {
     for param in connection_params.split(';').filter(|p| !p.is_empty()) {
         let (name, value) = param.split_once('=').unwrap_or((param, ""));
         if name.eq_ignore_ascii_case("fingerprint") {
-            let fingerprint = percent_decode(value);
-            cfg.expected_hostkey = Some(match protocol {
-                Protocol::Sftp | Protocol::Scp => normalize_fingerprint(&fingerprint)?,
-                _ => fingerprint,
-            });
+            cfg.expected_hostkey = Some(server_fingerprint(protocol, percent_decode(value))?);
         } else if name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("x-")) {
             let key = percent_decode(&name[2..]);
             raw_settings.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
@@ -169,6 +176,9 @@ pub fn parse_session_url(input: &str) -> CoreResult<SessionConfig> {
             ));
         }
     }
+    let has_raw_password = raw_settings.iter().any(|(name, _)| {
+        ["PasswordPlain", "Password"].iter().any(|n| n.eq_ignore_ascii_case(name))
+    });
     apply_raw_settings(&mut cfg, raw_settings, true)?;
 
     // `/path;save`
@@ -194,10 +204,17 @@ pub fn parse_session_url(input: &str) -> CoreResult<SessionConfig> {
         match percent_decode(raw_k).to_ascii_lowercase().as_str() {
             "hostkey" => cfg.expected_hostkey = Some(v),
             "privatekey" | "key" => {
-                cfg.auth = AuthMethod::PrivateKey {
+                let key = AuthMethod::PrivateKey {
                     path: PathBuf::from(v),
                     passphrase: password.clone(),
                 };
+                let raw_password = match std::mem::replace(&mut cfg.auth, key) {
+                    AuthMethod::Password(password) => Some(password),
+                    _ => cfg.extra_password.take(),
+                };
+                // Otherwise it is the passphrase, which the server must never get.
+                cfg.extra_password =
+                    raw_password.filter(|password| has_raw_password && !password.is_empty());
             }
             "region" => cfg.s3_region = Some(v),
             "bucket" => cfg.s3_bucket = Some(v),
@@ -375,6 +392,16 @@ pub(crate) fn normalize_fingerprint(spec: &str) -> CoreResult<String> {
     Ok(keys.join(";"))
 }
 
+/// Fingerprint of the server as the protocol layer compares it. That of a certificate is kept, the
+/// format of SSH host keys would damage it.
+fn server_fingerprint(protocol: Protocol, fingerprint: String) -> CoreResult<String> {
+    if is_ssh(protocol) {
+        normalize_fingerprint(&fingerprint)
+    } else {
+        Ok(fingerprint)
+    }
+}
+
 fn is_md5_hash(hash: &str) -> bool {
     let parts: Vec<&str> = hash.split([':', '-']).collect();
     parts.len() == 16
@@ -384,7 +411,7 @@ fn is_md5_hash(hash: &str) -> bool {
 }
 
 /// Credentials given apart from the session URL or the site, by switches or raw settings.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Credentials {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -394,6 +421,7 @@ pub(crate) struct Credentials {
 
 impl Credentials {
     /// Merges the values into `cfg`. A value the protocol cannot use is an error, never ignored.
+    /// Next to a private key, the password is kept for a server that refuses the key or wants both.
     pub(crate) fn apply(self, cfg: &mut SessionConfig) -> CoreResult<()> {
         let Self {
             username,
@@ -404,11 +432,10 @@ impl Credentials {
         if username.is_none() && password.is_none() && private_key.is_none() && passphrase.is_none() {
             return Ok(());
         }
-        let is_ssh = matches!(cfg.protocol, Protocol::Sftp | Protocol::Scp);
         if cfg.protocol == Protocol::Local {
             return Err(invalid("Credentials cannot be used with a local session"));
         }
-        if !is_ssh && private_key.is_some() {
+        if !is_ssh(cfg.protocol) && private_key.is_some() {
             return Err(invalid("-privatekey can be used with SFTP and SCP only"));
         }
 
@@ -421,6 +448,12 @@ impl Credentials {
         }
 
         let existing = std::mem::take(&mut cfg.auth);
+        let known_password = match (&password, cfg.extra_password.take(), &existing) {
+            (Some(given), _, _) => Some(given.clone()),
+            (None, Some(extra), _) => Some(extra),
+            (None, None, AuthMethod::Password(saved)) => Some(saved.clone()),
+            _ => None,
+        };
         cfg.auth = if cfg.protocol == Protocol::S3 {
             if passphrase.is_some() {
                 return Err(invalid("-passphrase cannot be used with S3"));
@@ -461,11 +494,60 @@ impl Credentials {
                 },
             }
         };
+        if matches!(cfg.auth, AuthMethod::PrivateKey { .. } | AuthMethod::Agent) {
+            cfg.extra_password = known_password.filter(|p| !p.is_empty());
+        }
         Ok(())
     }
 }
 
 /// Raw settings that only affect the GUI, caching or speed, so a script gives the same result without them.
+/// Settings that are used and are no secrets. The value of one that is missing here is not logged.
+const USED_RAW_SETTINGS: &[&str] = &[
+    "AgentFwd",
+    "Compression",
+    "FSProtocol",
+    "FtpPasvMode",
+    "Ftps",
+    "HostName",
+    "LocalDirectory",
+    "Name",
+    "Note",
+    "PingInterval",
+    "PingIntervalSec",
+    "PingIntervalSecs",
+    "PingType",
+    "PortNumber",
+    "ProxyHost",
+    "ProxyMethod",
+    "ProxyPort",
+    "ProxyUsername",
+    "PublicKeyFile",
+    "RemoteDirectory",
+    "S3DefaultRegion",
+    "S3Profile",
+    "S3UrlStyle",
+    "SftpServer",
+    "Shell",
+    "SshHostKey",
+    "SynchronizeBrowsing",
+    "Timeout",
+    "Tunnel",
+    "TunnelHostName",
+    "TunnelPortNumber",
+    "TunnelPublicKeyFile",
+    "TunnelUserName",
+    "UpdateDirectories",
+    "UserName",
+];
+
+/// Whether the setting is known, and its value can be logged.
+pub(crate) fn can_be_logged(setting: &str) -> bool {
+    let fixed = FIXED_RAW_SETTINGS.iter().map(|(name, _)| name);
+    let mut known = USED_RAW_SETTINGS.iter().chain(NEUTRAL_RAW_SETTINGS).chain(fixed);
+    known.any(|name| name.eq_ignore_ascii_case(setting))
+}
+
 const NEUTRAL_RAW_SETTINGS: &[&str] = &[
     "CacheDirectories",
     "CacheDirectoryChanges",
@@ -614,7 +696,7 @@ pub(crate) fn apply_raw_settings(
     credentials.apply(cfg)?;
 
     if let Some(key) = raw.take_non_empty("SshHostKey") {
-        cfg.expected_hostkey = Some(normalize_fingerprint(&key)?);
+        cfg.expected_hostkey = Some(server_fingerprint(cfg.protocol, key)?);
     }
     if let Some(note) = raw.take("Note") {
         cfg.note = note;
@@ -628,7 +710,11 @@ pub(crate) fn apply_raw_settings(
         None => raw.take_number::<u64>("PingIntervalSec")?,
     };
     if ping_minutes.is_some() || ping_secs.is_some() {
-        let total = ping_minutes.unwrap_or(0) * 60 + ping_secs.unwrap_or(0);
+        // As in the original, the seconds are 30 unless they are given.
+        let total = ping_minutes
+            .unwrap_or(0)
+            .saturating_mul(60)
+            .saturating_add(ping_secs.unwrap_or(30));
         cfg.keepalive_secs = if total == 0 { 30 } else { total };
     }
     match raw.take_number::<u8>("PingType")? {
@@ -823,19 +909,55 @@ fn apply_raw_tunnel(cfg: &mut SessionConfig, raw: &mut RawSettings) -> CoreResul
 }
 
 /// Replaces the password of a session URL by `***` and drops its `;name=value` parameters.
+///
+/// The URL can be wrong: without some of its slashes, or with characters in the password that should
+/// have been encoded. Everything from the first colon to the last `@` is replaced then.
 pub fn mask_session_url(url: &str) -> String {
-    let start = url.find("://").map_or(0, |p| p + 3);
-    let authority_end = url[start..].find('/').map_or(url.len(), |p| start + p);
-    let Some(at) = url[start..authority_end].rfind('@').map(|p| start + p) else {
+    let start = match url.find("://") {
+        Some(p) if !url[..p].trim_end_matches(':').contains([':', '@']) => p + 3,
+        // None, or it is in the password.
+        _ => 0,
+    };
+    let (scheme, rest) = url.split_at(start);
+    if scheme.eq_ignore_ascii_case("local://") {
+        return url.to_string();
+    }
+    let (user_info, host_info, tail) = split_authority(rest);
+    let host = parse_host_port(host_info).ok().filter(|_| !host_info.contains(';'));
+    let has_host = host.is_some_and(|(_, port)| {
+        // `joe:/pw@host` and `joe:12/pw@host` look like a host with a port.
+        let is_login = user_info.is_empty() && port.is_some() && !host_info.starts_with('[');
+        !(tail.contains('@') && (host_info.ends_with(':') || is_login))
+    });
+    if has_host {
+        if user_info.is_empty() {
+            return match tail.strip_prefix("//") {
+                // The colon after the scheme is missing.
+                Some(rest) if scheme.is_empty() => {
+                    format!("{host_info}//{}", mask_session_url(rest))
+                }
+                _ => url.to_string(),
+            };
+        }
+        let credentials = user_info.split(';').next().unwrap_or("");
+        let masked = match credentials.split_once(':') {
+            Some((user, _)) => format!("{user}:***"),
+            None => credentials.to_string(),
+        };
+        return format!("{scheme}{masked}@{host_info}{tail}");
+    }
+    let Some(from) = rest.find([':', ';']) else {
         return url.to_string();
     };
-    let user_info = &url[start..at];
-    let credentials = user_info.split(';').next().unwrap_or("");
-    let masked = match credentials.split_once(':') {
-        Some((user, _)) => format!("{user}:***"),
-        None => credentials.to_string(),
-    };
-    format!("{}{masked}{}", &url[..start], &url[at..])
+    let to = rest.rfind('@').filter(|at| *at > from).unwrap_or(rest.len());
+    let is_windows_path = scheme.is_empty()
+        && to == rest.len()
+        && from == 1
+        && rest.starts_with(|c: char| c.is_ascii_alphabetic());
+    if is_windows_path {
+        return url.to_string();
+    }
+    format!("{scheme}{}:***{}", &rest[..from], &rest[to..])
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {
@@ -932,33 +1054,6 @@ fn resolve_session_host(config: &SessionConfig) -> String {
     }
 }
 
-fn extract_user_secret(config: &SessionConfig) -> (&str, Option<&str>) {
-    match &config.auth {
-        AuthMethod::Anonymous => ("", None),
-        AuthMethod::Password(pw) => (
-            config.username.as_str(),
-            (!pw.is_empty()).then_some(pw.as_str()),
-        ),
-        AuthMethod::PrivateKey { passphrase, .. } => (
-            config.username.as_str(),
-            passphrase.as_deref().filter(|s| !s.is_empty()),
-        ),
-        AuthMethod::AwsCredentials {
-            access_key,
-            secret_key,
-            ..
-        } => (
-            access_key.as_str(),
-            (!secret_key.is_empty()).then_some(secret_key.as_str()),
-        ),
-        AuthMethod::BearerToken(token) => (
-            config.username.as_str(),
-            (!token.is_empty()).then_some(token.as_str()),
-        ),
-        AuthMethod::Agent => (config.username.as_str(), None),
-    }
-}
-
 /// Options controlling what components are included in generated session URLs and code snippets.
 #[derive(Debug, Clone)]
 pub struct UrlGenOptions {
@@ -992,10 +1087,51 @@ pub enum CodeGenFormat {
     CSharpDotNet,
 }
 
+/// The login as far as the options let it be in generated URLs and code.
+struct ShownLogin<'a> {
+    user: &'a str,
+    password: Option<&'a str>,
+    key_file: Option<Cow<'a, str>>,
+    /// Only along with the key: alone it would be taken for the password and sent to the server.
+    passphrase: Option<&'a str>,
+}
+
+impl<'a> ShownLogin<'a> {
+    fn new(config: &'a SessionConfig, opts: &UrlGenOptions) -> Self {
+        let user = match &config.auth {
+            AuthMethod::Anonymous => "",
+            AuthMethod::AwsCredentials { access_key, .. } => access_key,
+            _ => &config.username,
+        };
+        let password = match &config.auth {
+            AuthMethod::AwsCredentials {
+                secret_key: secret, ..
+            }
+            | AuthMethod::BearerToken(secret) => Some(secret.as_str()),
+            _ => config.login_password(),
+        };
+        let (key_file, passphrase) = match &config.auth {
+            AuthMethod::PrivateKey { path, passphrase }
+                if opts.include_advanced && !path.as_os_str().is_empty() =>
+            {
+                (Some(path.to_string_lossy()), passphrase.as_deref())
+            }
+            _ => (None, None),
+        };
+        let is_shown = |secret: &&str| opts.include_password && !secret.is_empty();
+        Self {
+            user: if opts.include_username { user } else { "" },
+            password: password.filter(is_shown),
+            key_file,
+            passphrase: passphrase.filter(is_shown),
+        }
+    }
+}
+
 /// Generate a WinSCP-compatible session URL from a `SessionConfig` using granular options.
 ///
-/// When `opts.include_password` is `false`, any password/secret is masked as `***` (when credentials
-/// are included).
+/// When `opts.include_password` is `false`, the URL has no password or other secret at all, so that
+/// whoever opens it is asked for one.
 pub fn generate_session_url_with_options(config: &SessionConfig, opts: &UrlGenOptions) -> String {
     use std::fmt::Write;
 
@@ -1014,26 +1150,31 @@ pub fn generate_session_url_with_options(config: &SessionConfig, opts: &UrlGenOp
     }
 
     let scheme = config.protocol.scheme();
-    let (raw_user, raw_secret) = extract_user_secret(config);
-    let user = if opts.include_username { raw_user } else { "" };
-    let secret = if opts.include_username || opts.include_password {
-        raw_secret
-    } else {
-        None
+    let login = ShownLogin::new(config, opts);
+    let (secret, raw_password) = match &login.key_file {
+        Some(_) => (login.passphrase, login.password),
+        None => (login.password, None),
     };
 
+    let profile = config.aws_profile.as_deref().filter(|profile| {
+        config.protocol == Protocol::S3 && opts.include_advanced && !profile.trim().is_empty()
+    });
+
     let mut out = format!("{scheme}://");
-    if !user.is_empty() || secret.is_some() {
-        if !user.is_empty() {
-            out.push_str(&percent_encode_component(user));
-        }
-        if let Some(pw) = secret {
+    let has_raw_settings = raw_password.is_some() || profile.is_some();
+    if !login.user.is_empty() || secret.is_some() || has_raw_settings {
+        out.push_str(&percent_encode_component(login.user));
+        if let Some(secret) = secret {
             out.push(':');
-            if opts.include_password {
-                out.push_str(&percent_encode_component(pw));
-            } else {
-                out.push_str("***");
-            }
+            out.push_str(&percent_encode_component(secret));
+        }
+        if let Some(password) = raw_password {
+            out.push_str(";x-PasswordPlain=");
+            out.push_str(&percent_encode_component(password));
+        }
+        if let Some(profile) = profile {
+            out.push_str(";x-S3Profile=");
+            out.push_str(&percent_encode_component(profile));
         }
         out.push('@');
     }
@@ -1081,11 +1222,8 @@ pub fn generate_session_url_with_options(config: &SessionConfig, opts: &UrlGenOp
         }
     }
     if opts.include_advanced {
-        if let AuthMethod::PrivateKey { path, .. } = &config.auth {
-            let p = path.to_string_lossy();
-            if !p.is_empty() {
-                query.push(format!("privatekey={}", percent_encode_component(&p)));
-            }
+        if let Some(key_file) = &login.key_file {
+            query.push(format!("privatekey={}", percent_encode_component(key_file)));
         }
         if config.protocol == Protocol::S3 {
             if let Some(r) = config.s3_region.as_deref().filter(|s| !s.is_empty()) {
@@ -1130,7 +1268,7 @@ pub fn generate_session_url_with_options(config: &SessionConfig, opts: &UrlGenOp
 
 /// Generate a WinSCP-compatible session URL from a `SessionConfig`.
 ///
-/// When `include_password` is `false`, any password/secret is masked as `***`.
+/// When `include_password` is `false`, any password or other secret is left out.
 pub fn generate_session_url(config: &SessionConfig, include_password: bool) -> String {
     generate_session_url_with_options(
         config,
@@ -1256,6 +1394,15 @@ fn dotnet_protocol_name(protocol: Protocol) -> &'static str {
     }
 }
 
+/// Name of the property for the fingerprint of the server.
+fn dotnet_fingerprint_name(protocol: Protocol) -> &'static str {
+    if is_ssh(protocol) {
+        "SshHostKeyFingerprint"
+    } else {
+        "TlsHostCertificateFingerprint"
+    }
+}
+
 fn format_remote_target_dir(remote_dir: &str) -> String {
     if remote_dir.ends_with('/') {
         remote_dir.to_string()
@@ -1270,7 +1417,7 @@ fn generate_powershell_snippet(
     remote_dir: &str,
 ) -> String {
     let host = resolve_session_host(config);
-    let (raw_user, raw_secret) = extract_user_secret(config);
+    let login = ShownLogin::new(config, opts);
     let proto_name = dotnet_protocol_name(config.protocol);
 
     let mut props = vec![
@@ -1281,25 +1428,19 @@ fn generate_powershell_snippet(
     if config.port != 0 && config.port != config.protocol.default_port() {
         props.push(format!("    PortNumber = {}", config.port));
     }
-    if opts.include_username && !raw_user.is_empty() {
+    if !login.user.is_empty() {
         props.push(format!(
             "    UserName = \"{}\"",
-            escape_powershell_str(raw_user)
+            escape_powershell_str(login.user)
         ));
     }
-    if let Some(secret) = raw_secret {
-        let is_private_key = matches!(config.auth, AuthMethod::PrivateKey { .. });
-        let value = if opts.include_password {
-            escape_powershell_str(secret)
-        } else {
-            "***".to_string()
-        };
-        if is_private_key {
-            if opts.include_advanced {
-                props.push(format!("    PrivateKeyPassphrase = \"{value}\""));
-            }
-        } else {
-            props.push(format!("    Password = \"{value}\""));
+    for (name, secret) in [
+        ("Password", login.password),
+        ("PrivateKeyPassphrase", login.passphrase),
+    ] {
+        if let Some(secret) = secret {
+            let value = escape_powershell_str(secret);
+            props.push(format!("    {name} = \"{value}\""));
         }
     }
     if opts.include_hostkey {
@@ -1309,7 +1450,8 @@ fn generate_powershell_snippet(
             .filter(|s| !s.is_empty())
         {
             props.push(format!(
-                "    SshHostKeyFingerprint = \"{}\"",
+                "    {} = \"{}\"",
+                dotnet_fingerprint_name(config.protocol),
                 escape_powershell_str(hk)
             ));
         }
@@ -1327,14 +1469,11 @@ fn generate_powershell_snippet(
         _ => {}
     }
     if opts.include_advanced {
-        if let AuthMethod::PrivateKey { path, .. } = &config.auth {
-            let p = path.to_string_lossy();
-            if !p.is_empty() {
-                props.push(format!(
-                    "    SshPrivateKeyPath = \"{}\"",
-                    escape_powershell_str(&p)
-                ));
-            }
+        if let Some(key_file) = &login.key_file {
+            props.push(format!(
+                "    SshPrivateKeyPath = \"{}\"",
+                escape_powershell_str(key_file)
+            ));
         }
         if let Some(bp) = config
             .webdav_base_path
@@ -1404,7 +1543,7 @@ fn generate_csharp_snippet(
     remote_dir: &str,
 ) -> String {
     let host = resolve_session_host(config);
-    let (raw_user, raw_secret) = extract_user_secret(config);
+    let login = ShownLogin::new(config, opts);
     let proto_name = dotnet_protocol_name(config.protocol);
 
     let mut props = vec![
@@ -1415,25 +1554,19 @@ fn generate_csharp_snippet(
     if config.port != 0 && config.port != config.protocol.default_port() {
         props.push(format!("            PortNumber = {},", config.port));
     }
-    if opts.include_username && !raw_user.is_empty() {
+    if !login.user.is_empty() {
         props.push(format!(
             "            UserName = \"{}\",",
-            escape_csharp_str(raw_user)
+            escape_csharp_str(login.user)
         ));
     }
-    if let Some(secret) = raw_secret {
-        let is_private_key = matches!(config.auth, AuthMethod::PrivateKey { .. });
-        let value = if opts.include_password {
-            escape_csharp_str(secret)
-        } else {
-            "***".to_string()
-        };
-        if is_private_key {
-            if opts.include_advanced {
-                props.push(format!("            PrivateKeyPassphrase = \"{value}\","));
-            }
-        } else {
-            props.push(format!("            Password = \"{value}\","));
+    for (name, secret) in [
+        ("Password", login.password),
+        ("PrivateKeyPassphrase", login.passphrase),
+    ] {
+        if let Some(secret) = secret {
+            let value = escape_csharp_str(secret);
+            props.push(format!("            {name} = \"{value}\","));
         }
     }
     if opts.include_hostkey {
@@ -1443,7 +1576,8 @@ fn generate_csharp_snippet(
             .filter(|s| !s.is_empty())
         {
             props.push(format!(
-                "            SshHostKeyFingerprint = \"{}\",",
+                "            {} = \"{}\",",
+                dotnet_fingerprint_name(config.protocol),
                 escape_csharp_str(hk)
             ));
         }
@@ -1461,14 +1595,11 @@ fn generate_csharp_snippet(
         _ => {}
     }
     if opts.include_advanced {
-        if let AuthMethod::PrivateKey { path, .. } = &config.auth {
-            let p = path.to_string_lossy();
-            if !p.is_empty() {
-                props.push(format!(
-                    "            SshPrivateKeyPath = \"{}\",",
-                    escape_csharp_str(&p)
-                ));
-            }
+        if let Some(key_file) = &login.key_file {
+            props.push(format!(
+                "            SshPrivateKeyPath = \"{}\",",
+                escape_csharp_str(key_file)
+            ));
         }
         if let Some(bp) = config
             .webdav_base_path
@@ -1541,7 +1672,7 @@ fn generate_csharp_snippet(
 
 /// Generate a ready-to-run WinSCP / RustSCP script block for the given session.
 ///
-/// Passwords are masked in the generated `open` command.
+/// Passwords are left out of the generated `open` command.
 pub fn generate_script_snippet(config: &SessionConfig) -> String {
     generate_code_snippet(config, CodeGenFormat::ScriptFile, &UrlGenOptions::default())
 }
@@ -1653,11 +1784,11 @@ mod tests {
             webdav_base_path: Some("/remote.php/dav".into()),
             ..Default::default()
         };
-        let masked = generate_session_url(&bearer_cfg, false);
-        assert!(masked.starts_with("davs://:***@dav.example.com?"));
-        assert!(masked.contains("basepath=%2Fremote.php%2Fdav"));
-        let unmasked = generate_session_url(&bearer_cfg, true);
-        assert!(unmasked.starts_with("davs://:my-secret-token@dav.example.com?"));
+        let without_token = generate_session_url(&bearer_cfg, false);
+        assert!(without_token.starts_with("davs://dav.example.com?"));
+        assert!(without_token.contains("basepath=%2Fremote.php%2Fdav"));
+        let with_token = generate_session_url(&bearer_cfg, true);
+        assert!(with_token.starts_with("davs://:my-secret-token@dav.example.com?"));
     }
 
     #[test]
@@ -1703,15 +1834,279 @@ mod tests {
     }
 
     #[test]
+    fn keepalive_is_in_minutes_and_seconds() {
+        for (settings, secs) in [
+            ("x-PingIntervalSecs=15", 15),
+            ("x-PingInterval=2;x-PingIntervalSecs=5", 125),
+            ("x-PingInterval=1", 90),
+            ("x-PingInterval=0;x-PingIntervalSecs=0", 30),
+            ("x-PingInterval=1;x-PingType=0", 0),
+        ] {
+            let cfg = parse_session_url(&format!("sftp://joe;{settings}@h/")).unwrap();
+            assert_eq!(cfg.keepalive_secs, secs, "{settings}");
+        }
+    }
+
+    #[test]
     fn masks_passwords_in_urls() {
         for (url, masked) in [
             ("sftp://joe:pw@h/a@b", "sftp://joe:***@h/a@b"),
             ("sftp://joe:p@w;x-proxypassword=z@h", "sftp://joe:***@h"),
             ("sftp://joe@h", "sftp://joe@h"),
+            ("sftp://joe:pw@[::1]:22/a:b@c", "sftp://joe:***@[::1]:22/a:b@c"),
+            ("http://h:8080/a/b;save", "http://h:8080/a/b;save"),
+            ("sftp://h:/dir?privatekey=C:/k.ppk", "sftp://h:/dir?privatekey=C:/k.ppk"),
+            ("local:///C:/a@b/c:d", "local:///C:/a@b/c:d"),
             ("site/path", "site/path"),
+            ("site/path/a:b@c", "site/path/a:b@c"),
+            (r"C:\dir\file", r"C:\dir\file"),
         ] {
             assert_eq!(mask_session_url(url), masked);
         }
+    }
+
+    #[test]
+    fn masks_passwords_in_wrong_urls() {
+        for (url, masked) in [
+            ("sftp://joe:p/w@h/dir", "sftp://joe:***@h/dir"),
+            ("sftp://joe:/pw@h", "sftp://joe:***@h"),
+            ("sftp://joe:p:/@?;w@h:22/dir", "sftp://joe:***@h:22/dir"),
+            ("sftp://joe:p?w/x@h", "sftp://joe:***@h"),
+            ("sftp://joe:a://b@h", "sftp://joe:***@h"),
+            ("ftp://joe@example.com:p/w@h", "ftp://joe@example.com:***@h"),
+            ("sftp://joe;x-PasswordPlain=p/w@h", "sftp://joe:***@h"),
+            ("sftp://joe:p;x-ProxyPassword=q/w@h", "sftp://joe:***@h"),
+            ("sftp://joe:pw", "sftp://joe:***"),
+            ("sftp:///joe:pw@h", "sftp:///joe:***@h"),
+            ("sftp:/joe:pw@h/dir", "sftp:***@h/dir"),
+            ("sftp:joe:pw@h", "sftp:***@h"),
+            ("sftp:://joe:pw@h", "sftp:://joe:***@h"),
+            ("joe:pw@h/dir", "joe:***@h/dir"),
+            ("joe:p/w@h", "joe:***@h"),
+            ("joe:a://b@h", "joe:***@h"),
+            ("joe:p", "joe:***"),
+            ("sftp://joe:01/02/1990@h/dir", "sftp://joe:***@h/dir"),
+            ("joe:2024/Ab@h", "joe:***@h"),
+            ("sftp//joe:pw@h/dir", "sftp//joe:***@h/dir"),
+            ("sftp//joe:01/2@h", "sftp//joe:***@h"),
+            // These are right.
+            ("sftp//joe@h/dir", "sftp//joe@h/dir"),
+            ("sftp://[::1]:22/a@b", "sftp://[::1]:22/a@b"),
+            ("sftp://joe@h:2222/a@b", "sftp://joe@h:2222/a@b"),
+            ("site/path/a:b@c", "site/path/a:b@c"),
+        ] {
+            assert_eq!(mask_session_url(url), masked, "{url}");
+        }
+    }
+
+    fn key_config(passphrase: Option<&str>, password: Option<&str>) -> SessionConfig {
+        SessionConfig {
+            host: "h".into(),
+            username: "joe".into(),
+            auth: AuthMethod::PrivateKey {
+                path: PathBuf::from("C:/keys/id one"),
+                passphrase: passphrase.map(str::to_string),
+            },
+            extra_password: password.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// Passphrase and password of a session with a private key.
+    fn key_secrets(cfg: &SessionConfig) -> (Option<&str>, Option<&str>) {
+        match &cfg.auth {
+            AuthMethod::PrivateKey { passphrase, .. } => {
+                (passphrase.as_deref(), cfg.extra_password.as_deref())
+            }
+            other => panic!("private key expected, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn url_without_a_password_can_be_used_again() {
+        let with_auth = |protocol: Protocol, auth: AuthMethod| SessionConfig {
+            protocol,
+            host: "h.example.com".into(),
+            port: protocol.default_port(),
+            username: "joe".into(),
+            auth,
+            ..Default::default()
+        };
+        let aws = AuthMethod::AwsCredentials {
+            access_key: "joe".into(),
+            secret_key: "s3cret".into(),
+            session_token: None,
+        };
+        for cfg in [
+            with_auth(Protocol::Sftp, AuthMethod::Password("s3cret".into())),
+            with_auth(Protocol::Ftp, AuthMethod::Password("s3cret".into())),
+            with_auth(Protocol::S3, aws),
+        ] {
+            let url = generate_session_url(&cfg, false);
+            assert!(!url.contains('*') && !url.contains("s3cret"), "{url}");
+            let again = parse_session_url(&url).unwrap();
+            assert_eq!((again.host.as_str(), again.username.as_str()), ("h.example.com", "joe"));
+            assert!(matches!(&again.auth, AuthMethod::Password(p) if p.is_empty()), "{url}");
+        }
+
+        let url = generate_session_url(&key_config(Some("s3cret"), Some("s3cret")), false);
+        assert!(!url.contains('*') && !url.contains("s3cret"), "{url}");
+        let again = parse_session_url(&url).unwrap();
+        assert_eq!(again.username, "joe");
+        assert_eq!(key_secrets(&again), (None, None));
+
+        let bearer = with_auth(Protocol::WebDavs, AuthMethod::BearerToken("s3cret".into()));
+        let url = generate_session_url(&bearer, false);
+        assert_eq!(url, "davs://joe@h.example.com");
+    }
+
+    #[test]
+    fn masked_password_of_older_versions_is_no_password() {
+        for url in ["sftp://u:***@h", "ftp://u:***@h/dir", "s3://u:***@h/b"] {
+            let cfg = parse_session_url(url).unwrap();
+            assert_eq!(cfg.username, "u");
+            assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p.is_empty()), "{url}");
+        }
+        let cfg = parse_session_url("davs://:***@h").unwrap();
+        assert!(matches!(cfg.auth, AuthMethod::Anonymous));
+        let cfg = parse_session_url("sftp://u:***@h?privatekey=k").unwrap();
+        assert_eq!(key_secrets(&cfg), (None, None));
+
+        let stars = SessionConfig {
+            host: "h".into(),
+            username: "u".into(),
+            auth: AuthMethod::Password("***".into()),
+            ..Default::default()
+        };
+        let url = generate_session_url(&stars, true);
+        assert_eq!(url, "sftp://u:%2A%2A%2A@h");
+        let cfg = parse_session_url(&url).unwrap();
+        assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p == "***"));
+    }
+
+    #[test]
+    fn aws_profile_survives_a_session_url() {
+        let config = SessionConfig {
+            protocol: Protocol::S3,
+            host: "s3.amazonaws.com".into(),
+            auth: AuthMethod::AwsCredentials {
+                access_key: String::new(),
+                secret_key: String::new(),
+                session_token: None,
+            },
+            aws_profile: Some("my work".into()),
+            ..Default::default()
+        };
+        let url = generate_session_url(&config, false);
+        let again = parse_session_url(&url).unwrap();
+        assert_eq!(again.aws_profile, config.aws_profile, "{url}");
+        assert!(again.username.is_empty(), "{url}");
+    }
+
+    #[test]
+    fn key_and_password_survive_a_session_url() {
+        for (passphrase, password) in [
+            (Some("p;h@"), Some("p@s;s:w=")),
+            (None, Some("***")),
+            (Some("only"), None),
+            (None, None),
+        ] {
+            let url = generate_session_url(&key_config(passphrase, password), true);
+            let again = parse_session_url(&url).unwrap();
+            assert_eq!(again.username, "joe", "{url}");
+            assert_eq!(key_secrets(&again), (passphrase, password), "{url}");
+            for secret in [passphrase, password].into_iter().flatten() {
+                let masked = mask_session_url(&url);
+                assert!(!masked.contains(&percent_encode_component(secret)), "{masked}");
+            }
+        }
+
+        // The key is left out, so its passphrase would be sent to the server as the password.
+        let opts = UrlGenOptions {
+            include_password: true,
+            include_advanced: false,
+            ..Default::default()
+        };
+        let url = |password| {
+            generate_session_url_with_options(&key_config(Some("phrase"), password), &opts)
+        };
+        assert_eq!(url(Some("pw")), "sftp://joe:pw@h");
+        assert_eq!(url(None), "sftp://joe@h");
+    }
+
+    #[test]
+    fn password_of_a_url_with_a_key_stays_the_passphrase() {
+        for url in [
+            "sftp://joe:X@h/?privatekey=k",
+            "sftp://joe:X;x-Compression=1@h/?key=k",
+            "sftp://joe:X;x-PublicKeyFile=k@h/?privatekey=k",
+            "sftp://joe:X;x-PasswordPlain=@h/?privatekey=k",
+        ] {
+            let cfg = parse_session_url(url).unwrap();
+            assert_eq!(key_secrets(&cfg), (Some("X"), None), "{url}");
+        }
+        for url in [
+            "sftp://joe:X;x-passwordplain=pw@h/?privatekey=k",
+            "sftp://joe:X;x-passwordplain=pw;x-PublicKeyFile=k@h/?privatekey=k",
+        ] {
+            let cfg = parse_session_url(url).unwrap();
+            assert_eq!(key_secrets(&cfg), (Some("X"), Some("pw")), "{url}");
+        }
+    }
+
+    #[test]
+    fn password_is_kept_next_to_a_key() {
+        let apply = |mut cfg: SessionConfig, key: Option<&str>, password: Option<&str>| {
+            let credentials = Credentials {
+                username: Some("joe".into()),
+                password: password.map(str::to_string),
+                private_key: key.map(PathBuf::from),
+                passphrase: None,
+            };
+            credentials.apply(&mut cfg).unwrap();
+            cfg
+        };
+        let url = |url: &str| parse_session_url(url).unwrap();
+        for (cfg, expected) in [
+            (apply(url("sftp://joe@h"), Some("k"), Some("pw")), (None, Some("pw"))),
+            (apply(url("sftp://joe:saved@h"), Some("k"), None), (None, Some("saved"))),
+            (apply(url("sftp://joe:saved@h"), Some("k"), Some("pw")), (None, Some("pw"))),
+            (apply(url("sftp://joe:saved@h"), Some("k"), Some("")), (None, None)),
+            (apply(url("sftp://joe@h"), Some("k"), None), (None, None)),
+            (apply(key_config(Some("pp"), Some("saved")), None, None), (Some("pp"), Some("saved"))),
+            (apply(key_config(Some("pp"), None), None, Some("pw")), (Some("pp"), Some("pw"))),
+            (apply(key_config(Some("pp"), Some("saved")), None, Some("")), (Some("pp"), None)),
+            (apply(key_config(Some("pp"), Some("saved")), Some("k"), None), (None, Some("saved"))),
+        ] {
+            assert_eq!(key_secrets(&cfg), expected);
+        }
+
+        let agent = || SessionConfig {
+            auth: AuthMethod::Agent,
+            extra_password: Some("saved".into()),
+            ..Default::default()
+        };
+        let cfg = apply(agent(), None, None);
+        assert!(matches!(cfg.auth, AuthMethod::Agent));
+        assert_eq!(cfg.extra_password.as_deref(), Some("saved"));
+        let cfg = apply(agent(), None, Some("pw"));
+        assert!(matches!(&cfg.auth, AuthMethod::Password(p) if p == "pw"));
+        assert_eq!(cfg.extra_password, None);
+    }
+
+    #[test]
+    fn raw_setting_of_a_tls_session_keeps_its_fingerprint() {
+        let fingerprint = "ab-cd:".repeat(16).trim_end_matches(':').to_string();
+        for scheme in ["ftps", "ftpes", "davs", "s3"] {
+            let raw = format!("{scheme}://joe:pw;x-SshHostKey={fingerprint}@h/");
+            let own = format!("{scheme}://joe:pw;fingerprint={fingerprint}@h/");
+            for url in [raw, own] {
+                let cfg = parse_session_url(&url).unwrap();
+                assert_eq!(cfg.expected_hostkey.as_ref(), Some(&fingerprint), "{url}");
+            }
+        }
+        let cfg = parse_session_url("sftp://joe;x-SshHostKey=ssh-ed25519-aB-_9@h/").unwrap();
+        assert_eq!(cfg.expected_hostkey.as_deref(), Some("ssh-ed25519 SHA256:aB+/9"));
     }
 
     #[test]
@@ -1759,12 +2154,12 @@ mod tests {
             _ => panic!("expected password"),
         }
 
-        let masked = generate_session_url(&cfg, false);
-        assert!(masked.starts_with("sftp://alice:***@deploy.example.com:2222/srv/app?"));
-        assert!(!masked.contains("s3cr"));
+        let without_password = generate_session_url(&cfg, false);
+        assert!(without_password.starts_with("sftp://alice@deploy.example.com:2222/srv/app?"));
+        assert!(!without_password.contains("s3cr"));
 
         let snippet = generate_script_snippet(&cfg);
-        assert!(snippet.contains("open \"sftp://alice:***@deploy.example.com:2222/srv/app"));
+        assert!(snippet.contains("open \"sftp://alice@deploy.example.com:2222/srv/app"));
         assert!(snippet.contains("cd \"/srv/app\""));
         assert!(snippet.contains("put "));
         assert!(snippet.contains("get "));
@@ -1826,7 +2221,7 @@ mod tests {
         );
         assert_eq!(
             only_hostkey,
-            "sftp://alice:***@deploy.example.com:2222/srv/app?hostkey=SHA256%3Aabc123"
+            "sftp://alice@deploy.example.com:2222/srv/app?hostkey=SHA256%3Aabc123"
         );
     }
 
@@ -1854,7 +2249,7 @@ mod tests {
         // 1. ScriptFile
         let script_masked = generate_code_snippet(&cfg, CodeGenFormat::ScriptFile, &masked_opts);
         assert!(script_masked.contains("option batch abort"));
-        assert!(script_masked.contains("open \"sftp://alice:***@deploy.example.com:2222"));
+        assert!(script_masked.contains("open \"sftp://alice@deploy.example.com:2222"));
         assert!(!script_masked.contains("word"));
         let script_plain = generate_code_snippet(&cfg, CodeGenFormat::ScriptFile, &unmasked_opts);
         assert!(script_plain.contains("p%24ss%22word"));
@@ -1873,7 +2268,7 @@ mod tests {
         let cli_masked = generate_code_snippet(&cfg, CodeGenFormat::CommandLine, &masked_opts);
         assert!(cli_masked.starts_with("rscp /log=\"rscp.log\" /command "));
         assert!(!cli_masked.contains('\n'));
-        assert!(cli_masked.contains("open \"\"sftp://alice:***@deploy.example.com:2222"));
+        assert!(cli_masked.contains("open \"\"sftp://alice@deploy.example.com:2222"));
         assert!(!cli_masked.contains("word"));
         let cli_plain = generate_code_snippet(&cfg, CodeGenFormat::CommandLine, &unmasked_opts);
         assert!(cli_plain.contains("p%24ss%22word"));
@@ -1882,7 +2277,7 @@ mod tests {
         let ps_masked = generate_code_snippet(&cfg, CodeGenFormat::PowerShell, &masked_opts);
         assert!(ps_masked.contains("WinSCP.SessionOptions"));
         assert!(ps_masked.contains("Protocol = [WinSCP.Protocol]::Sftp"));
-        assert!(ps_masked.contains("Password = \"***\""));
+        assert!(!ps_masked.contains("Password") && !ps_masked.contains("***"));
         assert!(ps_masked.contains("SshHostKeyFingerprint = \"SHA256:abc123\""));
         assert!(!ps_masked.contains("p`$ss"));
         assert!(!ps_masked.contains("p$ss"));
@@ -1893,11 +2288,54 @@ mod tests {
         let cs_masked = generate_code_snippet(&cfg, CodeGenFormat::CSharpDotNet, &masked_opts);
         assert!(cs_masked.contains("using WinSCP;"));
         assert!(cs_masked.contains("Protocol = Protocol.Sftp,"));
-        assert!(cs_masked.contains("Password = \"***\","));
+        assert!(!cs_masked.contains("Password") && !cs_masked.contains("***"));
         assert!(cs_masked.contains("SshHostKeyFingerprint = \"SHA256:abc123\","));
         assert!(!cs_masked.contains("p$ss"));
         let cs_plain = generate_code_snippet(&cfg, CodeGenFormat::CSharpDotNet, &unmasked_opts);
         assert!(cs_plain.contains("Password = \"p$ss\\\"word\","));
         assert!(cs_plain.contains(r#"C:\\work\\\"proj\"\\local_file.txt"#));
+    }
+
+    #[test]
+    fn dotnet_code_names_the_secrets_and_the_fingerprint() {
+        const FORMATS: [CodeGenFormat; 2] = [CodeGenFormat::PowerShell, CodeGenFormat::CSharpDotNet];
+        let code = |cfg: &SessionConfig, format, include_password, include_advanced| {
+            let opts = UrlGenOptions {
+                include_password,
+                include_advanced,
+                ..Default::default()
+            };
+            generate_code_snippet(cfg, format, &opts)
+        };
+        let key = key_config(Some("phrase"), Some("pw"));
+        for format in FORMATS {
+            let all = code(&key, format, true, true);
+            assert!(all.contains(" Password = \"pw\""), "{all}");
+            assert!(all.contains(" PrivateKeyPassphrase = \"phrase\""), "{all}");
+            assert!(all.contains(" SshPrivateKeyPath = \"C:/keys/id one\""), "{all}");
+            let without_key = code(&key, format, true, false);
+            assert!(without_key.contains(" Password = \"pw\""), "{without_key}");
+            assert!(!without_key.contains("PrivateKey"), "{without_key}");
+            let without_secrets = code(&key, format, false, true);
+            for part in ["Pass", "pw", "phrase", "***"] {
+                assert!(!without_secrets.contains(part), "{without_secrets}");
+            }
+
+            for (protocol, name, other) in [
+                (Protocol::Sftp, "SshHostKeyFingerprint", "TlsHostCertificateFingerprint"),
+                (Protocol::FtpsExplicit, "TlsHostCertificateFingerprint", "SshHostKeyFingerprint"),
+                (Protocol::WebDavs, "TlsHostCertificateFingerprint", "SshHostKeyFingerprint"),
+            ] {
+                let cfg = SessionConfig {
+                    protocol,
+                    host: "h".into(),
+                    expected_hostkey: Some("ab:cd".into()),
+                    ..Default::default()
+                };
+                let text = code(&cfg, format, false, true);
+                assert!(text.contains(&format!(" {name} = \"ab:cd\"")), "{text}");
+                assert!(!text.contains(other), "{text}");
+            }
+        }
     }
 }

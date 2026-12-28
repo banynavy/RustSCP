@@ -1,6 +1,7 @@
-use crate::error::StorageResult;
+use crate::error::{StorageError, StorageResult};
 use crate::sites::{normalize_folder_path, SiteEntry};
 use crate::vault::Vault;
+use crate::winscp_crypto;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rscp_core::{AuthMethod, Protocol, ProxyConfig, SessionConfig, SshTunnelConfig};
@@ -81,8 +82,8 @@ pub fn unmunge_winscp_str(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        if bytes[i] == b'%' {
+            if let Some(Ok(v)) = s.get(i + 1..i + 3).map(|hex| u8::from_str_radix(hex, 16)) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -101,6 +102,33 @@ fn winscp_string(map: &HashMap<String, String>, key: &str) -> Option<String> {
     map.get(key)
         .map(|s| unmunge_winscp_str(s))
         .filter(|s| !s.is_empty())
+}
+
+/// A stored password. One under the Master Password of WinSCP needs that one as `master`.
+fn winscp_password(
+    encrypted: &str,
+    username: &str,
+    hostname: &str,
+    master: Option<&str>,
+) -> Option<String> {
+    decode_winscp_simple_password(encrypted, username, hostname)
+        .or_else(|| winscp_crypto::decrypt(encrypted, master?))
+}
+
+/// Whether a password is stored but cannot be read, because it is damaged or `master` is not the
+/// Master Password that WinSCP has encrypted it with.
+fn winscp_password_unreadable(
+    map: &HashMap<String, String>,
+    encrypted_key: &str,
+    plain_key: &str,
+    username: &str,
+    hostname: &str,
+    master: Option<&str>,
+) -> bool {
+    winscp_string(map, plain_key).is_none()
+        && map.get(encrypted_key).is_some_and(|enc| {
+            !enc.is_empty() && winscp_password(enc, username, hostname, master).is_none()
+        })
 }
 
 /// Boolean value of a `WinSCP.ini` key: an integer, or `on` / `off` in hand-written files.
@@ -141,24 +169,65 @@ fn winscp_proxy_method(map: &HashMap<String, String>) -> i64 {
     }
 }
 
+/// Number of seconds or minutes, or the number of an enumerated setting.
+fn winscp_number(map: &HashMap<String, String>, key: &str) -> Option<u64> {
+    map.get(key).and_then(|v| v.parse::<u32>().ok()).map(u64::from)
+}
+
+/// Interval of the SSH keepalives in seconds, as `TSessionData::Load` reads it from WinSCP and
+/// PuTTY settings: `PingInterval` is in minutes, `PingIntervalSecs` (formerly `PingIntervalSec`) in
+/// seconds.
+fn ping_interval_secs(map: &HashMap<String, String>) -> u64 {
+    // WinSCP does not write the seconds of its default, half a minute.
+    let secs = winscp_number(map, "PingIntervalSecs")
+        .or_else(|| winscp_number(map, "PingIntervalSec"))
+        .unwrap_or(30);
+    match winscp_number(map, "PingInterval").unwrap_or(0) * 60 + secs {
+        0 => 30,
+        total => total,
+    }
+}
+
+/// Keepalive interval of a `WinSCP.ini` site in seconds, 0 when keepalives are off. FTP sites have
+/// settings of their own. Only an explicit "off" turns them off.
+fn winscp_keepalive_secs(map: &HashMap<String, String>, protocol: Protocol) -> u64 {
+    let is_ftp = matches!(
+        protocol,
+        Protocol::Ftp | Protocol::FtpsExplicit | Protocol::FtpsImplicit
+    );
+    if winscp_number(map, if is_ftp { "FtpPingType" } else { "PingType" }) == Some(0) {
+        0
+    } else if is_ftp {
+        winscp_number(map, "FtpPingInterval")
+            .filter(|&secs| secs > 0)
+            .unwrap_or(30)
+    } else {
+        ping_interval_secs(map)
+    }
+}
+
 /// Put a warning about a setting that could not be imported on top of the site's note.
-fn add_import_warning(note: &mut String, warning: &str) {
+fn add_import_warning(note: &mut String, source: &str, warning: &str) {
     let old = std::mem::take(note);
-    *note = format!("[WinSCP import] WARNING: {warning}");
+    *note = format!("[{source} import] WARNING: {warning}");
     if !old.is_empty() {
         note.push_str("\n\n");
         note.push_str(&old);
     }
 }
 
-/// Import saved sessions from a `WinSCP.ini` file into encrypted `SiteEntry` records.
-///
-/// A setting that is not supported and changes how safe the connection is (proxy type, file
-/// encryption) is reported in the note of the imported site.
-pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<SiteEntry>> {
+/// Whether the note of an imported site has nothing but warnings of the import.
+pub(crate) fn has_import_warnings_only(note: &str) -> bool {
+    note.split("\n\n")
+        .all(|part| part.starts_with('[') && part.contains(" import] WARNING: "))
+}
+
+type IniSection = (String, HashMap<String, String>);
+
+fn ini_sections(content: &str) -> Vec<IniSection> {
     let content = content.trim_start_matches('\u{FEFF}');
-    let mut sections: Vec<(String, HashMap<String, String>)> = Vec::new();
-    let mut current: Option<(String, HashMap<String, String>)> = None;
+    let mut sections: Vec<IniSection> = Vec::new();
+    let mut current: Option<IniSection> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -180,28 +249,95 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
     if let Some(sec) = current {
         sections.push(sec);
     }
+    sections
+}
+
+/// Name (with the folder), host and settings of the sites in a `WinSCP.ini` file.
+fn winscp_sites(
+    sections: &[IniSection],
+) -> impl Iterator<Item = (String, String, &HashMap<String, String>)> {
+    sections.iter().filter_map(|(title, map)| {
+        let (start, rest) = title.split_at_checked(r"Sessions\".len())?;
+        if !start.eq_ignore_ascii_case(r"Sessions\") {
+            return None;
+        }
+        let name = unmunge_winscp_str(rest);
+        if name.eq_ignore_ascii_case("Default Settings") {
+            return None;
+        }
+        Some((name, winscp_string(map, "HostName")?, map))
+    })
+}
+
+/// The passwords of a site that would be imported, but are under the Master Password of WinSCP.
+fn protected_winscp_passwords(map: &HashMap<String, String>) -> impl Iterator<Item = &str> {
+    // Next to the key of a tunnel, there is no place for its password.
+    let has_tunnel = map.get("Tunnel").is_some_and(|v| v == "1")
+        && winscp_string(map, "TunnelPublicKeyFile").is_none();
+    let has_proxy = matches!(winscp_proxy_method(map), 2 | 3);
+    [
+        ("Password", "PasswordPlain", true),
+        ("TunnelPassword", "TunnelPasswordPlain", has_tunnel),
+        ("ProxyPasswordEnc", "ProxyPassword", has_proxy),
+    ]
+    .into_iter()
+    .filter(|(_, plain_key, used)| *used && winscp_string(map, plain_key).is_none())
+    .filter_map(|(encrypted_key, ..)| map.get(encrypted_key).map(String::as_str))
+    .filter(|value| winscp_crypto::external_payload(value).is_some())
+}
+
+/// Whether `master` is the Master Password of WinSCP. Sites that were copied from elsewhere can be
+/// under another one than the configuration has, so one password that opens will do.
+fn is_winscp_master_password(sections: &[IniSection], master: &str) -> bool {
+    let verifier = sections
+        .iter()
+        .find(|(title, _)| title.eq_ignore_ascii_case(r"Configuration\Security"))
+        .and_then(|(_, map)| map.get("MasterPasswordVerifier"));
+    verifier.is_some_and(|verifier| winscp_crypto::is_verifier_of(verifier, master))
+        || winscp_sites(sections)
+            .flat_map(|(_, _, map)| protected_winscp_passwords(map))
+            .any(|value| winscp_crypto::decrypt(value, master).is_some())
+}
+
+fn has_protected_passwords(sections: &[IniSection]) -> bool {
+    winscp_sites(sections).any(|(_, _, map)| protected_winscp_passwords(map).next().is_some())
+}
+
+/// Whether a `WinSCP.ini` file has passwords that can only be imported with the Master Password of
+/// WinSCP, see [`import_winscp_ini_with`].
+pub fn winscp_ini_is_protected(content: &str) -> bool {
+    has_protected_passwords(&ini_sections(content))
+}
+
+/// Import saved sessions from a `WinSCP.ini` file into encrypted `SiteEntry` records.
+///
+/// A setting that is not supported and changes how safe the connection is (proxy type, file
+/// encryption) is reported in the note of the imported site. Passwords under the Master Password of
+/// WinSCP are left out and their sites marked with [`SiteEntry::password_lost`].
+pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<SiteEntry>> {
+    import_winscp_ini_with(content, vault, None)
+}
+
+/// Like [`import_winscp_ini`], but `master` opens the passwords that WinSCP has encrypted with its
+/// Master Password. Fails with [`StorageError::WrongImportPassword`] when it is another one.
+pub fn import_winscp_ini_with(
+    content: &str,
+    vault: &Vault,
+    master: Option<&str>,
+) -> StorageResult<Vec<SiteEntry>> {
+    let sections = ini_sections(content);
+    if let Some(master) = master {
+        if has_protected_passwords(&sections) && !is_winscp_master_password(&sections, master) {
+            return Err(StorageError::WrongImportPassword);
+        }
+    }
 
     let mut imported = Vec::new();
-    for (title, map) in sections {
-        let Some(rest) = (title.len() >= 9 && title[..9].eq_ignore_ascii_case(r"Sessions\"))
-            .then(|| &title[9..])
-        else {
-            continue;
-        };
-        let decoded_full = unmunge_winscp_str(rest);
-        if decoded_full.eq_ignore_ascii_case("Default Settings") {
-            continue;
-        }
-        let (folder, name) = match decoded_full.rsplit_once('/') {
+    for (full_name, host, map) in winscp_sites(&sections) {
+        let (folder, name) = match full_name.rsplit_once('/') {
             Some((f, n)) => (normalize_folder_path(f), n.to_string()),
-            None => (String::new(), decoded_full),
+            None => (String::new(), full_name),
         };
-        let Some(host) = map.get("HostName").map(|s| unmunge_winscp_str(s)) else {
-            continue;
-        };
-        if host.is_empty() {
-            continue;
-        }
 
         let fs_proto = map
             .get("FSProtocol")
@@ -219,18 +355,15 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
                 2 | 3 => Protocol::FtpsExplicit,
                 _ => Protocol::Ftp,
             },
-            6 => {
-                if map.get("Ftps").map(|s| s.as_str()) == Some("1") {
-                    Protocol::WebDavs
-                } else {
-                    Protocol::WebDav
-                }
-            }
+            6 if ftps == 0 => Protocol::WebDav,
+            6 => Protocol::WebDavs,
             7 => Protocol::S3,
             _ => Protocol::Sftp,
         };
 
-        let s3_http = protocol == Protocol::S3 && map.get("Ftps").map(|s| s.as_str()) == Some("0");
+        let is_ssh = matches!(protocol, Protocol::Sftp | Protocol::Scp);
+        // WinSCP leaves out settings that have the default value: no TLS.
+        let s3_http = protocol == Protocol::S3 && ftps == 0;
         let port = map
             .get("PortNumber")
             .and_then(|v| v.parse::<u16>().ok())
@@ -250,9 +383,12 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             }
             map.get("Password")
                 .filter(|s| !s.is_empty())
-                .and_then(|enc| decode_winscp_simple_password(enc, &username, &host))
+                .and_then(|enc| winscp_password(enc, &username, &host, master))
         };
 
+        // With other protocols, it is left over from before.
+        let key_file = winscp_string(map, "PublicKeyFile").filter(|_| is_ssh);
+        let mut extra_password = None;
         let auth = if protocol == Protocol::S3 {
             let secret_key = resolved_password().unwrap_or_default();
             let session_token = map
@@ -264,11 +400,8 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
                 secret_key,
                 session_token,
             }
-        } else if let Some(key_file) = map
-            .get("PublicKeyFile")
-            .map(|s| unmunge_winscp_str(s))
-            .filter(|s| !s.is_empty())
-        {
+        } else if let Some(key_file) = key_file {
+            extra_password = resolved_password();
             AuthMethod::PrivateKey {
                 path: PathBuf::from(key_file),
                 passphrase: None,
@@ -279,6 +412,9 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             AuthMethod::Password(String::new())
         };
 
+        let mut password_lost =
+            winscp_password_unreadable(map, "Password", "PasswordPlain", &username, &host, master);
+
         let ftp_passive = map
             .get("FtpPasvMode")
             .and_then(|v| v.parse::<u8>().ok())
@@ -288,11 +424,7 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             .get("Timeout")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(30);
-        let keepalive_secs = map
-            .get("PingIntervalSecs")
-            .or_else(|| map.get("PingInterval"))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
+        let keepalive_secs = winscp_keepalive_secs(map, protocol);
         let expected_hostkey = map
             .get("SshHostKey")
             .map(|s| unmunge_winscp_str(s))
@@ -356,12 +488,24 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
                     map.get("TunnelPassword").filter(|s| !s.is_empty())
                 {
                     AuthMethod::Password(
-                        decode_winscp_simple_password(t_enc, &t_user, &t_host)
-                            .unwrap_or_default(),
+                        winscp_password(t_enc, &t_user, &t_host, master).unwrap_or_default(),
                     )
                 } else {
                     AuthMethod::Agent
                 };
+                // Whether there is one, readable or not.
+                let has_tunnel_secret = |encrypted_key: &str, plain_key: &str| {
+                    winscp_string(map, plain_key).is_some()
+                        || map.get(encrypted_key).is_some_and(|enc| {
+                            !enc.is_empty()
+                                && winscp_password(enc, &t_user, &t_host, master).as_deref()
+                                    != Some("")
+                        })
+                };
+                let took_password = matches!(&t_auth, AuthMethod::Password(pw) if !pw.is_empty());
+                password_lost |= !took_password
+                    && has_tunnel_secret("TunnelPassword", "TunnelPasswordPlain")
+                    || has_tunnel_secret("TunnelPassphrase", "TunnelPassphrasePlain");
                 Some(SshTunnelConfig {
                     enabled: true,
                     host: t_host,
@@ -383,22 +527,31 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             .get("ProxyPort")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(80);
-        let proxy = match winscp_proxy_method(&map) {
+        let proxy = match winscp_proxy_method(map) {
             0 => ProxyConfig::None,
             method @ (2 | 3) if !p_host.is_empty() => {
-                let p_user = winscp_string(&map, "ProxyUsername");
+                let p_user = winscp_string(map, "ProxyUsername");
                 // Unlike the other passwords, the plain name holds the plain value here.
-                let p_pass = winscp_string(&map, "ProxyPassword").or_else(|| {
+                let p_pass = winscp_string(map, "ProxyPassword").or_else(|| {
                     map.get("ProxyPasswordEnc")
                         .filter(|s| !s.is_empty())
                         .and_then(|enc| {
-                            decode_winscp_simple_password(
+                            winscp_password(
                                 enc,
                                 p_user.as_deref().unwrap_or(""),
                                 &p_host,
+                                master,
                             )
                         })
                 });
+                password_lost |= winscp_password_unreadable(
+                    map,
+                    "ProxyPasswordEnc",
+                    "ProxyPassword",
+                    p_user.as_deref().unwrap_or(""),
+                    &p_host,
+                    master,
+                );
                 if method == 2 {
                     ProxyConfig::Socks5 {
                         host: p_host,
@@ -426,6 +579,7 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
                 };
                 add_import_warning(
                     &mut note,
+                    "WinSCP",
                     &format!(
                         "this site used {kind}, which is not supported. \
                          It now connects DIRECTLY, without any proxy."
@@ -436,24 +590,32 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
         };
 
         // The key encrypts the content of remote files. An empty key may be stored encrypted too.
-        let encrypts_files = winscp_string(&map, "EncryptKeyPlain").is_some()
+        let encrypts_files = winscp_string(map, "EncryptKeyPlain").is_some()
             || map.get("EncryptKey").is_some_and(|enc| {
                 !enc.is_empty()
-                    && decode_winscp_simple_password(enc, &username, &host).as_deref() != Some("")
+                    && winscp_password(enc, &username, &host, master).as_deref() != Some("")
             });
         if encrypts_files {
             add_import_warning(
                 &mut note,
+                "WinSCP",
                 "WinSCP encrypted the files of this site, which is not supported. \
                  Uploads are NOT encrypted, and encrypted files are downloaded as they are.",
             );
         }
 
-        // The profile is in effect only while credentials are taken from the AWS environment.
+        // The profile is in effect only while credentials are taken from the AWS environment, and
+        // those that are stored with the site come first.
+        let has_keys = matches!(
+            &auth,
+            AuthMethod::AwsCredentials { access_key, secret_key, .. }
+                if !access_key.is_empty() && !secret_key.is_empty()
+        );
         let aws_profile = (protocol == Protocol::S3
-            && winscp_bool(&map, "S3CredentialsEnv", false))
-        .then(|| winscp_string(&map, "S3Profile").unwrap_or_else(|| "env".to_string()));
-        let ftp_post_login_cmds = winscp_string(&map, "PostLoginCommands")
+            && !has_keys
+            && winscp_bool(map, "S3CredentialsEnv", false))
+        .then(|| winscp_string(map, "S3Profile").unwrap_or_else(|| "env".to_string()));
+        let ftp_post_login_cmds = winscp_string(map, "PostLoginCommands")
             .unwrap_or_default()
             .lines()
             .map(str::trim)
@@ -468,6 +630,7 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             port,
             username,
             auth,
+            extra_password,
             initial_remote_dir: map
                 .get("RemoteDirectory")
                 .map(|s| unmunge_winscp_str(s))
@@ -487,19 +650,21 @@ pub fn import_winscp_ini(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             proxy,
             ssh_tunnel,
             note,
-            sftp_server_cmd: winscp_string(&map, "SftpServer"),
-            scp_shell: winscp_string(&map, "Shell"),
-            ssh_compression: winscp_bool(&map, "Compression", false),
-            ssh_agent_forwarding: winscp_bool(&map, "AgentFwd", false),
+            sftp_server_cmd: winscp_string(map, "SftpServer"),
+            scp_shell: winscp_string(map, "Shell"),
+            ssh_compression: winscp_bool(map, "Compression", false),
+            ssh_agent_forwarding: winscp_bool(map, "AgentFwd", false),
             ftp_post_login_cmds,
-            sync_browsing_on_connect: winscp_bool(&map, "SynchronizeBrowsing", false),
-            remember_last_dir: winscp_bool(&map, "UpdateDirectories", true),
-            color_hex: winscp_color_hex(&map),
+            sync_browsing_on_connect: winscp_bool(map, "SynchronizeBrowsing", false),
+            remember_last_dir: winscp_bool(map, "UpdateDirectories", true),
+            color_hex: winscp_color_hex(map),
             aws_profile,
             ..Default::default()
         };
 
-        imported.push(SiteEntry::from_config(&cfg, &folder, vault)?);
+        let mut entry = SiteEntry::from_config(&cfg, &folder, vault)?;
+        entry.password_lost = password_lost;
+        imported.push(entry);
     }
 
     Ok(imported)
@@ -577,61 +742,117 @@ fn expand_tilde_path(val: &str) -> PathBuf {
     }
 }
 
-fn parse_proxy_jump(raw: &str) -> Option<SshTunnelConfig> {
+/// Value of `ProxyJump` in an OpenSSH configuration.
+#[derive(Clone)]
+enum Jump {
+    /// `none`, which keeps the jump host of `Host *` from being used.
+    Direct,
+    Via {
+        /// As it is written there; it can be the name of a `Host` block.
+        host: String,
+        port: Option<u16>,
+        user: Option<String>,
+        more_hops: bool,
+    },
+}
+
+fn parse_proxy_jump(raw: &str) -> Option<Jump> {
     let cleaned = unquote_ssh_value(raw);
-    let first_hop = cleaned.split(',').next()?.trim();
-    if first_hop.is_empty() || first_hop.eq_ignore_ascii_case("none") {
-        return None;
+    if cleaned.eq_ignore_ascii_case("none") {
+        return Some(Jump::Direct);
     }
+    let mut hops = cleaned.split(',').map(str::trim).filter(|hop| !hop.is_empty());
+    let first_hop = hops.next()?;
+    let more_hops = hops.next().is_some();
+    let first_hop = match first_hop.strip_prefix("ssh://") {
+        Some(uri) => uri.trim_end_matches('/'),
+        None => first_hop,
+    };
     let (user, hostport) = match first_hop.rsplit_once('@') {
-        Some((u, hp)) => (u.trim(), hp.trim()),
-        None => ("", first_hop),
+        Some((u, hp)) => (Some(u.trim()).filter(|u| !u.is_empty()), hp.trim()),
+        None => (None, first_hop),
     };
     let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let h = &after_open[..close];
-        let rest = &after_open[close + 1..];
-        let p = rest
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(22);
-        (h, p)
-    } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
-        if !h.contains(':') {
-            if let Ok(p) = p_str.parse::<u16>() {
-                (h, p)
-            } else {
-                (hostport, 22)
-            }
-        } else {
-            (hostport, 22)
-        }
+        let (h, rest) = after_open.split_once(']')?;
+        (h, rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()))
     } else {
-        (hostport, 22)
+        // More than one colon is an IPv6 address.
+        let split = hostport.rsplit_once(':').filter(|(h, _)| !h.contains(':'));
+        match split.and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
     };
     if host.is_empty() {
         return None;
     }
-    Some(SshTunnelConfig {
-        enabled: true,
+    Some(Jump::Via {
         host: host.to_string(),
         port,
-        username: user.to_string(),
-        auth: AuthMethod::Agent,
+        user: user.map(str::to_string),
+        more_hops,
     })
 }
 
-/// Import SSH hosts from an OpenSSH `~/.ssh/config` file.
-pub fn import_ssh_config(content: &str, vault: &Vault) -> StorageResult<Vec<SiteEntry>> {
-    #[derive(Default, Clone)]
-    struct HostOpts {
-        hostname: Option<String>,
-        user: Option<String>,
-        port: Option<u16>,
-        identity: Option<PathBuf>,
-        proxy_jump: Option<SshTunnelConfig>,
-    }
+/// Settings of a `Host` block of an OpenSSH configuration.
+#[derive(Default)]
+struct HostOpts {
+    hostname: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity: Option<PathBuf>,
+    proxy_jump: Option<Jump>,
+}
 
+/// The tunnel for the site `alias`, and whether the way to its jump host takes yet another one. As
+/// with `ssh`, the settings of the jump host come from its own block, unless `jump` has them.
+fn jump_tunnel(
+    jump: &Jump,
+    alias: &str,
+    entries: &[(String, HostOpts)],
+    defaults: &HostOpts,
+) -> Option<(SshTunnelConfig, bool)> {
+    let Jump::Via {
+        host,
+        port,
+        user,
+        more_hops,
+    } = jump
+    else {
+        return None;
+    };
+    // The jump host of `Host *` is not reached through itself.
+    if host == alias {
+        return None;
+    }
+    let own = entries.iter().find(|(name, _)| name == host).map_or(defaults, |(_, opts)| opts);
+    let next = own.proxy_jump.as_ref().or(defaults.proxy_jump.as_ref());
+    let more_hops = *more_hops || matches!(next, Some(Jump::Via { host: next, .. }) if next != host);
+    let tunnel = SshTunnelConfig {
+        enabled: true,
+        host: own.hostname.as_ref().or(defaults.hostname.as_ref()).unwrap_or(host).clone(),
+        port: port.or(own.port).or(defaults.port).unwrap_or(22),
+        username: user
+            .as_ref()
+            .or(own.user.as_ref())
+            .or(defaults.user.as_ref())
+            .cloned()
+            .unwrap_or_default(),
+        auth: match own.identity.as_ref().or(defaults.identity.as_ref()) {
+            Some(path) => AuthMethod::PrivateKey {
+                path: path.clone(),
+                passphrase: None,
+            },
+            None => AuthMethod::Agent,
+        },
+    };
+    Some((tunnel, more_hops))
+}
+
+/// Import SSH hosts from an OpenSSH `~/.ssh/config` file.
+///
+/// Of several jump hosts, only the first one is used. The note of the site tells about it.
+pub fn import_ssh_config(content: &str, vault: &Vault) -> StorageResult<Vec<SiteEntry>> {
     let mut entries: Vec<(String, HostOpts)> = Vec::new();
     let mut defaults = HostOpts::default();
     let mut active_indices: Vec<usize> = Vec::new();
@@ -725,14 +946,14 @@ pub fn import_ssh_config(content: &str, vault: &Vault) -> StorageResult<Vec<Site
                 }
             }
             "proxyjump" => {
-                if let Some(tunnel) = parse_proxy_jump(&raw_val) {
+                if let Some(jump) = parse_proxy_jump(&raw_val) {
                     for &idx in &active_indices {
                         if entries[idx].1.proxy_jump.is_none() {
-                            entries[idx].1.proxy_jump = Some(tunnel.clone());
+                            entries[idx].1.proxy_jump = Some(jump.clone());
                         }
                     }
                     if active_defaults && defaults.proxy_jump.is_none() {
-                        defaults.proxy_jump = Some(tunnel);
+                        defaults.proxy_jump = Some(jump);
                     }
                 }
             }
@@ -741,15 +962,26 @@ pub fn import_ssh_config(content: &str, vault: &Vault) -> StorageResult<Vec<Site
     }
 
     let mut result = Vec::with_capacity(entries.len());
-    for (alias, opts) in entries {
-        let host = opts
-            .hostname
-            .or_else(|| defaults.hostname.clone())
-            .unwrap_or_else(|| alias.clone());
-        let user = opts.user.or_else(|| defaults.user.clone()).unwrap_or_default();
+    for (alias, opts) in &entries {
+        let host = opts.hostname.as_ref().or(defaults.hostname.as_ref()).unwrap_or(alias).clone();
+        let user = opts.user.as_ref().or(defaults.user.as_ref()).cloned().unwrap_or_default();
         let port = opts.port.or(defaults.port).unwrap_or(22);
-        let identity = opts.identity.or_else(|| defaults.identity.clone());
-        let ssh_tunnel = opts.proxy_jump.or_else(|| defaults.proxy_jump.clone());
+        let identity = opts.identity.clone().or_else(|| defaults.identity.clone());
+        let login_guessed = identity.is_none();
+        let jump = opts.proxy_jump.as_ref().or(defaults.proxy_jump.as_ref());
+        let tunnel = jump.and_then(|jump| jump_tunnel(jump, alias, &entries, &defaults));
+        let mut note = String::new();
+        if let Some((tunnel, true)) = &tunnel {
+            add_import_warning(
+                &mut note,
+                "OpenSSH",
+                &format!(
+                    "several jump hosts lead to this site, but only one jump host is supported. \
+                     It now connects through {} only.",
+                    tunnel.host
+                ),
+            );
+        }
         let auth = match identity {
             Some(path) => AuthMethod::PrivateKey {
                 path,
@@ -758,16 +990,19 @@ pub fn import_ssh_config(content: &str, vault: &Vault) -> StorageResult<Vec<Site
             None => AuthMethod::Agent,
         };
         let cfg = SessionConfig {
-            name: alias,
+            name: alias.clone(),
             protocol: Protocol::Sftp,
             host,
             port,
             username: user,
             auth,
-            ssh_tunnel,
+            ssh_tunnel: tunnel.map(|(tunnel, _)| tunnel),
+            note,
             ..Default::default()
         };
-        result.push(SiteEntry::from_config(&cfg, "OpenSSH", vault)?);
+        let mut entry = SiteEntry::from_config(&cfg, "OpenSSH", vault)?;
+        entry.login_guessed = login_guessed;
+        result.push(entry);
     }
     Ok(result)
 }
@@ -1062,10 +1297,11 @@ pub fn import_filezilla_xml(xml: &str, vault: &Vault) -> StorageResult<Vec<SiteE
                     if let Some(srv) = current_server.take() {
                         if !srv.host.trim().is_empty() {
                             let protocol = match srv.protocol_code.unwrap_or(0) {
-                                0 => Protocol::Ftp,
+                                // 6 is "Only use plain FTP".
+                                0 | 6 => Protocol::Ftp,
                                 1 => Protocol::Sftp,
                                 3 => Protocol::FtpsImplicit,
-                                4 | 6 => Protocol::FtpsExplicit,
+                                4 => Protocol::FtpsExplicit,
                                 5 => Protocol::WebDavs,
                                 8 => Protocol::S3,
                                 _ => Protocol::Ftp,
@@ -1082,9 +1318,19 @@ pub fn import_filezilla_xml(xml: &str, vault: &Vault) -> StorageResult<Vec<SiteE
                                 (None, _) => None,
                             };
 
+                            let password_lost = srv.logontype != Some(0)
+                                && srv.pass.as_ref().is_some_and(|raw| !raw.trim().is_empty())
+                                && decoded_pass.is_none();
+
+                            let keyfile = srv.keyfile.filter(|_| protocol == Protocol::Sftp);
+                            let login_guessed = srv.logontype != Some(0)
+                                && keyfile.is_none()
+                                && decoded_pass.is_none();
+                            let mut extra_password = None;
                             let auth = if srv.logontype == Some(0) {
                                 AuthMethod::Anonymous
-                            } else if let Some(key) = srv.keyfile {
+                            } else if let Some(key) = keyfile {
+                                extra_password = decoded_pass;
                                 AuthMethod::PrivateKey {
                                     path: PathBuf::from(key),
                                     passphrase: None,
@@ -1123,6 +1369,7 @@ pub fn import_filezilla_xml(xml: &str, vault: &Vault) -> StorageResult<Vec<SiteE
                                 port,
                                 username: srv.user,
                                 auth,
+                                extra_password,
                                 initial_local_dir: srv.local_dir.map(PathBuf::from),
                                 initial_remote_dir: srv.remote_dir,
                                 ftp_passive,
@@ -1130,7 +1377,10 @@ pub fn import_filezilla_xml(xml: &str, vault: &Vault) -> StorageResult<Vec<SiteE
                                 sync_browsing_on_connect: srv.sync_browsing,
                                 ..Default::default()
                             };
-                            imported.push(SiteEntry::from_config(&cfg, &folder, vault)?);
+                            let mut entry = SiteEntry::from_config(&cfg, &folder, vault)?;
+                            entry.password_lost = password_lost;
+                            entry.login_guessed = login_guessed;
+                            imported.push(entry);
                         }
                     }
                 } else if tag_lower == "folder" {
@@ -1326,12 +1576,7 @@ fn build_putty_site_entry(
         .get("AgentFwd")
         .and_then(|v| v.parse::<u32>().ok())
         .is_some_and(|v| v != 0);
-    let keepalive_secs = map
-        .get("PingIntervalSecs")
-        .or_else(|| map.get("PingInterval"))
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(30);
+    let keepalive_secs = ping_interval_secs(map);
 
     let cfg = SessionConfig {
         name,
@@ -1348,7 +1593,9 @@ fn build_putty_site_entry(
         ..Default::default()
     };
 
-    Ok(Some(SiteEntry::from_config(&cfg, "PuTTY", vault)?))
+    let mut entry = SiteEntry::from_config(&cfg, "PuTTY", vault)?;
+    entry.login_guessed = entry.use_agent;
+    Ok(Some(entry))
 }
 
 fn extract_putty_session_key(header: &str) -> Option<&str> {
@@ -1517,6 +1764,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn foreign_text_with_any_letters_is_read() {
+        // There is no secret in the texts.
+        let vault = Vault::new_locked();
+        let ini = "[Dữ liệu]\nHostName=no\n[Sessionsừ]\nHostName=no\n[é]\n[]\n\
+                   [sessions\\Máy chủ/Trạm %aớ]\nHostName=h%ế\nUserName=100%\n\
+                   [Sessions\\b%C3%A9]\nHostName=b\nUserName=%4\n";
+        let sites = import_winscp_ini(ini, &vault).unwrap();
+        let found: Vec<_> = sites
+            .iter()
+            .map(|site| [&site.folder, &site.name, &site.host, &site.username].map(String::as_str))
+            .collect();
+        assert_eq!(found, [["Máy chủ", "Trạm %aớ", "h%ế", "100%"], ["", "bé", "b", "%4"]]);
+        assert!(!winscp_ini_is_protected(ini));
+        assert_eq!(unmunge_winscp_str("%"), "%");
+        assert_eq!(unmunge_winscp_str("%zz%41"), "%zzA");
+
+        // The same with the other formats: every line cut off at every character.
+        let reg = "[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Trạm%20ớ]\n\
+                   \"HostName\"=\"hộp\"\n\"UserName\"=\"ế\\\\\"\n\"PortNumber\"=dword:0000ớ\n";
+        let query = "HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\ớ\n    \
+                     HostName    REG_SZ    hộp\n    PortNumber    REG_DWORD    0xớ\n";
+        let ssh = "Host ớ\n HostName \"hộp\"\n User=ế # ớ\n ProxyJump ớ@[ế]:22\n IdentityFile ~/ế\n";
+        let xml = "<FileZilla3><Servers><Folder>ớ&#x1EDB;&ớ;<Server ớ=\"ế\"><Host>hộp</Host>\
+                   <RemoteDir>1 0 3 ớ 2 ế</RemoteDir><Pass encoding=\"base64\">ớ</Pass>\
+                   <!-- ớ --><![CDATA[ế]]><Name>ớ</Name></Server></Folder></Servers></FileZilla3>";
+        for text in [ini, reg, query, ssh, xml] {
+            for (at, ch) in text.char_indices() {
+                let joined = [&text[..at], &text[at + ch.len_utf8()..]].concat();
+                for text in [&text[..at], &joined] {
+                    let _ = import_winscp_ini(text, &vault);
+                    let _ = import_putty_reg(text, &vault);
+                    let _ = parse_putty_reg_query_output(text, &vault);
+                    let _ = import_ssh_config(text, &vault);
+                    let _ = import_filezilla_xml(text, &vault);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn winscp_ini_import_and_password_decode() {
         let vault = Vault::new_machine_default();
         let enc = encode_winscp_simple_password("Pass@2026", "admin", "192.168.1.10");
@@ -1679,6 +1966,194 @@ ProxyPasswordEnc={proxy_enc}
             }
             other => panic!("expected Socks5 proxy, got {other:?}"),
         }
+    }
+
+    /// Values of `WinSCP.ini` as in the tests of `winscp_crypto`, all but the last one under the
+    /// Master Password `master`.
+    const UNDER_MASTER: &str = "A35D0102030405060708090A0B0C0D0E0F10042AED4844DFF29303E36BF5835753B6\
+                                0F19B7C7D2B899E2BC3216";
+    const TUNNEL_UNDER_MASTER: &str = "A35DAE37D7031BFE91F3F544E197FBA8D14485BACDED99B73341F3C44718485\
+                                       5A65B9FA8DEB9D4025EEE2ED61C";
+    const PROXY_UNDER_MASTER: &str = "A35D2AB204D76CDCEC4609D290441FED2EEC960D7D500D4D91F543CEC74D51C\
+                                      3637AA7BE7F4D620C671400C26E";
+    const UNDER_OTHER: &str = "A35D132F322BDC46F8E326C11756A713610376A737FCB0096B2CD98E53E55169E68CF\
+                               EC8FE5834B2A0D0BDA3B0";
+    const VERIFIER: &str = "0102030405060708090A0B0C0D0E0F10202122232425262728292A2B2C2D2E2FD422CAED\
+                            D04820897CDE";
+
+    fn protected_ini() -> String {
+        format!(
+            "[Configuration\\Security]\nUseMasterPassword=1\nMasterPasswordVerifier={VERIFIER}\n\
+             [Sessions\\web]\nHostName=h\nUserName=joe\nPassword={UNDER_MASTER}\n\
+             [Sessions\\key]\nHostName=h\nPassword={UNDER_MASTER}\nPublicKeyFile=k.ppk\n\
+             [Sessions\\tunnel]\nHostName=h\nTunnel=1\nTunnelHostName=t\n\
+             TunnelPassword={TUNNEL_UNDER_MASTER}\n\
+             [Sessions\\proxy]\nHostName=h\nProxyMethod=3\nProxyHost=p\n\
+             ProxyPasswordEnc={PROXY_UNDER_MASTER}\n\
+             [Sessions\\other]\nHostName=h\nPassword={UNDER_OTHER}\n"
+        )
+    }
+
+    fn marked(sites: &[SiteEntry]) -> Vec<&str> {
+        sites.iter().filter(|s| s.password_lost).map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn winscp_master_password_opens_the_passwords() {
+        let vault = Vault::from_master_password("test");
+        let ini = protected_ini();
+        assert!(winscp_ini_is_protected(&ini));
+        let sites = import_winscp_ini_with(&ini, &vault, Some("master")).unwrap();
+        assert_eq!(marked(&sites), ["other"]);
+        let configs: Vec<_> =
+            sites.iter().map(|site| site.to_session_config(&vault).unwrap()).collect();
+        assert!(matches!(&configs[0].auth, AuthMethod::Password(pw) if pw == "s3cret"));
+        assert!(matches!(&configs[1].auth, AuthMethod::PrivateKey { .. }));
+        assert_eq!(configs[1].extra_password.as_deref(), Some("s3cret"));
+        assert!(matches!(
+            configs[2].ssh_tunnel.as_ref().map(|tunnel| &tunnel.auth),
+            Some(AuthMethod::Password(pw)) if pw == "tunnel-pw"
+        ));
+        assert!(matches!(
+            &configs[3].proxy,
+            ProxyConfig::HttpConnect { password: Some(pw), .. } if pw == "proxy-pw"
+        ));
+        assert!(matches!(&configs[4].auth, AuthMethod::Password(pw) if pw.is_empty()));
+
+        // Without the configuration, the passwords themselves tell whether it is the right one.
+        let (_, sites_only) = ini.split_once("[Sessions").unwrap();
+        let sites_only = format!("[Sessions{sites_only}");
+        for ini in [&ini, &sites_only] {
+            for wrong in ["", "Master", "s3cret"] {
+                assert!(matches!(
+                    import_winscp_ini_with(ini, &vault, Some(wrong)),
+                    Err(StorageError::WrongImportPassword)
+                ));
+            }
+            assert!(matches!(
+                import_winscp_ini_with(ini, &Vault::new_locked(), Some("master")),
+                Err(StorageError::VaultLocked)
+            ));
+        }
+        // A site that was copied from another computer
+        let sites = import_winscp_ini_with(&ini, &vault, Some("other")).unwrap();
+        assert_eq!(marked(&sites), ["web", "key", "tunnel", "proxy"]);
+    }
+
+    #[test]
+    fn without_the_winscp_master_password_the_sites_are_marked() {
+        // No password can be read, so the vault is not needed.
+        let sites = import_winscp_ini(&protected_ini(), &Vault::new_locked()).unwrap();
+        assert_eq!(marked(&sites), ["web", "key", "tunnel", "proxy", "other"]);
+        assert!(sites.iter().all(|site| !site.has_secrets()));
+    }
+
+    #[test]
+    fn winscp_master_password_is_not_asked_for_in_vain() {
+        let security =
+            format!("[Configuration\\Security]\nUseMasterPassword=1\nMasterPasswordVerifier={VERIFIER}\n");
+        for sites in [
+            String::new(),
+            "[Sessions\\web]\nHostName=h\n".into(),
+            format!("[Sessions\\web]\nHostName=h\nPassword={}\n", &UNDER_MASTER[..20]),
+            format!("[Sessions\\web]\nHostName=h\nPassword={UNDER_MASTER}\nPasswordPlain=pw\n"),
+            format!("[Sessions\\web]\nPassword={UNDER_MASTER}\n"),
+            format!("[Sessions\\Default%20Settings]\nHostName=h\nPassword={UNDER_MASTER}\n"),
+            // Left over, the tunnel and the proxy are off.
+            format!(
+                "[Sessions\\web]\nHostName=h\nTunnelPassword={UNDER_MASTER}\n\
+                 ProxyPasswordEnc={UNDER_MASTER}\n"
+            ),
+            format!(
+                "[Sessions\\web]\nHostName=h\nTunnel=1\nTunnelHostName=t\n\
+                 TunnelPublicKeyFile=t.ppk\nTunnelPassword={UNDER_MASTER}\n"
+            ),
+        ] {
+            let ini = format!("{security}{sites}");
+            assert!(!winscp_ini_is_protected(&ini), "{ini}");
+        }
+        // Then it does not matter what was typed.
+        let ini = format!("{security}[Sessions\\web]\nHostName=h\n");
+        let sites = import_winscp_ini_with(&ini, &Vault::new_locked(), Some("typo")).unwrap();
+        assert_eq!((sites.len(), sites[0].password_lost), (1, false));
+    }
+
+    #[test]
+    fn winscp_ini_s3_without_ftps_is_plain_http() {
+        let ini = r"
+[Sessions\Minio]
+HostName=minio.local
+FSProtocol=7
+PortNumber=9000
+S3UrlStyle=1
+
+[Sessions\Default port]
+HostName=host
+FSProtocol=7
+
+[Sessions\Written]
+HostName=host
+FSProtocol=7
+Ftps=0
+
+[Sessions\Amazon]
+HostName=s3.amazonaws.com
+FSProtocol=7
+Ftps=1
+
+[Sessions\Dav]
+HostName=host
+FSProtocol=6
+
+[Sessions\DavTls]
+HostName=host
+FSProtocol=6
+Ftps=3
+";
+        let sites = import_winscp_ini(ini, &Vault::new_locked()).unwrap();
+        let found: Vec<_> = sites
+            .iter()
+            .map(|site| (site.protocol, site.s3_endpoint.as_deref(), site.port))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (Protocol::S3, Some("http://minio.local:9000"), 9000),
+                (Protocol::S3, Some("http://host"), 80),
+                (Protocol::S3, Some("http://host"), 80),
+                (Protocol::S3, None, 443),
+                (Protocol::WebDav, None, 80),
+                (Protocol::WebDavs, None, 443),
+            ]
+        );
+        assert!(sites[0].s3_path_style);
+    }
+
+    #[test]
+    fn winscp_ini_with_s3_keys_does_not_use_the_environment() {
+        let vault = Vault::from_master_password("test");
+        let section = |name: &str, login: &str| {
+            format!(
+                "[Sessions\\{name}]\nHostName=s3.amazonaws.com\nFSProtocol=7\nFtps=1\n\
+                 S3CredentialsEnv=1\nS3Profile=work\n{login}"
+            )
+        };
+        let ini = [
+            section("Keys", "UserName=AKIA1\nPasswordPlain=secret\n"),
+            section("Half", "UserName=AKIA1\n"),
+            section("Locked", &format!("UserName=AKIA1\nPassword={UNDER_MASTER}\n")),
+        ]
+        .concat();
+        let sites = import_winscp_ini(&ini, &vault).unwrap();
+        assert_eq!(sites[0].aws_profile, None);
+        assert!(matches!(
+            sites[0].to_session_config(&vault).unwrap().auth,
+            AuthMethod::AwsCredentials { access_key, secret_key, .. }
+                if access_key == "AKIA1" && secret_key == "secret"
+        ));
+        assert_eq!(sites[1].aws_profile.as_deref(), Some("work"));
+        assert_eq!(sites[2].aws_profile.as_deref(), Some("work"));
+        assert_eq!(marked(&sites), ["Locked"]);
     }
 
     #[test]
@@ -1891,6 +2366,88 @@ Host *
     }
 
     #[test]
+    fn ssh_config_proxy_jump_uses_the_host_block() {
+        let import = |config: &str| import_ssh_config(config, &Vault::new_locked()).unwrap();
+        // Host, port, user and key of the tunnel of every site
+        let tunnels = |config: &str| -> Vec<(String, Option<(String, u16, String, String)>)> {
+            import(config)
+                .into_iter()
+                .map(|site| {
+                    let tunnel = site.ssh_tunnel.map(|tunnel| {
+                        let key = match tunnel.auth {
+                            AuthMethod::PrivateKey { path, .. } => path.display().to_string(),
+                            AuthMethod::Agent => String::new(),
+                            other => panic!("unexpected auth {other:?}"),
+                        };
+                        (tunnel.host, tunnel.port, tunnel.username, key)
+                    });
+                    (site.name, tunnel)
+                })
+                .collect()
+        };
+        let via = |site: &str, host: &str, port: u16, user: &str, key: &str| {
+            (site.to_string(), Some((host.into(), port, user.into(), key.into())))
+        };
+        let direct = |site: &str| (site.to_string(), None);
+
+        let bastion = "Host bastion\n HostName b.example.com\n User joe\n Port 2222\n IdentityFile b.key\n";
+        let config = format!(
+            "Host web\n ProxyJump bastion\n\
+             Host db\n ProxyJump ann@bastion:2200\n\
+             Host uri\n ProxyJump ssh://ann@bastion:2200/\n{bastion}"
+        );
+        assert_eq!(
+            tunnels(&config),
+            [
+                via("web", "b.example.com", 2222, "joe", "b.key"),
+                via("db", "b.example.com", 2200, "ann", "b.key"),
+                via("uri", "b.example.com", 2200, "ann", "b.key"),
+                direct("bastion"),
+            ]
+        );
+        assert!(import(&config).iter().all(|site| site.note.is_empty()));
+
+        // A jump host without a block, and one that everything goes through
+        let config = format!(
+            "Host web\nHost site\n ProxyJump none\nHost six\n ProxyJump [::1]:2022\n{bastion}\
+             Host *\n User all\n IdentityFile all.key\n ProxyJump bastion\n"
+        );
+        assert_eq!(
+            tunnels(&config),
+            [
+                via("web", "b.example.com", 2222, "joe", "b.key"),
+                direct("site"),
+                via("six", "::1", 2022, "all", "all.key"),
+                direct("bastion"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_config_with_several_jump_hosts_gets_a_warning() {
+        let config = "Host web\n ProxyJump a,b\nHost a\n HostName a.local\n\
+                      Host chain\n ProxyJump c\nHost c\n ProxyJump a\n";
+        let sites = import_ssh_config(config, &Vault::new_locked()).unwrap();
+        let found: Vec<_> = sites
+            .iter()
+            .map(|site| {
+                let host = site.ssh_tunnel.as_ref().map(|tunnel| tunnel.host.as_str());
+                (site.name.as_str(), host, site.note.contains("[OpenSSH import] WARNING"))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("web", Some("a.local"), true),
+                ("a", None, false),
+                ("chain", Some("c"), true),
+                ("c", Some("a.local"), false),
+            ]
+        );
+        assert!(sites[0].note.contains("through a.local only"), "{}", sites[0].note);
+    }
+
+    #[test]
     fn filezilla_xml_import_folders_protocols_and_passwords() {
         let vault = Vault::from_master_password("fz-test-key");
         let b64_pass = B64.encode("FzSecret@2026");
@@ -2069,5 +2626,155 @@ Host *
             }
             other => panic!("expected PrivateKey, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn key_left_over_from_another_protocol_is_not_used() {
+        let vault = Vault::from_master_password("test");
+        let password = encode_winscp_simple_password("secret", "joe", "h");
+        let ini = format!(
+            "[Sessions\\ftp]\nHostName=h\nUserName=joe\nFSProtocol=5\nPassword={password}\n\
+             PublicKeyFile=k.ppk\n"
+        );
+        let xml = "<FileZilla3><Servers><Server><Host>h</Host><Protocol>0</Protocol><User>joe</User>\
+                   <Pass>secret</Pass><Keyfile>k.ppk</Keyfile></Server></Servers></FileZilla3>";
+        for sites in [import_winscp_ini(&ini, &vault), import_filezilla_xml(xml, &vault)] {
+            let config = sites.unwrap()[0].to_session_config(&vault).unwrap();
+            assert_eq!(config.protocol, Protocol::Ftp);
+            assert!(matches!(config.auth, AuthMethod::Password(pw) if pw == "secret"));
+            assert_eq!(config.extra_password, None);
+        }
+    }
+
+    #[test]
+    fn passwords_that_cannot_be_imported_are_marked() {
+        let vault = Vault::from_master_password("test");
+        let readable = encode_winscp_simple_password("secret", "joe", "h");
+        // Flag 0xFF, version 1: under the Master Password of WinSCP
+        let locked = hex::encode_upper([0xFFu8, 0x01, 0x01, 0x00, b'x'].map(|b| (!b) ^ 0xA3));
+        let ini = format!(
+            "[Sessions\\ok]\nHostName=h\nUserName=joe\nPassword={readable}\n\
+             [Sessions\\none]\nHostName=h\nUserName=joe\n\
+             [Sessions\\locked]\nHostName=h\nUserName=joe\nPassword={locked}\n\
+             [Sessions\\key]\nHostName=h\nUserName=joe\nPassword={readable}\nPublicKeyFile=k.ppk\n\
+             [Sessions\\proxy]\nHostName=h\nProxyMethod=3\nProxyHost=p\nProxyPasswordEnc={locked}\n\
+             [Sessions\\tunnel]\nHostName=h\nTunnel=1\nTunnelHostName=t\nTunnelPassword={locked}\n"
+        );
+        let sites = import_winscp_ini(&ini, &vault).unwrap();
+        assert_eq!(sites.len(), 6);
+        assert_eq!(marked(&sites), ["locked", "proxy", "tunnel"]);
+        let key = sites[3].to_session_config(&vault).unwrap();
+        assert!(matches!(key.auth, AuthMethod::PrivateKey { .. }));
+        assert_eq!(key.extra_password.as_deref(), Some("secret"));
+
+        // These have no place in a tunnel with a key.
+        let secret = encode_winscp_simple_password("secret", "", "t");
+        for given in [
+            format!("TunnelPassword={secret}"),
+            format!("TunnelPassphrase={secret}"),
+            "TunnelPassphrasePlain=secret".to_string(),
+        ] {
+            let ini = format!(
+                "[Sessions\\tunnel]\nHostName=h\nTunnel=1\nTunnelHostName=t\n\
+                 TunnelPublicKeyFile=t.ppk\n{given}\n"
+            );
+            let sites = import_winscp_ini(&ini, &Vault::new_locked()).unwrap();
+            assert_eq!(marked(&sites), ["tunnel"], "{given}");
+        }
+
+        let server = |name: &str, more: &str| {
+            format!("<Server><Host>h</Host><User>joe</User>{more}<Name>{name}</Name></Server>")
+        };
+        let readable = "<Pass encoding=\"base64\">c2VjcmV0</Pass>";
+        let encrypted = "<Pass encoding=\"crypt\" pubkey=\"x\">c2VjcmV0</Pass>";
+        let with_key = "<Protocol>1</Protocol><Logontype>5</Logontype><Keyfile>k.ppk</Keyfile>";
+        let xml = format!(
+            "<FileZilla3><Servers>{}{}{}{}{}</Servers></FileZilla3>",
+            server("ok", readable),
+            server("crypt", encrypted),
+            server("none", ""),
+            server("key", &format!("{with_key}{readable}")),
+            server("key and crypt", &format!("{with_key}{encrypted}")),
+        );
+        let sites = import_filezilla_xml(&xml, &vault).unwrap();
+        assert_eq!(marked(&sites), ["crypt", "key and crypt"]);
+        let key = sites[3].to_session_config(&vault).unwrap();
+        assert!(matches!(key.auth, AuthMethod::PrivateKey { .. }));
+        assert_eq!(key.extra_password.as_deref(), Some("secret"));
+        assert!(matches!(
+            sites[4].to_session_config(&vault).unwrap().auth,
+            AuthMethod::PrivateKey { .. }
+        ));
+
+        // A locked vault is an error of its own as soon as there is a secret to store.
+        assert!(matches!(
+            import_winscp_ini(&ini, &Vault::new_locked()),
+            Err(crate::error::StorageError::VaultLocked)
+        ));
+        let without = "[Sessions\\none]\nHostName=h\nUserName=joe\n";
+        assert_eq!(import_winscp_ini(without, &Vault::new_locked()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn keepalive_of_winscp_sites_is_in_minutes_and_seconds() {
+        let vault = Vault::new_locked();
+        let cases = [
+            ("", 30),
+            // One minute, as WinSCP writes it
+            ("PingType=1\nPingInterval=1\nPingIntervalSecs=0", 60),
+            ("PingInterval=2\nPingIntervalSecs=15", 135),
+            // The seconds of the default, half a minute, are not written.
+            ("PingType=1\nPingInterval=1", 90),
+            ("PingIntervalSecs=15", 15),
+            ("PingInterval=1\nPingIntervalSec=5", 65),
+            ("PingInterval=1\nPingIntervalSecs=-1\nPingIntervalSec=5", 65),
+            ("PingInterval=0\nPingIntervalSecs=0", 30),
+            ("PingType=0\nPingInterval=1", 0),
+            ("PingType=2\nPingIntervalSecs=45", 45),
+            ("FtpPingInterval=45\nFtpPingType=0", 30),
+            // FTP sites have settings of their own.
+            ("FSProtocol=5\nPingType=0\nPingInterval=5", 30),
+            ("FSProtocol=5\nFtpPingInterval=120", 120),
+            ("FSProtocol=5\nFtps=3\nFtpPingType=1\nFtpPingInterval=45", 45),
+            ("FSProtocol=5\nFtps=1\nFtpPingType=0\nFtpPingInterval=45", 0),
+            ("FSProtocol=5\nFtpPingInterval=0", 30),
+        ];
+        for (settings, expected) in cases {
+            let ini = format!("[Sessions\\s]\nHostName=h\n{settings}\n");
+            let sites = import_winscp_ini(&ini, &vault).unwrap();
+            assert_eq!(sites[0].keepalive_secs, expected, "{settings}");
+        }
+    }
+
+    #[test]
+    fn keepalive_of_putty_sessions_is_in_minutes_and_seconds() {
+        let vault = Vault::new_locked();
+        for (minutes, secs, expected) in [(0, 0, 30), (1, 0, 60), (2, 15, 135), (0, 15, 15)] {
+            let reg = format!(
+                "[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\s]\n\
+                 \"HostName\"=\"h\"\n\"PingInterval\"=dword:{minutes:08x}\n\
+                 \"PingIntervalSecs\"=dword:{secs:08x}\n"
+            );
+            let sites = import_putty_reg(&reg, &vault).unwrap();
+            assert_eq!(sites[0].keepalive_secs, expected, "{minutes} min {secs} s");
+        }
+    }
+
+    #[test]
+    fn filezilla_plain_ftp_only_is_not_encrypted() {
+        let xml = "<FileZilla3><Servers><Server><Host>h</Host><Protocol>6</Protocol>\
+                   <Logontype>0</Logontype></Server></Servers></FileZilla3>";
+        let sites = import_filezilla_xml(xml, &Vault::new_locked()).unwrap();
+        assert_eq!((sites[0].protocol, sites[0].port), (Protocol::Ftp, 21));
+    }
+
+    #[test]
+    fn percent_sign_before_a_wide_letter_is_kept() {
+        let vault = Vault::new_locked();
+        // In a section name, in names of keys and in values, also one hex digit before the letter.
+        let ini = "[Sessions\\a%€b%4é]\n%€=1\nNa%4€me=2\nHostName=h\nNote=10%€ %4€ %é\n";
+        let sites = import_winscp_ini(ini, &vault).unwrap();
+        assert_eq!(sites[0].name, "a%€b%4é");
+        assert_eq!(sites[0].note, "10%€ %4€ %é");
     }
 }
