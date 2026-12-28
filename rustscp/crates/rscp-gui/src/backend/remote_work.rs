@@ -3,7 +3,7 @@
 //! ended, and what may be done only in part.
 
 use super::*;
-use crate::messages::RemoteWorkEnd;
+use crate::messages::{RemoteDeletion, RemoteWorkEnd};
 use crate::relocate::StoppedAt;
 use rscp_core::ModeChange;
 use std::sync::{MutexGuard, PoisonError};
@@ -149,24 +149,90 @@ impl Drop for Running<'_> {
     }
 }
 
-async fn remove(job: &SessionJob, path: &str, is_dir: bool) -> CoreResult<()> {
-    if is_dir {
-        job.run(job.fs.remove_dir(path, true)).await
-    } else {
-        job.finish(job.fs.remove_file(path)).await
+/// Deletes the item for good, or moves it to the `bin`. Returns where it is then.
+async fn remove(
+    job: &SessionJob,
+    path: &str,
+    is_dir: bool,
+    bin: Option<&RecycleBin>,
+) -> CoreResult<Option<String>> {
+    if let Some(bin) = bin {
+        // When that fails, the item stays: the user was told that it is kept.
+        return job.finish(bin.take(job.fs.as_ref(), path)).await.map(Some);
     }
+    if is_dir {
+        job.run(job.fs.remove_dir(path, true)).await?;
+    } else {
+        job.finish(job.fs.remove_file(path)).await?;
+    }
+    Ok(None)
 }
 
-/// Deletes files, and directories with all that is in them. An item that fails does not stop the
-/// others, unless the connection is lost.
+/// An item that is to be deleted.
+struct Doomed {
+    path: String,
+    is_dir: bool,
+    is_recycled: bool,
+}
+
+/// The items in the order in which they have to be deleted.
+#[derive(Default)]
+struct Order {
+    items: Vec<Doomed>,
+    /// Those that stay, as it is not known whether they are in the bin.
+    unknown: Vec<(String, CoreError)>,
+    /// Then nothing may be done, and all items are in `items`.
+    lost: Option<String>,
+}
+
+/// Asks which items are in the bin already, and so are deleted for good. They come first, so that
+/// nothing that has just been moved there can be deleted with them.
+async fn put_in_order(job: &SessionJob, items: Vec<(String, bool)>, bin: &RecycleBin) -> Order {
+    let mut order = Order::default();
+    let mut items = items.into_iter();
+    while let Some((path, is_dir)) = items.next() {
+        let exempt = job.run(bin.is_exempt(job.fs.as_ref(), &path)).await;
+        let stops = match &exempt {
+            Ok(_) => false,
+            Err(CoreError::Cancelled) => true,
+            Err(e @ CoreError::ConnectionLost(_)) => {
+                order.lost = Some(e.to_string());
+                true
+            }
+            Err(_) => false,
+        };
+        match exempt {
+            Err(e) if !stops => order.unknown.push((path, e)),
+            exempt => order.items.push(Doomed {
+                path,
+                is_dir,
+                is_recycled: !matches!(exempt, Ok(true)),
+            }),
+        }
+        if stops {
+            order.items.extend(items.by_ref().map(|(path, is_dir)| Doomed {
+                path,
+                is_dir,
+                is_recycled: true,
+            }));
+        }
+    }
+    order.items.sort_by_key(|item| item.is_recycled);
+    order
+}
+
+/// Deletes files, and directories with all that is in them, as the user was told. An item that fails
+/// does not stop the others, unless the connection is lost.
 pub(super) async fn delete(
     sessions: &SessionMap,
     target: Target,
     items: Vec<(String, bool)>,
+    deletion: RemoteDeletion,
     ev_tx: &mpsc::UnboundedSender<AppEvent>,
     ctx: &egui::Context,
 ) {
     const ACTION: &str = "rm";
+    const MOVE: &str = "mv";
     let Target { id, tab_id, server } = target;
     let paths = items.iter().map(|(path, _)| path.clone()).collect();
     let running = Running::new(sessions, id, ACTION, paths, ev_tx, ctx).await;
@@ -175,29 +241,73 @@ pub(super) async fn delete(
         return running.end(RemoteWorkEnd::Finished);
     };
     running.begin(&job);
+    let bin = match (deletion, &job.bins.deleted) {
+        (RemoteDeletion::ForGood, _) => None,
+        (RemoteDeletion::ToBin(dir), Some(bin)) if bin.dir() == dir.trim() => Some(bin.clone()),
+        (RemoteDeletion::ToBin(dir), _) => {
+            let message = format!(
+                "Nothing was deleted, because the session does not have the recycle bin '{dir}' \
+                 any more."
+            );
+            xml_log_all(ACTION, &running.paths, Some(&message));
+            send_log(ev_tx, ctx, LogLevel::Error, message);
+            return running.end(RemoteWorkEnd::Finished);
+        }
+    };
+    let failed = |action: &str, path: &str, target: Option<&str>, e: &CoreError| {
+        let msg = e.to_string();
+        xml_log_action(action, path, target, false, Some(&msg));
+        // The core does not name the file in every case.
+        let of = if msg.contains(path) { String::new() } else { format!("{path}: ") };
+        send_log(ev_tx, ctx, LogLevel::Error, format!("Delete remote failed: {of}{msg}"));
+    };
     let at_once = match job.fs.protocol() {
         // There is only one connection, and more directories would be left half deleted.
         Protocol::Ftp | Protocol::FtpsExplicit | Protocol::FtpsImplicit => 1,
         _ => AT_ONCE,
     };
-    let mut waiting = items.into_iter();
+    let order = match &bin {
+        Some(bin) => put_in_order(&job, items, bin).await,
+        None => Order {
+            items: items
+                .into_iter()
+                .map(|(path, is_dir)| Doomed {
+                    path,
+                    is_dir,
+                    is_recycled: false,
+                })
+                .collect(),
+            ..Default::default()
+        },
+    };
+    let mut done = 0;
+    for (path, e) in &order.unknown {
+        done += 1;
+        running.tell_progress(done);
+        failed(ACTION, path, None, e);
+    }
+    let mut waiting = order.items.into_iter().peekable();
     let mut begun = JoinSet::new();
-    let (mut done, mut partly, mut lost, mut is_changed) = (0, Vec::new(), None, false);
+    // How many of those that were begun are deleted for good.
+    let mut deleting = 0;
+    let (mut partly, mut lost, mut is_changed) = (Vec::new(), order.lost, false);
     loop {
         while begun.len() < at_once && lost.is_none() && !job.cancel.is_cancelled() {
-            let Some((path, is_dir)) = waiting.next() else {
+            // Nothing gets to the bin before what is deleted there is gone.
+            let Some(item) = waiting.next_if(|item| !item.is_recycled || deleting == 0) else {
                 break;
             };
-            let job = Arc::clone(&job);
+            deleting += usize::from(!item.is_recycled);
+            let (job, bin) = (Arc::clone(&job), bin.clone().filter(|_| item.is_recycled));
             begun.spawn(async move {
-                let result = remove(&job, &path, is_dir).await;
-                (path, result)
+                let result = remove(&job, &item.path, item.is_dir, bin.as_ref()).await;
+                (item, result)
             });
         }
         let Some(ended) = begun.join_next().await else {
             break;
         };
-        let (path, result) = match ended.map_err(|e| e.try_into_panic()) {
+        let (Doomed { path, is_recycled, .. }, result) = match ended.map_err(|e| e.try_into_panic()) {
             Ok(ended) => ended,
             Err(Ok(panic)) => std::panic::resume_unwind(panic),
             // The program ends.
@@ -205,24 +315,27 @@ pub(super) async fn delete(
         };
         done += 1;
         running.tell_progress(done);
+        deleting -= usize::from(!is_recycled);
         match result {
-            Ok(()) => {
+            Ok(None) => {
                 is_changed = true;
                 xml_log_action(ACTION, &path, None, true, None);
+            }
+            Ok(Some(new_path)) => {
+                is_changed = true;
+                xml_log_action(MOVE, &path, Some(&new_path), true, None);
+                send_log(ev_tx, ctx, LogLevel::Info, format!("Moved {path} to {new_path}"));
             }
             Err(CoreError::Cancelled) => partly.push(path),
             Err(e @ CoreError::ConnectionLost(_)) => {
                 lost.get_or_insert_with(|| e.to_string());
                 partly.push(path);
             }
-            Err(e) => {
-                let msg = e.to_string();
-                xml_log_action(ACTION, &path, None, false, Some(&msg));
-                send_log(ev_tx, ctx, LogLevel::Error, format!("Delete remote failed: {msg}"));
-            }
+            Err(e) if is_recycled => failed(MOVE, &path, bin.as_ref().map(RecycleBin::dir), &e),
+            Err(e) => failed(ACTION, &path, None, &e),
         }
     }
-    let not_begun: Vec<String> = waiting.map(|(path, _)| path).collect();
+    let not_begun: Vec<String> = waiting.map(|item| item.path).collect();
     // Only a part of a directory may be gone.
     is_changed |= !partly.is_empty() && lost.is_none();
     if partly.is_empty() && not_begun.is_empty() {
@@ -273,7 +386,8 @@ pub(super) async fn relocate(
     };
     running.begin(&job);
     let fs = job.fs.as_ref();
-    let work = relocate_and_report(fs, &job.cancel, op, tab_id, &items, true, ev_tx, ctx);
+    let bin = job.bins.overwritten.as_ref();
+    let work = relocate_and_report(fs, &job.cancel, op, tab_id, &items, true, bin, ev_tx, ctx);
     let relocated = Box::pin(work).await;
     match relocated.stopped {
         None => running.end(RemoteWorkEnd::Finished),

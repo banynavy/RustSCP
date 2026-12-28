@@ -12,6 +12,7 @@ path = "src/main.rs"
 rscp-core.workspace = true
 rscp-storage.workspace = true
 rscp-script.workspace = true
+rscp-win-shell.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true

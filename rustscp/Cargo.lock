@@ -4617,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-cli"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4626,6 +4626,7 @@ dependencies = [
  "rscp-core",
  "rscp-script",
  "rscp-storage",
+ "rscp-win-shell",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4634,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-core"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4659,7 +4660,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-gui"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4685,7 +4686,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-proto-ftp"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4701,7 +4702,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-proto-s3"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4724,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-proto-sftp"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4746,7 +4747,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-proto-webdav"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4766,7 +4767,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-script"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4787,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-storage"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
@@ -4815,7 +4816,7 @@ dependencies = [
 
 [[package]]
 name = "rscp-win-shell"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.24",

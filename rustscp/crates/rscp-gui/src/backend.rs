@@ -13,7 +13,8 @@ use rscp_core::{
     CoreError, CoreResult, EditorEvent, HostKeyDecision,
     HostKeyInfo, HostKeyVerifier,
     KeepUpToDateWatcher, LocalFileSystem, OverwriteChoice, OverwritePromptFn, OverwriteQuery,
-    Protocol, QueueItemSnapshot, QueueTaskKind, RemoteEntry, RemoteFileSystem, SyncOptions,
+    Protocol, QueueItemSnapshot, QueueTaskKind, RecycleBin, RemoteEntry, RemoteFileSystem,
+    SyncHooks, SyncOptions,
     TransferBatch, TransferDirection, TransferEngine, TransferHooks, TransferOptions,
     TransferProgress, TransferQueue, TransferStatus, WatchLog,
 };
@@ -36,11 +37,16 @@ use uuid::Uuid;
 
 mod clipboard;
 mod commands;
+mod recycle;
 mod remote_work;
+mod saved_queue;
 mod sync;
 
 use commands::CommandRuns;
+use recycle::SessionBins;
 use remote_work::{Change, RemoteWorks, Target};
+use saved_queue::QueueKeeper;
+pub(crate) use saved_queue::SavedQueues;
 use sync::SyncRuns;
 
 /// How long a session that is being closed waits for its transfers to stop.
@@ -92,7 +98,7 @@ fn expand_log_path(template: &str) -> PathBuf {
     PathBuf::from(expanded)
 }
 
-fn write_file_log_line(level: LogLevel, msg: &str) {
+pub(crate) fn write_file_log_line(level: LogLevel, msg: &str) {
     if let Ok(mut guard) = logging_state().lock() {
         if let Some(file) = guard.file_log.as_mut() {
             let level_tag = match level {
@@ -266,6 +272,9 @@ struct SessionRuntime {
     find_cancel: Arc<Mutex<Option<CancellationToken>>>,
     host_display: String,
     server: ServerIdentity,
+    bins: SessionBins,
+    /// `None` when the queues are never saved.
+    keeper: Option<Arc<QueueKeeper>>,
     /// Cancels all work outside of the queue.
     cancel: CancellationToken,
     jobs: TaskTracker,
@@ -275,6 +284,7 @@ struct SessionRuntime {
 struct SessionJob {
     fs: Arc<dyn RemoteFileSystem>,
     server: ServerIdentity,
+    bins: SessionBins,
     cancel: CancellationToken,
     /// The connection is not closed before the work has stopped, within limits.
     _running: TaskTrackerToken,
@@ -322,15 +332,24 @@ impl SessionRuntime {
             find_cancel: Arc::default(),
             host_display,
             server,
+            bins: SessionBins::default(),
+            keeper: None,
             cancel: CancellationToken::new(),
             jobs: TaskTracker::new(),
         }
+    }
+
+    /// Before anything is deleted or transferred.
+    fn use_bins(&mut self, bins: SessionBins) {
+        self.queue.set_recycle_overwritten(bins.overwritten.clone());
+        self.bins = bins;
     }
 
     fn start_job(&self) -> SessionJob {
         SessionJob {
             fs: Arc::clone(&self.fs),
             server: self.server.clone(),
+            bins: self.bins.clone(),
             cancel: self.cancel.child_token(),
             _running: self.jobs.token(),
         }
@@ -348,6 +367,10 @@ impl SessionRuntime {
             self.queue.close_and_wait(STOP_LIMIT),
             tokio::time::timeout(STOP_LIMIT, self.jobs.wait()),
         );
+        if let Some(keeper) = self.keeper {
+            let last = tokio::spawn(async move { keeper.close(&self.queue).await });
+            let _ = tokio::time::timeout(CLOSE_LIMIT, last).await;
+        }
         let _ = tokio::time::timeout(CLOSE_LIMIT, self.fs.close()).await;
     }
 }
@@ -361,6 +384,7 @@ struct Sessions {
     command_runs: CommandRuns,
     remote_works: RemoteWorks,
     clipboard: ClipboardFiles,
+    saved_queues: SavedQueues,
 }
 
 impl Deref for Sessions {
@@ -472,6 +496,7 @@ pub fn spawn_backend(
     rt: &tokio::runtime::Runtime,
     ctx: egui::Context,
     edited: EditedFiles,
+    saved_queues: SavedQueues,
 ) -> (
     mpsc::UnboundedSender<UiCommand>,
     mpsc::UnboundedReceiver<AppEvent>,
@@ -481,7 +506,11 @@ pub fn spawn_backend(
 
     let known_hosts = Arc::new(open_known_hosts(KnownHostsStore::default_path(), &ev_tx));
 
-    let sessions = SessionMap::default();
+    let sessions = Sessions {
+        saved_queues,
+        ..Default::default()
+    };
+    let sessions: SessionMap = Arc::new(Mutex::new(sessions));
     let fg_transfers: ForegroundHandleMap = Arc::new(Mutex::new(HashMap::new()));
 
     rt.spawn(async move {
@@ -788,6 +817,9 @@ impl QueueEvents {
             // The tab has another session by now.
             return;
         }
+        if let Some(keeper) = shown.and_then(|session| session.keeper.as_ref()) {
+            keeper.item_changed(item);
+        }
         if let Some(tally) = tally {
             let _ = self.ev_tx.send(AppEvent::QueueItemEnded {
                 tab_id: self.tab_id,
@@ -860,6 +892,19 @@ impl QueueEvents {
                 refresh_remote,
             });
         }
+    }
+}
+
+/// A transfer that the user has cancelled ends without an error. If it could not put everything back
+/// as it was, the user has to know that nevertheless.
+fn tell_what_was_left(
+    progress: &TransferProgress,
+    ev_tx: &mpsc::UnboundedSender<AppEvent>,
+    ctx: &egui::Context,
+) {
+    if let Some(note) = progress.error.as_ref().filter(|_| progress.status == TransferStatus::Cancelled) {
+        let message = format!("{} was cancelled. {note}", progress.source);
+        send_log(ev_tx, ctx, LogLevel::Error, message);
     }
 }
 
@@ -957,6 +1002,16 @@ impl TransferSource {
     }
 }
 
+fn is_dir_task(task: &QueueTaskKind) -> bool {
+    matches!(
+        task,
+        QueueTaskKind::UploadDir { .. }
+            | QueueTaskKind::DownloadDir { .. }
+            | QueueTaskKind::MoveLocalToRemote { is_dir: true, .. }
+            | QueueTaskKind::MoveRemoteToLocal { is_dir: true, .. }
+    )
+}
+
 /// Adds a transfer to the queue of the tab.
 async fn enqueue(
     sessions: &SessionMap,
@@ -966,13 +1021,7 @@ async fn enqueue(
     batch: &TransferBatch,
     ev_tx: &mpsc::UnboundedSender<AppEvent>,
 ) -> Result<(), NoSession> {
-    let is_dir = matches!(
-        task,
-        QueueTaskKind::UploadDir { .. }
-            | QueueTaskKind::DownloadDir { .. }
-            | QueueTaskKind::MoveLocalToRemote { is_dir: true, .. }
-            | QueueTaskKind::MoveRemoteToLocal { is_dir: true, .. }
-    );
+    let is_dir = is_dir_task(&task);
     let guard = sessions.lock().await;
     let session = find_session(&guard, tab_id, server.as_ref())?;
     {
@@ -1113,6 +1162,14 @@ async fn save_editor_document(
                 biased;
                 _ = job.cancel.cancelled() => return Err(EditorFailure::NotConnected),
                 asked = confirm_save_target(Some(job.fs.as_ref()), save, bytes.len(), ask) => asked?,
+            }
+            if let Some(bin) = &job.bins.overwritten {
+                Box::pin(bin.keep(job.fs.as_ref(), &save.path)).await.map_err(|e| {
+                    EditorFailure::Other(format!(
+                        "the old version could not be put into the recycle bin, so the file was not \
+                         written: {e}"
+                    ))
+                })?;
             }
             write_whole_file(job.fs.as_ref(), &save.path, &bytes).await?;
             Ok(Some(Arc::clone(&job.fs)))
@@ -1330,14 +1387,28 @@ async fn toggle_watcher(
         ev_tx.clone(),
         ctx.clone(),
     ));
+    let hooks = SyncHooks {
+        recycle_deleted: job.bins.deleted.clone(),
+        recycle_overwritten: job.bins.overwritten.clone(),
+        ..Default::default()
+    };
+    let bin = job.bins.any();
     // Opens the directory, which can take long when it is in the network.
     let start = tokio::task::spawn_blocking(move || {
         let WatchedDirs {
             local_root,
             remote_root,
-            options,
+            mut options,
         } = wanted;
-        KeepUpToDateWatcher::start(fs, local_root, remote_root, options, Some(log))
+        options.remote_bin = bin;
+        KeepUpToDateWatcher::start_with_hooks(
+            fs,
+            local_root,
+            remote_root,
+            options,
+            Some(log),
+            hooks,
+        )
     });
     let started = job.run(async {
         let started = start.await;
@@ -1564,6 +1635,28 @@ fn keep_file(last: Option<&TransferProgress>, next: TransferProgress) -> Transfe
     }
 }
 
+/// Work that the window only has to know about as long as it goes on. However it ends, also by a
+/// panic, the window gets to know it.
+struct OtherWork<'a> {
+    ev_tx: &'a mpsc::UnboundedSender<AppEvent>,
+    ctx: &'a egui::Context,
+}
+
+impl<'a> OtherWork<'a> {
+    fn begin(ev_tx: &'a mpsc::UnboundedSender<AppEvent>, ctx: &'a egui::Context) -> Self {
+        let _ = ev_tx.send(AppEvent::OtherWorkBegun);
+        ctx.request_repaint();
+        Self { ev_tx, ctx }
+    }
+}
+
+impl Drop for OtherWork<'_> {
+    fn drop(&mut self) {
+        let _ = self.ev_tx.send(AppEvent::OtherWorkEnded);
+        self.ctx.request_repaint();
+    }
+}
+
 /// Whether nothing is there any more, e.g. as it was deleted twice. When a drive was removed,
 /// everything on it seems to be missing, so the directory has to be there.
 async fn is_gone(path: &Path) -> bool {
@@ -1584,6 +1677,7 @@ async fn delete_local(
     ev_tx: &mpsc::UnboundedSender<AppEvent>,
     ctx: &egui::Context,
 ) {
+    let _work = OtherWork::begin(ev_tx, ctx);
     let refresh = || {
         let _ = ev_tx.send(AppEvent::TransferCompleted {
             tab_id,
@@ -1640,6 +1734,7 @@ async fn relocate_and_report(
     tab_id: Uuid,
     items: &[(String, String)],
     is_remote: bool,
+    bin: Option<&RecycleBin>,
     ev_tx: &mpsc::UnboundedSender<AppEvent>,
     ctx: &egui::Context,
 ) -> Relocated {
@@ -1675,7 +1770,12 @@ async fn relocate_and_report(
             }
         }
     };
-    relocate(fs, op, items, &prompt, cancel, &mut report).await
+    let relocated = relocate(fs, op, items, &prompt, bin, cancel, &mut report).await;
+    for (old, new) in &relocated.recycled {
+        xml_log_action("mv", old, Some(new), true, None);
+        send_log(ev_tx, ctx, LogLevel::Info, format!("Moved {old} to {new}"));
+    }
+    relocated
 }
 
 fn is_open(sessions: &Sessions, tab_id: Uuid, fs: &Arc<dyn RemoteFileSystem>) -> bool {
@@ -1778,7 +1878,11 @@ async fn handle_command(
     ctx: egui::Context,
 ) {
     match cmd {
-        UiCommand::Connect { tab_id, config } => {
+        UiCommand::Connect {
+            tab_id,
+            config,
+            site_id,
+        } => {
             let host_display = if config.protocol == Protocol::Local {
                 config.host.clone()
             } else {
@@ -1808,6 +1912,7 @@ async fn handle_command(
             };
             match connected {
                 Ok(fs) => {
+                    let bins = SessionBins::of(&config);
                     let first = async {
                         let pwd = fs.pwd().await.unwrap_or_else(|_| "/".to_string());
                         let security_info = fs.security_info().await;
@@ -1818,14 +1923,16 @@ async fn handle_command(
                         } else {
                             fs.list_dir("/").await.unwrap_or_default()
                         };
-                        (pwd, security_info, entries, root_entries)
+                        let recycle_bin = bins.describe(fs.as_ref()).await;
+                        (pwd, security_info, entries, root_entries, recycle_bin)
                     };
                     let first = tokio::select! {
                         biased;
                         _ = attempt.cancelled() => None,
                         first = first => Some(first),
                     };
-                    let Some((pwd, security_info, entries, root_entries)) = first else {
+                    let Some((pwd, security_info, entries, root_entries, recycle_bin)) = first
+                    else {
                         // Not even a server that does not answer keeps the connection open.
                         let _ = tokio::time::timeout(CLOSE_LIMIT, fs.close()).await;
                         return;
@@ -1865,6 +1972,7 @@ async fn handle_command(
                     let ed_tx =
                         forward_editor_events(&sessions, &fs, tab_id, &server, &ev_tx, &ctx);
                     let prepared = edited.prepare_session(tab_id, &server, &fs, &ed_tx);
+                    let (owner, origin) = (server.clone(), (title.clone(), site_id));
                     let replaced = {
                         let mut guard = sessions.lock().await;
                         if attempt.is_cancelled() {
@@ -1874,15 +1982,20 @@ async fn handle_command(
                         }
                         guard.connecting.remove(&tab_id);
                         if let Ok(prepared) = &prepared {
+                            // First, as what was changed meanwhile is uploaded at once.
+                            prepared.set_recycle_overwritten(bins.overwritten.clone());
                             let manager =
                                 edited.session_opened(tab_id, &server, fs.clone(), ed_tx, prepared);
+                            manager.set_recycle_overwritten(bins.overwritten.clone());
                             let (notice_tx, notice_ctx) = (ev_tx.clone(), ctx.clone());
                             manager.set_waiting_notice(Some(Arc::new(move |notice| {
                                 send_log(&notice_tx, &notice_ctx, LogLevel::Warn, notice);
                             })));
                         }
                         let (host, server) = (host_display.clone(), server.clone());
-                        let session = SessionRuntime::new(fs, queue, queued_dirs, host, server);
+                        let mut session = SessionRuntime::new(fs, queue, queued_dirs, host, server);
+                        session.use_bins(bins);
+                        session.keep_queue(&guard.saved_queues, tab_id, origin, &ev_tx, &ctx);
                         guard.insert(tab_id, session)
                     };
                     let editor = prepared.map(|_| edited.manager(tab_id, &server));
@@ -1902,6 +2015,7 @@ async fn handle_command(
                         host_display: host_display.clone(),
                         username: config.username.clone(),
                         security_info,
+                        recycle_bin,
                     });
                     let _ = ev_tx.send(AppEvent::RemoteTreeLoaded {
                         tab_id,
@@ -1930,6 +2044,13 @@ async fn handle_command(
                         // It was closed before connecting, so there should not be any.
                         replaced.close().await;
                     }
+                    let looking = saved_queue::find_for_session(
+                        sessions.clone(),
+                        (tab_id, owner),
+                        ev_tx.clone(),
+                        ctx.clone(),
+                    );
+                    tokio::spawn(looking);
                     match editor {
                         // What was changed while the session was closed.
                         Ok(editor) => {
@@ -2196,7 +2317,8 @@ async fn handle_command(
             )];
             let (op, cancel) = (RelocateOp::Rename, CancellationToken::new());
             let relocated =
-                relocate_and_report(&lfs, &cancel, op, tab_id, &items, false, &ev_tx, &ctx).await;
+                relocate_and_report(&lfs, &cancel, op, tab_id, &items, false, None, &ev_tx, &ctx)
+                    .await;
             if relocated.changed {
                 // Lists the directory shown now: the user may have moved on before answering.
                 let _ = ev_tx.send(AppEvent::TransferCompleted {
@@ -2267,9 +2389,14 @@ async fn handle_command(
             tab_id,
             server,
             items,
+            deletion,
         } => {
             let target = Target { id, tab_id, server };
-            Box::pin(remote_work::delete(&sessions, target, items, &ev_tx, &ctx)).await;
+            let work = remote_work::delete(&sessions, target, items, deletion, &ev_tx, &ctx);
+            Box::pin(work).await;
+        }
+        UiCommand::OpenRecycleBin { tab_id, server } => {
+            Box::pin(recycle::look_up(&sessions, tab_id, server, &ev_tx, &ctx)).await;
         }
         UiCommand::StopRemoteWork { id } => {
             let works = sessions.lock().await.remote_works.clone();
@@ -2539,8 +2666,8 @@ async fn handle_command(
                 );
             }
         }
-        UiCommand::SyncPreview { id, scope } => {
-            Box::pin(sync::compare(&sessions, id, scope, &ev_tx, &ctx)).await;
+        UiCommand::SyncPreview { id, scope, server } => {
+            Box::pin(sync::compare(&sessions, id, scope, server, &ev_tx, &ctx)).await;
         }
         UiCommand::SyncExecute {
             id,
@@ -3183,6 +3310,15 @@ async fn handle_command(
                 });
             }
         }
+        UiCommand::FindSavedQueues => saved_queue::find_all(&sessions, &ev_tx).await,
+        UiCommand::ResumeSavedQueues {
+            tab_id,
+            server,
+            paths,
+        } => {
+            Box::pin(saved_queue::resume(&sessions, (tab_id, server), paths, &ev_tx, &ctx)).await;
+        }
+        UiCommand::DropSavedQueues { paths } => saved_queue::forget(paths, &ev_tx, &ctx).await,
         UiCommand::ConfigureLogging {
             enable_file_log,
             log_file_path,
@@ -3285,6 +3421,7 @@ async fn handle_command(
             let progress_task = tokio::spawn(async move {
                 let mut last = None;
                 while let Some(progress) = prx.recv().await {
+                    tell_what_was_left(&progress, &ev_p, &ctx_p);
                     let progress = keep_file(last.as_ref(), progress);
                     last = Some(progress.clone());
                     let _ = ev_p.send(AppEvent::ForegroundProgress { item_id, progress });
@@ -3301,6 +3438,7 @@ async fn handle_command(
                 )),
                 speed_limit_override: Some(speed_limit),
                 rest: Some(rest),
+                recycle_overwritten: job.bins.overwritten.clone(),
                 ..batch.hooks()
             };
             let source = match direction {
@@ -3400,6 +3538,7 @@ async fn handle_command(
             dest_dir,
             move_items,
         } => {
+            let _work = OtherWork::begin(&ev_tx, &ctx);
             let count = sources.len();
             let target = dest_dir.clone();
             let res = tokio::task::spawn_blocking(move || {
@@ -3503,36 +3642,36 @@ async fn handle_command(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::relocate::tests::FakeServer;
     use crate::dialogs::SyncDialogState;
     use crate::i18n::{Lang, UiText};
     use crate::messages::{
-        CommandEnd, CommandPlace, RemoteWorkEnd, SyncEnd, SyncFailure, SyncProgress, SyncRun,
+        CommandEnd, CommandPlace, RemoteDeletion, RemoteWorkEnd, SyncEnd, SyncFailure, SyncProgress, SyncRun,
         SyncScope,
     };
     use rscp_core::sync::ScannedDir;
     use rscp_core::{
         AuthPromptField, OverwritePolicy, ProxyConfig, SessionConfig, SshTunnelConfig,
-        SyncActionKind, SyncChecklistItem, SyncCriterion, SyncDirection, SyncHooks, TransferRest,
+        SyncActionKind, SyncChecklistItem, SyncCriterion, SyncDirection, TransferRest,
     };
     use rscp_core::{EntryKind, FileMask, FsCapabilities, ModeChange, RepeatPolicy};
     use std::collections::BTreeMap;
 
     /// The backend with one tab, without a window.
-    struct Harness {
-        tab_id: Uuid,
-        sessions: SessionMap,
+    pub(super) struct Harness {
+        pub(super) tab_id: Uuid,
+        pub(super) sessions: SessionMap,
         foreground: ForegroundHandleMap,
         known_hosts: Arc<KnownHostsStore>,
         edited: EditedFiles,
         ev_tx: mpsc::UnboundedSender<AppEvent>,
         ev_rx: mpsc::UnboundedReceiver<AppEvent>,
-        dir: tempfile::TempDir,
+        pub(super) dir: tempfile::TempDir,
     }
 
-    fn identity(host: &str) -> ServerIdentity {
+    pub(super) fn identity(host: &str) -> ServerIdentity {
         let config = SessionConfig {
             host: host.into(),
             username: "me".into(),
@@ -3542,7 +3681,7 @@ mod tests {
     }
 
     impl Harness {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             let sessions = Sessions {
@@ -3562,7 +3701,7 @@ mod tests {
         }
 
         /// Opens a session of `host` in the tab, in place of the one before.
-        async fn connect(&self, host: &str, fs: &Arc<FakeServer>) {
+        pub(super) async fn connect(&self, host: &str, fs: &Arc<FakeServer>) {
             self.connect_tab(self.tab_id, host, fs).await;
         }
 
@@ -3577,15 +3716,18 @@ mod tests {
             let (queue, dirs) = open_queue(sessions, &shared, tab_id, ev_tx, &ctx);
             let events = forward_editor_events(sessions, &shared, tab_id, &server, ev_tx, &ctx);
             self.edited.open_session(tab_id, &server, shared.clone(), events);
-            let runtime = SessionRuntime::new(shared, queue, dirs, host.into(), server);
-            sessions.lock().await.insert(tab_id, runtime);
+            let mut runtime = SessionRuntime::new(shared, queue, dirs, host.into(), server);
+            let mut guard = sessions.lock().await;
+            let origin = (host.to_string(), None);
+            runtime.keep_queue(&guard.saved_queues, tab_id, origin, ev_tx, &ctx);
+            guard.insert(tab_id, runtime);
         }
 
-        async fn queue(&self) -> Arc<TransferQueue> {
+        pub(super) async fn queue(&self) -> Arc<TransferQueue> {
             self.sessions.lock().await[&self.tab_id].queue.clone()
         }
 
-        fn start(&self, cmd: UiCommand) -> impl std::future::Future<Output = ()> {
+        pub(super) fn start(&self, cmd: UiCommand) -> impl std::future::Future<Output = ()> {
             handle_command(
                 cmd,
                 self.sessions.clone(),
@@ -3597,17 +3739,21 @@ mod tests {
             )
         }
 
-        fn events(&mut self) -> Vec<AppEvent> {
+        pub(super) fn ev_tx(&self) -> mpsc::UnboundedSender<AppEvent> {
+            self.ev_tx.clone()
+        }
+
+        pub(super) fn events(&mut self) -> Vec<AppEvent> {
             std::iter::from_fn(|| self.ev_rx.try_recv().ok()).collect()
         }
 
-        async fn run(&mut self, cmd: UiCommand) -> Vec<AppEvent> {
+        pub(super) async fn run(&mut self, cmd: UiCommand) -> Vec<AppEvent> {
             self.start(cmd).await;
             self.events()
         }
 
         /// Waits for something that happens after the command has ended.
-        async fn next<T>(&mut self, pick: impl Fn(AppEvent) -> Option<T>) -> T {
+        pub(super) async fn next<T>(&mut self, pick: impl Fn(AppEvent) -> Option<T>) -> T {
             let found = async {
                 loop {
                     if let Some(found) = pick(self.ev_rx.recv().await.unwrap()) {
@@ -3620,7 +3766,7 @@ mod tests {
                 .expect("event expected")
         }
 
-        async fn wait_for_queue(&self) {
+        pub(super) async fn wait_for_queue(&self) {
             let queue = self.queue().await;
             let is_done = |status| {
                 !matches!(status, TransferStatus::Pending | TransferStatus::Running)
@@ -3637,7 +3783,7 @@ mod tests {
 
         /// Runs a command that asks before overwriting; returns the later events and how many
         /// questions there were.
-        async fn run_answering(
+        pub(super) async fn run_answering(
             &mut self,
             cmd: UiCommand,
             answers: &[OverwriteChoice],
@@ -3663,7 +3809,7 @@ mod tests {
             (events, asked)
         }
 
-        fn save(&self, origin: DocOrigin, path: &str, content: &str) -> EditorSave {
+        pub(super) fn save(&self, origin: DocOrigin, path: &str, content: &str) -> EditorSave {
             EditorSave {
                 save_id: Uuid::new_v4(),
                 tab_id: self.tab_id,
@@ -3677,7 +3823,7 @@ mod tests {
         }
 
         /// Runs a save and returns its only result.
-        async fn save_result(&mut self, save: EditorSave) -> Result<(), EditorFailure> {
+        pub(super) async fn save_result(&mut self, save: EditorSave) -> Result<(), EditorFailure> {
             let id = save.save_id;
             let events = self.run(UiCommand::WriteFileFromEditor(save)).await;
             let mut results = events.into_iter().filter_map(|e| match e {
@@ -3692,7 +3838,7 @@ mod tests {
         }
     }
 
-    fn count(events: &[AppEvent], pick: impl Fn(&AppEvent) -> bool) -> usize {
+    pub(super) fn count(events: &[AppEvent], pick: impl Fn(&AppEvent) -> bool) -> usize {
         events.iter().filter(|e| pick(e)).count()
     }
 
@@ -4189,6 +4335,7 @@ mod tests {
             .run(UiCommand::SyncPreview {
                 id: preview_id,
                 scope: scope.clone(),
+                server: None,
             })
             .await;
         let (server, items) = events
@@ -4342,7 +4489,7 @@ mod tests {
     }
 
     /// Uploads of `count` local files with the names `f0`, `f1`...
-    fn upload_commands(h: &Harness, count: usize) -> Vec<UiCommand> {
+    pub(super) fn upload_commands(h: &Harness, count: usize) -> Vec<UiCommand> {
         let upload = |n: usize| {
             let local = h.dir.path().join(format!("f{n}"));
             std::fs::write(&local, "text").unwrap();
@@ -4383,7 +4530,7 @@ mod tests {
         })
     }
 
-    async fn wait_until(what: &str, is_true: impl Fn() -> bool) {
+    pub(super) async fn wait_until(what: &str, is_true: impl Fn() -> bool) {
         let waiting = async {
             while !is_true() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4479,7 +4626,7 @@ mod tests {
         assert_eq!((logins.load(Ordering::SeqCst), server.count("write")), (1, 3));
     }
 
-    fn local_site(dir: &Path) -> SessionConfig {
+    pub(super) fn local_site(dir: &Path) -> SessionConfig {
         SessionConfig {
             protocol: Protocol::Local,
             host: dir.to_string_lossy().into_owned(),
@@ -4499,7 +4646,7 @@ mod tests {
             h.start(cmd).await;
         }
         let (tab_id, config) = (h.tab_id, local_site(h.dir.path()));
-        let events = h.run(UiCommand::Connect { tab_id, config }).await;
+        let events = h.run(UiCommand::Connect { tab_id, config, site_id: None }).await;
         assert_eq!(fs.count("close"), 1);
         assert_eq!(count(&events, |e| matches!(e, AppEvent::Connected { .. })), 1);
         assert_eq!(h.queue().await.unfinished_count(), 0);
@@ -4524,7 +4671,7 @@ mod tests {
         let tab_id = h.tab_id;
         for closes_all in [false, true] {
             let config = config.clone();
-            let attempt = tokio::spawn(h.start(UiCommand::Connect { tab_id, config }));
+            let attempt = tokio::spawn(h.start(UiCommand::Connect { tab_id, config, site_id: None }));
             let started = async {
                 while h.sessions.lock().await.connecting.is_empty() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4706,7 +4853,7 @@ mod tests {
         }
     }
 
-    fn sync_scope(h: &Harness, local_root: PathBuf) -> SyncScope {
+    pub(super) fn sync_scope(h: &Harness, local_root: PathBuf) -> SyncScope {
         SyncScope {
             tab_id: h.tab_id,
             local_root,
@@ -4743,7 +4890,7 @@ mod tests {
         }
     }
 
-    fn sync_failure(event: AppEvent) -> Option<(Uuid, SyncFailure)> {
+    pub(super) fn sync_failure(event: AppEvent) -> Option<(Uuid, SyncFailure)> {
         match event {
             AppEvent::SyncFailed { id, failure } => Some((id, failure)),
             _ => None,
@@ -4820,7 +4967,7 @@ mod tests {
         for closes in [false, true] {
             let id = Uuid::new_v4();
             let scope = scope.clone();
-            let work = tokio::spawn(h.start(UiCommand::SyncPreview { id, scope }));
+            let work = tokio::spawn(h.start(UiCommand::SyncPreview { id, scope, server: None }));
             let reading = |e| match e {
                 AppEvent::SyncProgress {
                     id: of,
@@ -4848,6 +4995,7 @@ mod tests {
         let preview = || UiCommand::SyncPreview {
             id,
             scope: scope.clone(),
+            server: None,
         };
         h.start(preview()).await;
         assert_eq!(h.next(sync_failure).await, (id, SyncFailure::NotConnected));
@@ -4860,7 +5008,7 @@ mod tests {
         assert!(work.await.unwrap_err().is_panic());
     }
 
-    fn work_end(event: AppEvent) -> Option<(Uuid, RemoteWorkEnd)> {
+    pub(super) fn work_end(event: AppEvent) -> Option<(Uuid, RemoteWorkEnd)> {
         match event {
             AppEvent::RemoteWorkEnded { id, end } => Some((id, end)),
             _ => None,
@@ -4886,6 +5034,7 @@ mod tests {
                     tab_id,
                     server: None,
                     items: vec![("/f".into(), false)],
+                    deletion: RemoteDeletion::ForGood,
                 },
             ),
             (
@@ -4950,6 +5099,7 @@ mod tests {
             tab_id,
             server: None,
             items: (0..20).map(|n| (format!("/tree{n}"), true)).collect(),
+            deletion: RemoteDeletion::ForGood,
         };
         let mut names = HashMap::new();
         let mut work = vec![tokio::spawn(h.start(trees))];
@@ -5056,6 +5206,7 @@ mod tests {
                 tab_id: h.tab_id,
                 server: None,
                 items: names.iter().map(|name| (name.clone(), false)).collect(),
+                deletion: RemoteDeletion::ForGood,
             })
             .await;
         let end = events.into_iter().find_map(work_end).expect("end").1;
@@ -5092,6 +5243,7 @@ mod tests {
             tab_id,
             server: None,
             items: paths.iter().map(|path| (path.to_string(), true)).collect(),
+            deletion: RemoteDeletion::ForGood,
         };
         h.run(delete(&["/done"])).await;
         fs.silent.store(true, Ordering::SeqCst);
@@ -5150,7 +5302,7 @@ mod tests {
         let mut other = scope;
         other.options.direction = SyncDirection::Local;
         let id = Uuid::new_v4();
-        h.start(UiCommand::SyncPreview { id, scope: other }).await;
+        h.start(UiCommand::SyncPreview { id, scope: other, server: None }).await;
         let found = h
             .next(|e| match e {
                 AppEvent::SyncChecklistReady { found, .. } => Some(found),
@@ -5202,6 +5354,7 @@ mod tests {
             UiCommand::SyncPreview {
                 id: Uuid::new_v4(),
                 scope: scope.clone(),
+                server: None,
             },
             toggle(true),
             toggle(false),
@@ -5591,7 +5744,7 @@ mod tests {
         std::fs::write(sub.join("text"), "content").unwrap();
         let (tab_id, config) = (h.tab_id, local_site(h.dir.path()));
         let server = ServerIdentity::new(&config, None);
-        h.run(UiCommand::Connect { tab_id, config }).await;
+        h.run(UiCommand::Connect { tab_id, config, site_id: None }).await;
         let request = |dir: &Path, commands: &[&str]| UiCommand::RunCommands {
             id: Uuid::new_v4(),
             tab_id,
@@ -5712,6 +5865,7 @@ mod tests {
                 tab_id,
                 server: server(),
                 items: vec![("/d".into(), true)],
+                deletion: RemoteDeletion::ForGood,
             },
             UiCommand::RunCommands {
                 id: Uuid::new_v4(),
@@ -6542,6 +6696,7 @@ mod tests {
             tab_id: h.tab_id,
             server: None,
             items: (0..count).map(|n| (format!("/tree{n}"), true)).collect(),
+            deletion: RemoteDeletion::ForGood,
         }
     }
 
@@ -6691,7 +6846,11 @@ mod tests {
             items,
             use_trash,
         };
-        let events = h.run(delete(items, false)).await;
+        let without_marks = |mut events: Vec<AppEvent>| {
+            events.retain(|e| !matches!(e, AppEvent::OtherWorkBegun | AppEvent::OtherWorkEnded));
+            events
+        };
+        let events = without_marks(h.run(delete(items, false)).await);
         assert!(!dir.join("a").exists() && !dir.join("b").exists() && !sub.exists());
         assert!(dir.join("c").exists() && kept.exists());
         assert!(has_log(&events, LogLevel::Info, &["Deleting 6"]));
@@ -6705,6 +6864,7 @@ mod tests {
         // Deleted already by the same command before.
         for use_trash in [false, true] {
             let events = h.run(delete(vec![(dir.join("a"), false)], use_trash)).await;
+            let events = without_marks(events);
             assert!(matches!(&events[..], [e] if is_local_refresh(e)), "{}", events.len());
         }
     }

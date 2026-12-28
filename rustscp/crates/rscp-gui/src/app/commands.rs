@@ -968,10 +968,10 @@ impl RustScpApp {
         }
     }
 
-    /// Shift+F8 and Shift+Delete: the opposite of what the preferences say about the Recycle Bin,
-    /// so permanently by default.
+    /// Shift+F8 and Shift+Delete: on this computer the opposite of what the preferences say about the
+    /// Recycle Bin, so permanently by default. On the server always permanently.
     fn trigger_delete_alternative(&mut self) {
-        self.trigger_delete_with(self.active_pane, !self.prefs.use_recycle_bin);
+        self.trigger_delete_with(self.active_pane, true);
     }
 
     pub(super) fn report_watch_error(&mut self, tab_id: Uuid, message: String) {
@@ -1178,6 +1178,8 @@ pub(super) mod tests {
         texts: Vec<(String, egui::Rect)>,
         /// What can be seen of each of them.
         clips: Vec<egui::Rect>,
+        /// Whether the user works in this program.
+        pub focused: bool,
         pub dir: tempfile::TempDir,
     }
 
@@ -1210,6 +1212,7 @@ pub(super) mod tests {
                 frame: eframe::Frame::_new_kittest(),
                 texts: Vec::new(),
                 clips: Vec::new(),
+                focused: true,
                 dir,
             };
             for _ in 0..3 {
@@ -1229,7 +1232,7 @@ pub(super) mod tests {
                     egui::Pos2::ZERO,
                     vec2(1280.0, 800.0),
                 )),
-                focused: true,
+                focused: self.focused,
                 events,
                 ..Default::default()
             };
@@ -1242,6 +1245,20 @@ pub(super) mod tests {
                 collect_texts(&clipped.shape, &mut self.texts);
                 self.clips.resize(self.texts.len(), clipped.clip_rect);
             }
+        }
+
+        /// A frame while the window is minimized, when nothing is drawn. Returns whether the
+        /// program has asked to be shown again.
+        pub fn step_minimized(&mut self) -> bool {
+            let mut input = egui::RawInput::default();
+            let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            (root.minimized, root.occluded) = (Some(true), Some(false));
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            let output = self.ctx.run_ui(input, |ui| {
+                eframe::App::logic(app, &ui.ctx().clone(), frame);
+            });
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            commands.contains(&egui::ViewportCommand::Minimized(false))
         }
 
         /// A new dialog needs a few frames to get its size.
@@ -1461,6 +1478,9 @@ pub(super) mod tests {
             "winscp_foreground_progress_dialog_v1",
             "winscp_overwrite_prompt_dialog_v1",
             "winscp_transfer_report",
+            "winscp_saved_queue_question",
+            "winscp_left_queues",
+            "winscp_power_countdown",
         ];
         let rect = |name: &&'static str| {
             let area = ui.ctx.memory(|memory| memory.area_rect(egui::Id::new(*name)));
@@ -1542,6 +1562,93 @@ pub(super) mod tests {
         }
     }
 
+    /// Right click on the ".." row of a panel, which has the menu of the directory.
+    fn open_directory_menu(ui: &mut Headless, is_local: bool) {
+        ui.settle();
+        let mut rows = ui.places_of("..");
+        rows.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let pos = if is_local { rows[0] } else { *rows.last().unwrap() };
+        for pressed in [true, false] {
+            ui.step(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        ui.settle();
+    }
+
+    /// A submenu opens when the pointer comes over its entry, before any click.
+    fn hover_text(ui: &mut Headless, text: &str) {
+        ui.settle();
+        let pos = *ui.places_of(text).first().expect(text);
+        ui.step(vec![egui::Event::PointerMoved(pos)]);
+        ui.settle();
+    }
+
+    #[test]
+    fn directory_menu_goes_to_the_root() {
+        let mut ui = Headless::new();
+        let (_events, mut commands) = ui.detach_backend();
+        open_directory_menu(&mut ui, false);
+        hover_text(&mut ui, "Go To");
+        ui.click_text("Root (/)");
+        ui.settle();
+        assert!(!ui.shows("Refresh"), "the menu stays open");
+        let path = sent(&mut commands, |c| match c {
+            UiCommand::ListRemote { path, .. } => Some(path),
+            _ => None,
+        });
+        assert_eq!(path.as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn directory_menu_has_the_entries_of_the_original() {
+        for is_local in [true, false] {
+            let mut ui = Headless::new();
+            open_directory_menu(&mut ui, is_local);
+            for entry in [
+                "Go To",
+                "Refresh",
+                "Filter...",
+                "Copy Path to Clipboard",
+                "New",
+                "Paste from Clipboard",
+                "Static Custom Commands",
+            ] {
+                assert!(ui.shows(entry), "{entry} is missing, local panel: {is_local}");
+            }
+            assert_eq!(ui.shows("Add Path to Bookmarks"), !is_local);
+            hover_text(&mut ui, "New");
+            ui.click_text("New Directory");
+            assert!(ui.app.input_dialog.open);
+        }
+    }
+
+    #[test]
+    fn directory_menu_runs_only_commands_that_take_no_files() {
+        let mut ui = Headless::new();
+        let command = |name: &str, command: &str| CustomCommand {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            command: command.into(),
+            shortcut: String::new(),
+            remote: true,
+            apply_to_dirs: true,
+            show_results: true,
+        };
+        ui.app.custom_cmd_store.upsert(command("Disk space", "df -h"));
+        ui.app.custom_cmd_store.upsert(command("Count lines", "wc -l !"));
+        open_directory_menu(&mut ui, false);
+        hover_text(&mut ui, "Static Custom Commands");
+        assert!(ui.shows("Disk space"));
+        assert!(!ui.shows("Count lines"));
+    }
+
     pub(in crate::app) fn identity(host: &str) -> ServerIdentity {
         let config = SessionConfig {
             host: host.into(),
@@ -1574,6 +1681,7 @@ pub(super) mod tests {
             host_display: "host".into(),
             username: "me".into(),
             security_info: None,
+            recycle_bin: None,
         }
     }
 
@@ -2334,7 +2442,7 @@ pub(super) mod tests {
         let mut preview = |ui: &mut Headless| {
             ui.click_button(txt.sync_preview, txt.sync_file_mask);
             let request = sent(&mut commands, |cmd| match cmd {
-                UiCommand::SyncPreview { id, scope } => Some((id, scope)),
+                UiCommand::SyncPreview { id, scope, .. } => Some((id, scope)),
                 _ => None,
             });
             request.expect("comparison")

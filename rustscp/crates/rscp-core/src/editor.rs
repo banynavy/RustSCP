@@ -1,6 +1,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::fs::RemoteFileSystem;
 use crate::local::sanitize_windows_filename;
+use crate::recycle::RecycleBin;
 use crate::transfer::{
     FilenameCaseMode, OverwritePolicy, ResumeSupport, TransferEngine, TransferHooks,
     TransferOptions, TransferProgress,
@@ -309,6 +310,7 @@ impl Drop for RunningUpload {
 struct EditorShared {
     link: Mutex<EditorLink>,
     waiting_notice: Mutex<Option<WaitingNoticeFn>>,
+    recycle_overwritten: Mutex<Option<RecycleBin>>,
     tracked: Mutex<HashMap<PathBuf, TrackedFile>>,
     /// Something could have changed.
     wake: Notify,
@@ -414,6 +416,7 @@ impl EditorShared {
             Some(fs) => {
                 let hooks = TransferHooks {
                     guarded_target: Some(Arc::clone(&job.damaged)),
+                    recycle_overwritten: self.recycle_overwritten.lock().expect("recycle lock").clone(),
                     ..Default::default()
                 };
                 let events = self.link().events.clone();
@@ -538,6 +541,7 @@ impl EditorManager {
                 events,
             }),
             waiting_notice: Mutex::default(),
+            recycle_overwritten: Mutex::default(),
             tracked: Mutex::default(),
             wake: Notify::new(),
             running: watch::Sender::new(0),
@@ -571,6 +575,11 @@ impl EditorManager {
     /// is restored, as no window shows that. Uploads send [`EditorEvent::UploadWaiting`].
     pub fn set_waiting_notice(&self, notice: Option<WaitingNoticeFn>) {
         *self.shared.waiting_notice.lock().expect("waiting notice lock") = notice;
+    }
+
+    /// See [`TransferHooks::recycle_overwritten`]. Holds for the uploads that start after that.
+    pub fn set_recycle_overwritten(&self, bin: Option<RecycleBin>) {
+        *self.shared.recycle_overwritten.lock().expect("recycle lock") = bin;
     }
 
     pub async fn checkout_for_edit(
@@ -1349,6 +1358,29 @@ mod tests {
             } => *server_copy_damaged,
             event => panic!("{event}"),
         }
+    }
+
+    #[tokio::test]
+    async fn every_upload_leaves_the_old_version_in_the_recycle_bin() {
+        let mut e = Editing::new();
+        let path = e.open("/a.txt").await;
+        e.manager.set_recycle_overwritten(RecycleBin::new("/trash"));
+        for text in ["first", "second"] {
+            std::fs::write(&path, text).unwrap();
+            let event = e.event().await;
+            assert!(!event.is_error(), "{event}");
+            assert_eq!(e.remote("/a.txt"), text);
+        }
+        let trash = e.server.fs.list_dir("/trash").await.unwrap();
+        let mut old: Vec<_> = trash.iter().map(|entry| e.remote(&entry.full_path)).collect();
+        old.sort();
+        assert_eq!(old, ["first", "original"]);
+
+        // It cannot be kept, so nothing is written.
+        e.manager.set_recycle_overwritten(RecycleBin::new("/a.txt/trash"));
+        std::fs::write(&path, "third").unwrap();
+        assert!(e.event().await.is_error());
+        assert_eq!(e.remote("/a.txt"), "second");
     }
 
     #[tokio::test]

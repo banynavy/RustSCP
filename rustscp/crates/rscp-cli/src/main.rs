@@ -8,8 +8,9 @@ use console::{
 };
 use rscp_core::sync::SyncOutcome;
 use rscp_core::{
-    encode_name, AcceptAllHostKeyVerifier, AuthMethod, FileErrorPolicy, HostKeyVerifier, ItemReport,
-    OverwriteChoice, OverwritePromptFn, OverwriteQuery, SessionConfig, SyncDirection, SyncEngine,
+    encode_name, expand_local_path, AcceptAllHostKeyVerifier, AuthMethod, DeleteLocalFn,
+    FileErrorPolicy, HostKeyVerifier, ItemReport, OverwriteChoice, OverwritePolicy,
+    OverwritePromptFn, OverwriteQuery, RecycleBin, SessionConfig, SyncDirection, SyncEngine,
     SyncHooks, SyncOptions,
 };
 use rscp_script::{
@@ -21,7 +22,7 @@ use rscp_script::{
 use rscp_storage::{
     import_ssh_config, import_winscp_ini, import_winscp_ini_with, winscp_ini_is_protected,
     ImportConflict, ImportReport, KnownHostsStore, MasterPasswordPrompt, SiteEntry, SiteStore,
-    StorageError, StoreHostKeyVerifier, Vault, VerifyPolicy,
+    StorageError, StoreHostKeyVerifier, SyncProfileStore, Vault, VerifyPolicy,
 };
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -124,7 +125,7 @@ enum Commands {
         #[command(subcommand)]
         action: SiteAction,
     },
-    /// Synchronize a local directory with a remote session URL
+    /// Synchronize a local directory with a remote session URL, or run a saved profile
     ///
     /// It goes on after a file that fails. Then nothing is deleted, and the exit code is 1.
     Sync(SyncArgs),
@@ -132,14 +133,34 @@ enum Commands {
 
 #[derive(clap::Args)]
 struct SyncArgs {
-    local_dir: PathBuf,
-    remote_url: String,
+    #[arg(required_unless_present_any = ["profile", "list_profiles"])]
+    local_dir: Option<PathBuf>,
+    #[arg(required_unless_present_any = ["profile", "list_profiles"])]
+    remote_url: Option<String>,
+    /// local, remote or both
     #[arg(long, default_value = "remote")]
     direction: String,
     #[arg(long, default_value_t = false)]
     delete: bool,
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+    /// Seconds to add to the times of the server before they are compared
+    #[arg(long, allow_negative_numbers = true)]
+    time_offset: Option<i64>,
+    /// Run a saved synchronization profile, which has the site, the directories and the options
+    #[arg(
+        long,
+        conflicts_with_all = ["local_dir", "remote_url", "direction", "delete", "time_offset"]
+    )]
+    profile: Option<String>,
+    /// List the saved synchronization profiles
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "local_dir", "remote_url", "direction", "delete", "time_offset", "profile", "dry_run",
+        ]
+    )]
+    list_profiles: bool,
 }
 
 #[derive(Subcommand)]
@@ -1192,18 +1213,165 @@ fn finish_sync(mut outcome: SyncOutcome, session_log: &SessionFileLogger) -> Res
     Ok(())
 }
 
+/// What `rscp sync` works with, from the command line or from a profile.
+struct SyncJob {
+    cfg: SessionConfig,
+    local_dir: PathBuf,
+    options: SyncOptions,
+    /// Whether local files are deleted to the Recycle Bin.
+    use_trash: bool,
+}
+
+fn sync_job(cli: &Cli, args: &SyncArgs) -> Result<SyncJob> {
+    if let Some(name) = &args.profile {
+        return profile_job(cli, name);
+    }
+    let direction = parse_sync_direction(&args.direction)?;
+    let (Some(local_dir), Some(url)) = (&args.local_dir, &args.remote_url) else {
+        bail!("The local directory and the session URL are needed");
+    };
+    Ok(SyncJob {
+        cfg: parse_session_url(url)?,
+        local_dir: local_dir.clone(),
+        options: SyncOptions {
+            direction,
+            delete_extraneous: args.delete,
+            time_offset_secs: args.time_offset.unwrap_or(0),
+            ..Default::default()
+        },
+        use_trash: false,
+    })
+}
+
+fn load_profiles(cli: &Cli) -> Result<SyncProfileStore> {
+    if without_configuration(cli) {
+        bail!("Synchronization profiles cannot be used with /ini=nul");
+    }
+    Ok(SyncProfileStore::load(SyncProfileStore::default_path())?)
+}
+
+fn profile_job(cli: &Cli, name: &str) -> Result<SyncJob> {
+    let profiles = load_profiles(cli)?;
+    let Some(profile) = profiles.find_by_name(name) else {
+        let names: Vec<&str> = profiles.list().iter().map(|p| p.name.as_str()).collect();
+        if names.is_empty() {
+            bail!("There is no synchronization profile '{name}', none is saved.");
+        }
+        bail!(
+            "There is no synchronization profile '{name}'. Saved profiles: {}",
+            names.join(", ")
+        );
+    };
+    if profile.local_dir.as_os_str().is_empty() {
+        bail!("The profile '{}' has no local directory.", profile.name);
+    }
+    // Another directory, such as that of the site, could lose everything that is not here.
+    if profile.remote_dir.trim().is_empty() {
+        bail!("The profile '{}' has no remote directory.", profile.name);
+    }
+    let limit = subcommand_limit();
+    let mut vault = Vault::new_machine_default();
+    let ask = master_password(cli, WINSCP_MASTER_PASSWORD, &limit);
+    let sites = load_session_sites(cli, &vault, Some(ask.as_ref()))?;
+    // Only the full name: a site with the same name in another folder can be another server.
+    let site_name = profile.site_name.to_lowercase();
+    let by_name = || {
+        let mut all = sites.list().iter();
+        all.find(|site| site.full_name().to_lowercase() == site_name)
+    };
+    let by_id = profile
+        .site_id
+        .and_then(|id| sites.list().iter().find(|site| site.id == id));
+    let Some(site) = by_id.or_else(by_name) else {
+        bail!(
+            "The site '{}' of the profile '{}' is not found.",
+            profile.site_name,
+            profile.name
+        );
+    };
+    if sites.has_master_password() {
+        vault = open_vault(cli, &sites, &limit);
+    }
+    let mut cfg = site.to_session_config(&vault)?;
+    cfg.initial_remote_dir = Some(profile.remote_dir.clone());
+    let mut options = profile.options.clone();
+    let overwrite = &mut options.transfer_options.overwrite;
+    if matches!(overwrite, OverwritePolicy::Ask | OverwritePolicy::Resume) {
+        // There is nobody to ask. What to replace is known from the comparison, and a file that
+        // has appeared since then is replaced only by a newer one.
+        *overwrite = OverwritePolicy::Overwrite;
+    }
+    Ok(SyncJob {
+        cfg,
+        local_dir: expand_local_path(&profile.local_dir),
+        options,
+        use_trash: profile.use_trash,
+    })
+}
+
+fn list_profiles(cli: &Cli, session_log: &SessionFileLogger) -> Result<()> {
+    let profiles = load_profiles(cli)?;
+    let print = |line: String| {
+        write_line(io::stdout().lock(), &line);
+        session_log.log("OUT", &line);
+    };
+    if profiles.list().is_empty() {
+        print(format!(
+            "No saved synchronization profiles ({}).",
+            profiles.path().display()
+        ));
+    }
+    for profile in profiles.list() {
+        let direction = match profile.options.direction {
+            SyncDirection::Local => "local",
+            SyncDirection::Remote => "remote",
+            SyncDirection::Both => "both",
+        };
+        print(format!(
+            "{}\t{direction}\t{}\t{}\t{}",
+            profile.name,
+            profile.site_name,
+            profile.local_dir.display(),
+            profile.remote_dir
+        ));
+    }
+    Ok(())
+}
+
+/// How the items of a checklist are carried out. A file that fails does not stop the others.
+fn sync_hooks(cfg: &SessionConfig, use_trash: bool) -> SyncHooks {
+    SyncHooks {
+        // A file that cannot be moved to the Recycle Bin stays.
+        delete_local: use_trash.then(|| -> DeleteLocalFn {
+            Arc::new(|path: &Path| {
+                rscp_win_shell::move_to_trash(path)
+                    .map_err(|e| io::Error::other(e.to_string()))
+            })
+        }),
+        on_file_error: FileErrorPolicy::GoOn,
+        recycle_deleted: RecycleBin::for_deleted(cfg),
+        recycle_overwritten: RecycleBin::for_overwritten(cfg),
+        ..Default::default()
+    }
+}
+
 /// Runs `rscp sync`. The error it ends with is in both logs, too.
 async fn run_sync(cli: &Cli, args: &SyncArgs, session_log: &SessionFileLogger) -> Result<()> {
-    session_log.log(
-        "CMD",
-        &format!(
+    if args.list_profiles {
+        session_log.log("CMD", "sync --list-profiles");
+        return list_profiles(cli, session_log);
+    }
+    let what = match (&args.profile, &args.local_dir) {
+        (Some(name), _) => format!("sync --profile {name} (dry_run={})", args.dry_run),
+        (None, local_dir) => format!(
             "sync {} (direction={}, delete={}, dry_run={})",
-            args.local_dir.display(),
+            local_dir.as_deref().unwrap_or(Path::new("")).display(),
             args.direction,
             args.delete,
             args.dry_run
         ),
-    );
+    };
+    session_log.log("CMD", &what);
     let mut xml = XmlSessionLogger::new(cli.xmllog.clone());
     let done = Box::pin(synchronize(cli, args, &mut xml, session_log)).await;
     if let Err(e) = &done {
@@ -1222,25 +1390,28 @@ async fn synchronize(
     xml: &mut XmlSessionLogger,
     session_log: &SessionFileLogger,
 ) -> Result<()> {
-    let direction = parse_sync_direction(&args.direction)?;
-    let cfg = parse_session_url(&args.remote_url)?;
+    let SyncJob {
+        cfg,
+        local_dir,
+        mut options,
+        use_trash,
+    } = sync_job(cli, args)?;
     let (verifier, known_hosts) = build_verifier(cli, &subcommand_limit())?;
     let fs = connect_session_with_known_hosts(&cfg, verifier, known_hosts).await?;
     xml.set_session_name(&cfg.name);
-    let local_dir =
-        std::path::absolute(&args.local_dir).unwrap_or_else(|_| args.local_dir.clone());
+    let local_dir = std::path::absolute(&local_dir).unwrap_or(local_dir);
     let remote_root = match &cfg.initial_remote_dir {
         Some(d) if !d.is_empty() => d.clone(),
         _ => fs.pwd().await?,
     };
     check_sync_roots(fs.as_ref(), &local_dir, &remote_root).await?;
-    let opts = SyncOptions {
-        direction,
-        delete_extraneous: args.delete,
-        ..Default::default()
-    };
+    let mut hooks = sync_hooks(&cfg, use_trash);
+    options.remote_bin = hooks
+        .recycle_deleted
+        .clone()
+        .or_else(|| hooks.recycle_overwritten.clone());
     let checklist =
-        SyncEngine::compute_checklist(fs.as_ref(), &local_dir, &remote_root, &opts).await?;
+        SyncEngine::compute_checklist(fs.as_ref(), &local_dir, &remote_root, &options).await?;
     if checklist.is_empty() {
         let msg = "Directories are already synchronized.";
         println!("{msg}");
@@ -1263,17 +1434,13 @@ async fn synchronize(
     }
 
     let (report_tx, mut reports) = mpsc::unbounded_channel();
-    let hooks = SyncHooks {
-        on_file_error: FileErrorPolicy::GoOn,
-        report: Some(report_tx),
-        ..Default::default()
-    };
+    hooks.report = Some(report_tx);
     let mut run = Box::pin(SyncEngine::run_checklist(
         fs.as_ref(),
         &local_dir,
         &remote_root,
         &checklist,
-        &opts,
+        &options,
         None,
         CancellationToken::new(),
         hooks,
@@ -1799,6 +1966,57 @@ mod tests {
             let url = format!("s3://{user};x-S3Profile=work@s3.amazonaws.com/");
             assert_eq!(profile(&url).as_deref(), Some("work"), "{url}");
         }
+    }
+
+    #[test]
+    fn sync_takes_either_a_profile_or_the_directory_and_url() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> =
+                ["rscp", "sync"].iter().chain(args).map(ToString::to_string).collect();
+            normalize_winscp_args(args).map(|args| Cli::try_parse_from(args).is_ok()).unwrap()
+        };
+        for args in [
+            &["dir", "sftp://h"][..],
+            &["dir", "sftp://h", "--time-offset", "-3600"],
+            &["dir", "sftp://h", "--time-offset=7200"],
+            &["--profile", "site"],
+            &["--profile", "site", "--dry-run"],
+            &["--list-profiles"],
+        ] {
+            assert!(parse(args), "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["dir"],
+            &["--dry-run"],
+            &["dir", "sftp://h", "--profile", "p"],
+            &["dir", "--profile", "p"],
+            &["--profile", "p", "--direction", "local"],
+            &["--profile", "p", "--delete"],
+            &["--profile", "p", "--time-offset", "1"],
+            &["--profile", "p", "--list-profiles"],
+            &["dir", "sftp://h", "--time-offset", "1h"],
+        ] {
+            assert!(!parse(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn sync_deletes_as_the_site_and_the_profile_say() {
+        let mut cfg = SessionConfig {
+            recycle_bin_path: "/bin".into(),
+            ..Default::default()
+        };
+        let hooks = sync_hooks(&cfg, false);
+        assert!(hooks.delete_local.is_none());
+        assert!(hooks.recycle_deleted.is_none() && hooks.recycle_overwritten.is_none());
+        assert_eq!(hooks.on_file_error, FileErrorPolicy::GoOn);
+        cfg.recycle_deleted = true;
+        let hooks = sync_hooks(&cfg, true);
+        assert!(hooks.delete_local.is_some() && hooks.recycle_overwritten.is_none());
+        assert_eq!(hooks.recycle_deleted, RecycleBin::new("/bin"));
+        cfg.recycle_overwritten = true;
+        assert_eq!(sync_hooks(&cfg, false).recycle_overwritten, RecycleBin::new("/bin"));
     }
 
     #[test]

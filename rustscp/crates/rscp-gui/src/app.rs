@@ -1,5 +1,5 @@
 use crate::auth_dialog::{show_auth_dialog, show_error_dialog};
-use crate::backend::spawn_backend;
+use crate::backend::{spawn_backend, SavedQueues};
 use crate::console::{CommandRun, ConsoleDialogState, TabConsole};
 use crate::dialog_keys::{dialog_keys, first_press, KeyboardRouter};
 use crate::dialogs::{
@@ -24,15 +24,16 @@ use crate::icons::{self, DialogBtnStyle, IconKind};
 use crate::messages::{
     ActivePane, AppEvent, AppPreferences, AuthPrompt, DocOrigin, DoubleClickAction,
     EditorEncoding, EditorFailure, EditorFile, EditorSave, HostKeyPrompt, LogEntry, LogLevel,
-    NoSession, QueueOnceEmptyAction, RelocateFailure, RelocateOp, ServerIdentity, SortColumn, SyncFailure,
-    SyncProgress, SyncScope, UiCommand, ViewMode,
+    NoSession, QueueOnceEmptyAction, RelocateFailure, RelocateOp, ServerIdentity, SessionBin,
+    SortColumn, SyncFailure, SyncProgress, SyncScope, UiCommand, ViewMode,
 };
 use crate::prefs_dialog::{
     show_preferences_dialog, PreferencesAction, PreferencesDialogState, PrefsPage,
 };
 use crate::prefs_file::PrefsFile;
 use crate::progress_dialog::{
-    show_foreground_progress_dialog, show_keep_up_to_date_dialog, show_overwrite_prompt_dialog,
+    once_empty_combo, show_foreground_progress_dialog, show_keep_up_to_date_dialog,
+    show_overwrite_prompt_dialog,
     ForegroundProgressAction, ForegroundProgressState, KeepUpToDateDialogAction,
     KeepUpToDateDialogState, OverwritePromptState,
 };
@@ -72,19 +73,26 @@ mod commands;
 mod dialog_key_tests;
 mod edits;
 mod ending;
+mod notices;
+mod recycle;
 mod remote_work;
 mod reports;
 mod reveal;
+mod saved_queue;
 mod sites;
 mod ssh_terminal;
+mod sync_profiles;
 
 use commands::{natural_cmp, DragOut, PaneGeometry, RawKeys, WatchErrors};
 use ending::{EndAction, Ending};
+use notices::{Notices, PowerPlan};
 use remote_work::RemoteWork;
 use reports::{ForegroundRun, PendingForegroundItem, QueueRun, Report};
 use reveal::{local_child_towards, remote_child_towards, Reveal};
+use saved_queue::SavedQueueDialogs;
 use sites::{OtherWindows, SiteDialogs};
 use ssh_terminal::needs_route;
+use sync_profiles::SyncProfiles;
 
 const TAB_COLOR_PRESETS: [(&str, &str); 7] = [
     ("Red", "#D13438"),
@@ -129,6 +137,8 @@ struct SessionTab {
     username: String,
     /// Server of the last session.
     server: Option<ServerIdentity>,
+    /// The one of that session.
+    recycle_bin: Option<SessionBin>,
     connected: bool,
     /// A session is being opened.
     connecting: bool,
@@ -198,6 +208,7 @@ impl SessionTab {
             host_display: String::new(),
             username: String::new(),
             server: None,
+            recycle_bin: None,
             connected: false,
             connecting: false,
             was_connected: false,
@@ -320,6 +331,9 @@ fn sync_failure_text(failure: &SyncFailure, txt: &UiText) -> String {
         SyncFailure::Aborted => {
             format!("{} {}", txt.sync_err_aborted, txt.sync_err_preview_again)
         }
+        SyncFailure::NoLocalDir(dir) => {
+            format!("{} {}", txt.sync_err_no_local_dir, dir.display())
+        }
         SyncFailure::Other(e) => format!("{} {e}.", txt.sync_err_failed),
     }
 }
@@ -402,7 +416,12 @@ struct PendingDelete {
     /// Server of the tab when the items were chosen.
     server: Option<ServerIdentity>,
     is_remote: bool,
+    /// Of this computer.
     use_trash: bool,
+    /// Whether the user wants files of the server not to be kept in its recycle bin.
+    for_good: bool,
+    /// The bin that the user was told about.
+    bin: Option<SessionBin>,
     items: Vec<(String, bool)>,
 }
 
@@ -434,7 +453,7 @@ struct AuditRunner {
     configured_step: Option<usize>,
 }
 
-const AUDIT_FILES: [&str; 36] = [
+const AUDIT_FILES: [&str; 43] = [
     "01_login_dialog.png",
     "02_advanced_site_settings.png",
     "03_commander_dual_pane.png",
@@ -471,6 +490,13 @@ const AUDIT_FILES: [&str; 36] = [
     "34_comparison_stopping.png",
     "35_console_running.png",
     "36_synchronization_stopped.png",
+    "37_unfinished_queue.png",
+    "38_unfinished_queues_at_start.png",
+    "39_shutdown_countdown.png",
+    "40_recycle_bin_settings.png",
+    "41_delete_to_recycle_bin.png",
+    "42_synchronization_profile.png",
+    "43_name_of_a_profile.png",
 ];
 
 /// Transfers of the visual audit and of tests.
@@ -554,12 +580,25 @@ enum TableContextAction {
     CopyRemoteClipboard,
     CopyLocalClipboard,
     PasteClipboard,
-    OpenBookmarks,
     FocusFilter,
     ToggleHidden,
+    OpenDirectory,
+    GoParent,
+    GoRoot,
+    GoHome,
+    GoBack,
+    GoForward,
+    AddBookmark,
     CustomCommand(Uuid),
     OpenCustomCommands,
     Refresh,
+}
+
+/// Whether "Back" and "Forward" of a panel lead anywhere.
+#[derive(Clone, Copy)]
+struct PaneHistory {
+    back: bool,
+    forward: bool,
 }
 
 struct TableResult {
@@ -682,6 +721,11 @@ pub struct RustScpApp {
     pending_transfer: Option<PendingTransfer>,
     fg_runs: Vec<ForegroundRun>,
     reports: Vec<Report>,
+    /// Shared with the backend.
+    saved_queues: SavedQueues,
+    saved_dialogs: SavedQueueDialogs,
+    notices: Notices,
+    power: PowerPlan,
     overwrite_prompt: OverwritePromptState,
     fg_progress: ForegroundProgressState,
     kutd_dialog: KeepUpToDateDialogState,
@@ -699,6 +743,9 @@ pub struct RustScpApp {
     command_runs: Vec<CommandRun>,
     /// Work on files of the servers that has not ended yet, in all tabs.
     remote_work: Vec<RemoteWork>,
+    /// How much other work is going on, see [`AppEvent::OtherWorkBegun`].
+    other_work: usize,
+    sync_profiles: SyncProfiles,
     transfer_opts_dialog: TransferOptionsDialogState,
     select_mask_dialog: SelectMaskDialogState,
     custom_cmds_dialog: CustomCommandsDialogState,
@@ -748,7 +795,10 @@ impl RustScpApp {
             set_reconnect_defaults(&prefs);
         }
         let edited = EditedFiles::default();
-        let (cmd_tx, ev_rx) = spawn_backend(&rt, cc.egui_ctx.clone(), edited.clone());
+        let queue_dir = (!is_audit).then(rscp_storage::default_queue_dir);
+        let saved_queues = SavedQueues::new(queue_dir, prefs.save_queue);
+        let (cmd_tx, ev_rx) =
+            spawn_backend(&rt, cc.egui_ctx.clone(), edited.clone(), saved_queues.clone());
 
         let (site_store, sites_error) = SiteStore::load_or_empty(match &audit_dir {
             Some(dir) => dir.join("audit_sites.json"),
@@ -857,6 +907,13 @@ impl RustScpApp {
             pending_transfer: None,
             fg_runs: Vec::new(),
             reports: Vec::new(),
+            saved_queues,
+            saved_dialogs: SavedQueueDialogs::default(),
+            notices: Notices::new(),
+            power: PowerPlan::new(
+                &audit_dir.clone().unwrap_or_else(SiteStore::default_config_dir),
+                is_audit,
+            ),
             overwrite_prompt: OverwritePromptState::default(),
             fg_progress: ForegroundProgressState::default(),
             kutd_dialog: KeepUpToDateDialogState::default(),
@@ -872,6 +929,11 @@ impl RustScpApp {
             console_dialog: ConsoleDialogState::default(),
             command_runs: Vec::new(),
             remote_work: Vec::new(),
+            other_work: 0,
+            sync_profiles: SyncProfiles::new(match &audit_dir {
+                Some(dir) => dir.join("audit_sync_profiles.json"),
+                None => rscp_storage::SyncProfileStore::default_path(),
+            }),
             transfer_opts_dialog: TransferOptionsDialogState::default(),
             select_mask_dialog: SelectMaskDialogState::default(),
             custom_cmds_dialog: CustomCommandsDialogState::default(),
@@ -909,6 +971,10 @@ impl RustScpApp {
             app.seed_audit_demo_data();
         } else {
             app.send_configure_logging();
+            app.tell_errors_of_last_run();
+            if auto_site.is_none() {
+                let _ = app.cmd_tx.send(UiCommand::FindSavedQueues);
+            }
             if let Some(site_name) = auto_site.filter(|_| knows_sites) {
                 app.open_requested_site(&site_name);
             }
@@ -1454,6 +1520,7 @@ impl RustScpApp {
         self.copy_confirm.open = false;
         self.delete_confirm.open = false;
         self.sync_dialog.open = false;
+        self.reset_audit_profile();
         self.props_dialog.open = false;
         self.find_dialog.open = false;
         self.bookmarks_dialog.open = false;
@@ -1480,10 +1547,13 @@ impl RustScpApp {
         self.failed_edits.clear();
         self.endings.clear();
         self.reports.clear();
+        self.saved_dialogs = SavedQueueDialogs::default();
+        self.power.reset();
         self.audit_edits.clear();
         self.active_tab = 0;
         if let Some(tab) = self.tabs.first_mut() {
             tab.connected = true;
+            tab.recycle_bin = None;
             tab.console = TabConsole::default();
             for item in &mut tab.queue_items {
                 item.reconnecting = None;
@@ -1599,6 +1669,7 @@ impl RustScpApp {
                     open: true,
                     is_remote: true,
                     use_trash: false,
+                    bin: None,
                     item_names: vec![
                         "/home/gateway/core.104509".into(),
                         "/home/gateway/core.104531".into(),
@@ -1802,12 +1873,12 @@ impl RustScpApp {
                 self.login_form.open = true;
                 self.show_audit_site_dialog(step - 19);
             }
-            23..=35 => self.show_audit_transfer_dialog(step - 23),
+            23..=42 => self.show_audit_transfer_dialog(step - 23),
             _ => {}
         }
     }
 
-    /// 24_unfinished_transfers.png to 36_synchronization_stopped.png
+    /// 24_unfinished_transfers.png to 43_name_of_a_profile.png
     fn show_audit_transfer_dialog(&mut self, which: usize) {
         let vietnamese = which % 2 == 1;
         self.prefs.theme = if vietnamese { UiTheme::WindowsDark } else { UiTheme::WinScpLight };
@@ -1901,6 +1972,17 @@ impl RustScpApp {
             9 | 10 => self.show_audit_synchronization(which == 10),
             11 => self.show_audit_commands(true),
             12 => self.show_audit_stopped_synchronization(),
+            13 | 14 => self.show_audit_saved_queues(which == 14),
+            15 => self.show_audit_countdown(),
+            16 => {
+                self.login_form.open = true;
+                self.login_form.advanced_open = true;
+                self.login_form.advanced_category = AdvancedCategory::RecycleBin;
+                self.login_form.recycle_bin_path = "/home/deploy/.recycle-bin".into();
+                self.login_form.recycle_deleted = true;
+            }
+            17 => self.show_audit_deletion(),
+            18 | 19 => self.show_audit_profile(which == 19),
             _ => {
                 self.prefs_dialog.open = true;
                 self.prefs_dialog.page = PrefsPage::SecurityStorage;
@@ -2056,6 +2138,7 @@ impl RustScpApp {
             });
         }
         self.send_configure_logging();
+        self.saved_queues.set_wanted(self.prefs.save_queue);
         self.login_form.show_login_on_startup = self.prefs.show_login_on_startup;
         self.multi_editor.word_wrap = self.prefs.editor_word_wrap;
         self.multi_editor.show_line_numbers = self.prefs.editor_line_numbers;
@@ -2204,10 +2287,16 @@ impl RustScpApp {
     }
 
     fn connect_tab(&mut self, tab_id: Uuid, config: SessionConfig) {
+        let mut site_id = None;
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             tab.connecting = true;
+            site_id = tab.site_id;
         }
-        let _ = self.cmd_tx.send(UiCommand::Connect { tab_id, config });
+        let _ = self.cmd_tx.send(UiCommand::Connect {
+            tab_id,
+            config,
+            site_id,
+        });
     }
 
     /// Opens a session in a tab that is free for it, otherwise in a new one. As in the original, a
@@ -2234,6 +2323,7 @@ impl RustScpApp {
                 new
             }
         };
+        self.session_is_opened(site_id, tab_id);
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             tab.site_id = site_id;
             tab.color_hex = config.color_hex.clone();
@@ -2451,6 +2541,7 @@ impl RustScpApp {
                     host_display,
                     username,
                     security_info,
+                    recycle_bin,
                 } => {
                     // The user may have given it up in the meantime, and then it is being closed.
                     if !self.tab_by_id(tab_id).is_some_and(SessionTab::can_disconnect) {
@@ -2474,6 +2565,7 @@ impl RustScpApp {
                         }
                         tab.disconnects_when_idle = false;
                         tab.server = Some(server);
+                        tab.recycle_bin = recycle_bin;
                         tab.title = title;
                         tab.protocol_label = protocol_label;
                         tab.host_display = host_display;
@@ -2505,6 +2597,9 @@ impl RustScpApp {
                             tab_id,
                             max_concurrent: max_c,
                         });
+                    }
+                    if self.sync_dialog.open && self.sync_dialog.owner_tab_id == Some(tab_id) {
+                        self.list_sync_profiles();
                     }
                 }
                 AppEvent::ConnectFailed { tab_id, error } => {
@@ -2677,6 +2772,14 @@ impl RustScpApp {
                         }
                     }
                 }
+                AppEvent::RecycleBinLookedUp {
+                    tab_id,
+                    server,
+                    path,
+                    found,
+                } => self.recycle_bin_looked_up(tab_id, &server, path, found),
+                AppEvent::OtherWorkBegun => self.other_work += 1,
+                AppEvent::OtherWorkEnded => self.other_work = self.other_work.saturating_sub(1),
                 AppEvent::CommandBegun { id, index, output } => {
                     self.command_begun(id, index, output);
                 }
@@ -2732,6 +2835,11 @@ impl RustScpApp {
                 }
                 AppEvent::SyncFailed { id, failure } => {
                     let message = sync_failure_text(&failure, UiText::for_lang(self.prefs.lang));
+                    let execution = self.sync_dialog.executions().find(|(work, _)| *work == id);
+                    if let Some((_, tab_id)) = execution.filter(|_| failure != SyncFailure::Stopped)
+                    {
+                        self.work_ended(tab_id, message.clone(), true);
+                    }
                     let is_useless =
                         matches!(failure, SyncFailure::OtherServer { .. } | SyncFailure::Aborted);
                     if self.sync_dialog.work_failed(id, message.clone()) && is_useless {
@@ -2744,6 +2852,10 @@ impl RustScpApp {
                     }
                 }
                 AppEvent::CommandRefused { failure } => self.report_refusal(&failure),
+                AppEvent::SavedQueuesFound { session, queues } => {
+                    self.saved_queues_found(session, queues);
+                }
+                AppEvent::SavedQueuesTaken => self.saved_queues_taken(),
                 AppEvent::KeepUpToDateState { tab_id, active } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.keep_up_to_date = active;
@@ -3059,6 +3171,44 @@ impl RustScpApp {
         }
     }
 
+    fn go_home_active(&mut self) {
+        match self.active_pane {
+            ActivePane::Local => {
+                if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                    self.navigate_local(PathBuf::from(home), true);
+                }
+            }
+            ActivePane::Remote => {
+                let Some(tab) = self.active_tab().filter(|t| t.connected) else {
+                    return;
+                };
+                let home = tab
+                    .last_config
+                    .as_ref()
+                    .and_then(|c| c.initial_remote_dir.clone())
+                    .unwrap_or_else(|| "/".to_string());
+                self.navigate_remote(home, true);
+            }
+        }
+    }
+
+    fn go_root_active(&mut self) {
+        match self.active_pane {
+            ActivePane::Local => {
+                let root = self
+                    .active_tab()
+                    .and_then(|t| t.local_dir.ancestors().last().map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }));
+                self.navigate_local(root, true);
+            }
+            ActivePane::Remote => {
+                if self.active_tab().is_some_and(|t| t.connected) {
+                    self.navigate_remote("/".into(), true);
+                }
+            }
+        }
+    }
+
     fn go_parent_active(&mut self) {
         match self.active_pane {
             ActivePane::Local => {
@@ -3090,6 +3240,8 @@ impl RustScpApp {
             || !self.failed_edits.is_empty()
             || self.is_ending()
             || !self.reports.is_empty()
+            || self.is_asking_about_saved_queues()
+            || self.power.is_counting_down()
             || self.site_dialogs.any_open()
             || !self.overwrite_prompt.queue.is_empty()
             || self.fg_progress.open
@@ -3101,6 +3253,7 @@ impl RustScpApp {
             || self.genurl_dialog.open
             || self.prefs_dialog.open
             || self.sync_dialog.open
+            || self.sync_profiles.is_asking()
             || self.multi_editor.open
             || self.props_dialog.open
             || self.console_dialog.open
@@ -3504,40 +3657,12 @@ impl RustScpApp {
 
         // Ctrl+H: Home directory
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::H)) {
-            match self.active_pane {
-                ActivePane::Local => {
-                    if let Ok(home) =
-                        std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
-                    {
-                        self.navigate_local(PathBuf::from(home), true);
-                    }
-                }
-                ActivePane::Remote if connected => {
-                    let home_remote = self
-                        .active_tab()
-                        .and_then(|t| t.last_config.as_ref().and_then(|c| c.initial_remote_dir.clone()))
-                        .unwrap_or_else(|| "/".to_string());
-                    self.navigate_remote(home_remote, true);
-                }
-                _ => {}
-            }
+            self.go_home_active();
         }
 
         // Ctrl+\: Root directory
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::Backslash)) {
-            match self.active_pane {
-                ActivePane::Local => {
-                    let root = self
-                        .active_tab()
-                        .and_then(|t| t.local_dir.ancestors().last().map(PathBuf::from))
-                        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }));
-                    self.navigate_local(root, true);
-                }
-                ActivePane::Remote if connected => {
-                    self.navigate_remote("/".into(), true);
-                }
-                _ => {}
-            }
+            self.go_root_active();
         }
 
         // Ctrl+W / Ctrl+Shift+D: Close Tab
@@ -4152,6 +4277,7 @@ impl RustScpApp {
         if let Some(command) = self.sync_dialog.open_for(tab_id, &local_root, &remote_root) {
             let _ = self.cmd_tx.send(command);
         }
+        self.list_sync_profiles();
     }
 
     fn open_console_dialog(&mut self) {
@@ -4313,10 +4439,11 @@ impl RustScpApp {
     }
 
     fn trigger_delete_selected(&mut self, pane: ActivePane) {
-        self.trigger_delete_with(pane, self.prefs.use_recycle_bin);
+        self.trigger_delete_with(pane, false);
     }
 
-    fn trigger_delete_with(&mut self, pane: ActivePane, use_trash: bool) {
+    /// `is_alternative`: the user has pressed Shift.
+    fn trigger_delete_with(&mut self, pane: ActivePane, is_alternative: bool) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -4353,12 +4480,17 @@ impl RustScpApp {
             tab_id,
             server,
             is_remote,
-            use_trash,
+            use_trash: self.prefs.use_recycle_bin != is_alternative,
+            for_good: is_alternative,
+            bin: None,
             items,
         });
     }
 
-    fn delete_or_ask(&mut self, pending: PendingDelete) {
+    fn delete_or_ask(&mut self, mut pending: PendingDelete) {
+        if pending.is_remote {
+            pending.bin = self.bin_for_deletion(pending.tab_id, pending.for_good);
+        }
         if !self.prefs.confirm_delete {
             self.execute_delete(pending);
             return;
@@ -4367,6 +4499,7 @@ impl RustScpApp {
             open: true,
             is_remote: pending.is_remote,
             use_trash: pending.use_trash && !pending.is_remote,
+            bin: pending.bin_notice(),
             item_names: pending
                 .items
                 .iter()
@@ -4386,9 +4519,15 @@ impl RustScpApp {
             return;
         };
         if pending.is_remote {
+            if pending.bin != self.bin_for_deletion(tab_id, pending.for_good) {
+                // The session was opened again with other settings, so the answer was about
+                // something else.
+                return self.delete_or_ask(pending);
+            }
             return self.start_remote_work(UiCommand::DeleteRemote {
                 id: Uuid::new_v4(),
                 tab_id,
+                deletion: pending.deletion(),
                 server: pending.server,
                 items: pending.items,
             });
@@ -5341,6 +5480,7 @@ impl RustScpApp {
                     self.open_sync_dialog();
                     ui.close();
                 }
+                self.show_profiles_menu(ui, txt);
                 let kutd_sc = if keep_active {
                     format!("{}  Ctrl+U", txt.badge_on)
                 } else {
@@ -5834,6 +5974,14 @@ impl RustScpApp {
                     .clicked()
                 {
                     self.navigate_remote("/".into(), true);
+                    ui.close();
+                }
+                let has_bin = self
+                    .active_tab()
+                    .is_some_and(|tab| tab.connected && tab.recycle_bin.is_some());
+                let label = txt.act_open_recycle_bin;
+                if icons::menu_item(ui, IconKind::Delete, label, "", has_bin).clicked() && has_bin {
+                    self.open_recycle_bin();
                     ui.close();
                 }
             });
@@ -6898,6 +7046,10 @@ impl RustScpApp {
                                     &mut tab.local_sort_asc,
                                     table_box_h,
                                     self.custom_cmd_store.list(),
+                                    PaneHistory {
+                                        back: !tab.local_back.is_empty(),
+                                        forward: !tab.local_forward.is_empty(),
+                                    },
                                     txt,
                                     colors,
                                 )
@@ -6929,6 +7081,10 @@ impl RustScpApp {
                             &mut tab.local_sort_asc,
                             table_box_h,
                             self.custom_cmd_store.list(),
+                            PaneHistory {
+                                back: !tab.local_back.is_empty(),
+                                forward: !tab.local_forward.is_empty(),
+                            },
                             txt,
                             colors,
                         )
@@ -7479,6 +7635,10 @@ impl RustScpApp {
                                     &mut tab.remote_sort_asc,
                                     table_box_h,
                                     self.custom_cmd_store.list(),
+                                    PaneHistory {
+                                        back: !tab.remote_back.is_empty(),
+                                        forward: !tab.remote_forward.is_empty(),
+                                    },
                                     txt,
                                     colors,
                                 )
@@ -7509,6 +7669,10 @@ impl RustScpApp {
                             &mut tab.remote_sort_asc,
                             table_box_h,
                             self.custom_cmd_store.list(),
+                            PaneHistory {
+                                back: !tab.remote_back.is_empty(),
+                                forward: !tab.remote_forward.is_empty(),
+                            },
                             txt,
                             colors,
                         )
@@ -7701,7 +7865,6 @@ impl RustScpApp {
             TableContextAction::CopyRemoteClipboard => self.trigger_copy_remote_to_clipboard(),
             TableContextAction::CopyLocalClipboard => self.copy_local_selected_to_clipboard(),
             TableContextAction::PasteClipboard => self.paste_clipboard_into_active_pane(),
-            TableContextAction::OpenBookmarks => self.open_bookmarks(),
             TableContextAction::FocusFilter => match pane {
                 ActivePane::Local => self.focus_local_filter = true,
                 ActivePane::Remote => self.focus_remote_filter = true,
@@ -7709,6 +7872,22 @@ impl RustScpApp {
             TableContextAction::ToggleHidden => {
                 self.toggle_hidden_files();
             }
+            TableContextAction::OpenDirectory => match pane {
+                ActivePane::Local => self.focus_local_path = true,
+                ActivePane::Remote => self.open_bookmarks(),
+            },
+            TableContextAction::GoParent => self.go_parent_active(),
+            TableContextAction::GoRoot => self.go_root_active(),
+            TableContextAction::GoHome => self.go_home_active(),
+            TableContextAction::GoBack => match pane {
+                ActivePane::Local => self.local_go_back(),
+                ActivePane::Remote => self.remote_go_back(),
+            },
+            TableContextAction::GoForward => match pane {
+                ActivePane::Local => self.local_go_forward(),
+                ActivePane::Remote => self.remote_go_forward(),
+            },
+            TableContextAction::AddBookmark => self.add_remote_bookmark(),
             TableContextAction::CustomCommand(cmd_id) => {
                 if let Some(cmd) = self
                     .custom_cmd_store
@@ -7912,25 +8091,8 @@ impl RustScpApp {
                 ui.separator();
                 ui.label(RichText::new(txt.queue_once_empty).small());
                 let prev_once = self.prefs.queue_once_empty;
-                let once_lbl = match self.prefs.queue_once_empty {
-                    QueueOnceEmptyAction::StayIdle => txt.fg_stay_idle,
-                    QueueOnceEmptyAction::Disconnect => txt.fg_disconnect,
-                };
-                egui::ComboBox::from_id_salt("queue_once_empty_combo")
-                    .width(120.0)
-                    .selected_text(RichText::new(once_lbl).small())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.prefs.queue_once_empty,
-                            QueueOnceEmptyAction::StayIdle,
-                            txt.fg_stay_idle,
-                        );
-                        ui.selectable_value(
-                            &mut self.prefs.queue_once_empty,
-                            QueueOnceEmptyAction::Disconnect,
-                            txt.fg_disconnect,
-                        );
-                    });
+                let (stored, power) = (&mut self.prefs.queue_once_empty, &mut self.power.wanted);
+                once_empty_combo(ui, "queue_once_empty_combo", 120.0, true, stored, power, txt);
                 if self.prefs.queue_once_empty != prev_once {
                     prefs_changed = true;
                 }
@@ -8979,7 +9141,8 @@ impl RustScpApp {
         show_overwrite_prompt_dialog(ctx, &mut self.overwrite_prompt, txt);
 
         // Foreground Transfer Progress Modal
-        match show_foreground_progress_dialog(ctx, &mut self.fg_progress, txt) {
+        let power = &mut self.power.wanted;
+        match show_foreground_progress_dialog(ctx, &mut self.fg_progress, power, txt) {
             ForegroundProgressAction::None => {}
             ForegroundProgressAction::Cancel(item_id) => self.cancel_foreground(item_id),
             ForegroundProgressAction::SetSpeed(item_id, speed_limit_bps) => {
@@ -8988,6 +9151,8 @@ impl RustScpApp {
             ForegroundProgressAction::ProceedInBackground => self.hide_foreground(),
         }
         self.render_reports(ctx, txt);
+        self.render_saved_queues(ctx, txt);
+        self.render_power_countdown(ctx, txt);
 
         // Keep Remote Directory Up to Date Dialog
         match show_keep_up_to_date_dialog(
@@ -9122,6 +9287,8 @@ impl RustScpApp {
                         server: found_on,
                         is_remote: true,
                         use_trash: false,
+                        for_good: false,
+                        bin: None,
                         items,
                     });
                 }
@@ -9232,6 +9399,8 @@ impl RustScpApp {
                 txt,
             );
         }
+        self.follow_sync_dialog();
+        self.render_profile_question(ctx, txt);
 
         // Multi-Tab Internal Editor window
         match show_multi_editor_window(ctx, &mut self.multi_editor, txt) {
@@ -9819,6 +9988,16 @@ impl eframe::App for RustScpApp {
         self.edited.close(None);
     }
 
+    /// Comes before every `ui`, which is not called while the window is minimized. Work goes on and
+    /// ends then, too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().visible()) == Some(false) {
+            self.drain_events();
+            self.follow_profile_wish();
+            self.follow_work(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -9835,6 +10014,8 @@ impl eframe::App for RustScpApp {
         }
 
         self.drain_events();
+        self.follow_profile_wish();
+        self.follow_work(&ctx);
         self.follow_other_windows(&ctx);
         if self.prefs.view_mode == ViewMode::Explorer {
             // Nothing may be done with files of the panel that is not there.
@@ -10176,61 +10357,118 @@ fn render_empty_space_context_menu(
     is_remote: bool,
     current_dir: &str,
     show_hidden: bool,
+    history: PaneHistory,
+    custom_cmds: &[CustomCommand],
     txt: &UiText,
 ) -> Option<TableContextAction> {
-    ui.set_min_width(235.0);
+    ui.set_min_width(248.0);
     let mut act = None;
-    if icons::menu_item(ui, IconKind::NewFolder, txt.act_new_directory, "F7", true).clicked() {
-        act = Some(TableContextAction::NewFolder);
-    }
-    if icons::menu_item(ui, IconKind::NewFile, txt.act_new_file, "Shift+F4", true).clicked() {
-        act = Some(TableContextAction::NewFile);
-    }
-    if is_remote {
-        if icons::menu_item(
-            ui,
-            IconKind::NewSymlink,
-            txt.act_new_symlink,
-            "Alt+F6",
-            true,
-        )
-        .clicked()
-        {
-            act = Some(TableContextAction::NewSymlink);
+    icons::submenu_item(ui, IconKind::FolderOpen, txt.menu_go_to, |ui| {
+        ui.set_min_width(235.0);
+        // The local panel has no bookmarks; there a directory is typed into the path box.
+        let open_key = if is_remote { "Ctrl+O" } else { "Ctrl+L" };
+        let open_label = if is_remote { txt.act_bookmarks } else { txt.act_open_directory };
+        if icons::menu_item(ui, IconKind::FolderOpen, open_label, open_key, true).clicked() {
+            act = Some(TableContextAction::OpenDirectory);
         }
-    } else if icons::menu_item(
-        ui,
-        IconKind::ExternalOpen,
-        txt.act_open_in_explorer,
-        "",
-        true,
-    )
-    .clicked()
-    {
-        act = Some(TableContextAction::OpenLocal(PathBuf::from(current_dir)));
-    }
-    if icons::menu_item(ui, IconKind::Clipboard, txt.act_paste_clip, "Ctrl+V", true).clicked() {
-        act = Some(TableContextAction::PasteClipboard);
-    }
+        ui.separator();
+        if icons::menu_item(ui, IconKind::FolderUp, txt.act_parent_dir, "Backspace", true).clicked()
+        {
+            act = Some(TableContextAction::GoParent);
+        }
+        if icons::menu_item(ui, IconKind::Folder, txt.act_root_dir, "Ctrl+\\", true).clicked() {
+            act = Some(TableContextAction::GoRoot);
+        }
+        if icons::menu_item(ui, IconKind::Home, txt.act_home_dir, "Ctrl+H", true).clicked() {
+            act = Some(TableContextAction::GoHome);
+        }
+        ui.separator();
+        if icons::menu_item(ui, IconKind::Back, txt.act_back, "Alt+Left", history.back).clicked() {
+            act = Some(TableContextAction::GoBack);
+        }
+        if icons::menu_item(ui, IconKind::Forward, txt.act_forward, "Alt+Right", history.forward)
+            .clicked()
+        {
+            act = Some(TableContextAction::GoForward);
+        }
+        if act.is_some() {
+            ui.close();
+        }
+    });
     if icons::menu_item(ui, IconKind::Refresh, txt.act_refresh, "Ctrl+R", true).clicked() {
         act = Some(TableContextAction::Refresh);
     }
-    ui.separator();
     if is_remote
-        && icons::menu_item(ui, IconKind::Bookmark, txt.act_bookmarks, "Ctrl+O", true).clicked()
+        && icons::menu_item(ui, IconKind::Bookmark, txt.act_add_bookmark, "Ctrl+B", true).clicked()
     {
-        act = Some(TableContextAction::OpenBookmarks);
+        act = Some(TableContextAction::AddBookmark);
     }
     if icons::menu_item(ui, IconKind::Find, txt.filter_hint, "Ctrl+Alt+F", true).clicked() {
         act = Some(TableContextAction::FocusFilter);
     }
+    let path_key = if is_remote { "Ctrl+]" } else { "Ctrl+[" };
+    if icons::menu_item(ui, IconKind::Clipboard, txt.act_copy_path, path_key, true).clicked() {
+        act = Some(TableContextAction::CopyPath(current_dir.to_string()));
+    }
+    ui.separator();
+    icons::submenu_item(ui, IconKind::NewFile, txt.menu_new, |ui| {
+        ui.set_min_width(215.0);
+        if icons::menu_item(ui, IconKind::NewFolder, txt.act_new_directory, "F7", true).clicked() {
+            act = Some(TableContextAction::NewFolder);
+            ui.close();
+        }
+        if icons::menu_item(ui, IconKind::NewFile, txt.act_new_file, "Shift+F4", true).clicked() {
+            act = Some(TableContextAction::NewFile);
+            ui.close();
+        }
+        if is_remote
+            && icons::menu_item(ui, IconKind::NewSymlink, txt.act_new_symlink, "Alt+F6", true)
+                .clicked()
+        {
+            act = Some(TableContextAction::NewSymlink);
+            ui.close();
+        }
+    });
+    if icons::menu_item(ui, IconKind::Clipboard, txt.act_paste_clip, "Ctrl+V", true).clicked() {
+        act = Some(TableContextAction::PasteClipboard);
+    }
+    icons::submenu_item(ui, IconKind::CustomCmd, txt.act_static_commands, |ui| {
+        ui.set_min_width(235.0);
+        // Those that take no files, so they make sense without a selection.
+        let mut any_cmd = false;
+        for cmd in custom_cmds.iter().filter(|c| {
+            c.remote == is_remote && !rscp_core::custom_command_needs_files(&c.command)
+        }) {
+            any_cmd = true;
+            if icons::menu_item(ui, IconKind::CustomCmd, &cmd.name, &cmd.shortcut, true).clicked() {
+                act = Some(TableContextAction::CustomCommand(cmd.id));
+                ui.close();
+            }
+        }
+        if any_cmd {
+            ui.separator();
+        }
+        if icons::menu_item(ui, IconKind::Settings, txt.act_customize, "", true).clicked() {
+            act = Some(TableContextAction::OpenCustomCommands);
+            ui.close();
+        }
+    });
+    ui.separator();
+    if !is_remote
+        && icons::menu_item(
+            ui,
+            IconKind::ExternalOpen,
+            txt.act_open_in_explorer,
+            "Ctrl+Alt+E",
+            true,
+        )
+        .clicked()
+    {
+        act = Some(TableContextAction::OpenLocal(PathBuf::from(current_dir)));
+    }
     let hidden_badge = if show_hidden { "✓  Ctrl+Alt+H" } else { "Ctrl+Alt+H" };
     if icons::menu_item(ui, IconKind::View, txt.pref_show_hidden, hidden_badge, true).clicked() {
         act = Some(TableContextAction::ToggleHidden);
-    }
-    ui.separator();
-    if icons::menu_item(ui, IconKind::Clipboard, txt.act_copy_path, "", true).clicked() {
-        act = Some(TableContextAction::CopyPath(current_dir.to_string()));
     }
     act
 }
@@ -10251,6 +10489,7 @@ fn render_file_table(
     sort_asc: &mut bool,
     total_height: f32,
     custom_cmds: &[CustomCommand],
+    history: PaneHistory,
     txt: &UiText,
     colors: ThemeColors,
 ) -> TableResult {
@@ -10474,6 +10713,8 @@ fn render_file_table(
                             is_remote,
                             current_dir,
                             show_hidden,
+                            history,
+                            custom_cmds,
                             txt,
                         ) {
                             res.context_action = Some(action);
@@ -10708,9 +10949,15 @@ fn render_file_table(
             res.clicked_any = true;
         }
         empty_resp.context_menu(|ui| {
-            if let Some(action) =
-                render_empty_space_context_menu(ui, is_remote, current_dir, show_hidden, txt)
-            {
+            if let Some(action) = render_empty_space_context_menu(
+                ui,
+                is_remote,
+                current_dir,
+                show_hidden,
+                history,
+                custom_cmds,
+                txt,
+            ) {
                 res.context_action = Some(action);
                 ui.close();
             }

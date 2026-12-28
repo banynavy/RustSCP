@@ -263,6 +263,12 @@ pub struct SiteEntry {
     pub remember_last_dir: bool,
     #[serde(default)]
     pub aws_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recycle_deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recycle_overwritten: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recycle_bin_path: String,
     /// Set by the imports: the source has a password of this site that could not be taken over.
     #[serde(skip)]
     pub password_lost: bool,
@@ -618,6 +624,9 @@ impl SiteEntry {
             sync_browsing_on_connect: config.sync_browsing_on_connect,
             remember_last_dir: config.remember_last_dir,
             aws_profile: config.aws_profile.clone(),
+            recycle_deleted: config.recycle_deleted,
+            recycle_overwritten: config.recycle_overwritten,
+            recycle_bin_path: config.recycle_bin_path.clone(),
             password_lost: false,
             login_guessed: false,
         })
@@ -844,6 +853,9 @@ impl SiteEntry {
             remember_last_dir: self.remember_last_dir,
             color_hex: self.color_hex.clone(),
             aws_profile: self.aws_profile.clone(),
+            recycle_deleted: self.recycle_deleted,
+            recycle_overwritten: self.recycle_overwritten,
+            recycle_bin_path: self.recycle_bin_path.clone(),
         })
     }
 }
@@ -930,6 +942,20 @@ pub(crate) fn rekey_sites(
     Ok(result)
 }
 
+/// A recycle bin that is not used is not written, as in the sites: earlier versions do not know it.
+fn serialize_template<S: serde::Serializer>(
+    template: &Option<SessionConfig>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(template).map_err(serde::ser::Error::custom)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|name, value| {
+            !name.starts_with("recycle_") || (*value != false && *value != "")
+        });
+    }
+    value.serialize(serializer)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct SiteFile {
     #[serde(default)]
@@ -942,7 +968,7 @@ pub(crate) struct SiteFile {
     pub shared_bookmarks: Vec<String>,
     #[serde(default)]
     pub shared_location_profiles: Vec<LocationProfile>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_template")]
     pub default_site_template: Option<SessionConfig>,
     #[serde(default)]
     pub master_password_verifier: Option<EncryptedBlob>,
@@ -1001,6 +1027,7 @@ const COUPLED_SITE_FIELDS: &[&[&str]] = &[
     ],
     &["proxy", "encrypted_proxy_password"],
     &["ssh_tunnel", "encrypted_tunnel_secret"],
+    &["recycle_deleted", "recycle_overwritten", "recycle_bin_path"],
 ];
 
 /// Applies what was changed here from `base` to `ours` to the site that another window has saved.
@@ -1011,7 +1038,13 @@ fn merge_site(base: &SiteEntry, ours: &SiteEntry, theirs: &SiteEntry) -> SiteEnt
     let same_login_kind = ours.auth_kind == theirs.auth_kind;
 
     let mut merged = theirs_json.clone();
-    for (field, value) in ours_json.as_object().into_iter().flatten() {
+    // A setting that is not used is left out, so the fields of both are needed.
+    let fields: std::collections::BTreeSet<&String> = [&ours_json, &theirs_json]
+        .into_iter()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(|object| object.keys())
+        .collect();
+    for field in fields {
         let field = field.as_str();
         let take = match COUPLED_SITE_FIELDS.iter().find(|g| g.contains(&field)) {
             Some(group) => group.iter().any(|f| changed(f)),
@@ -1023,7 +1056,13 @@ fn merge_site(base: &SiteEntry, ours: &SiteEntry, theirs: &SiteEntry) -> SiteEnt
             && !theirs_json[field].is_null()
             && same_login_kind;
         if take && !newer_secret {
-            merged[field] = value.clone();
+            match (ours_json.get(field), merged.as_object_mut()) {
+                (Some(value), _) => merged[field] = value.clone(),
+                (None, Some(object)) => {
+                    object.remove(field);
+                }
+                (None, None) => {}
+            }
         }
     }
     let Ok(mut merged) = serde_json::from_value::<SiteEntry>(merged) else {
@@ -2434,6 +2473,45 @@ mod tests {
     }
 
     #[test]
+    fn turning_off_the_recycle_bin_is_merged_and_an_unused_one_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sites.json");
+        let config = SessionConfig {
+            name: "web".into(),
+            host: "h".into(),
+            recycle_deleted: true,
+            recycle_overwritten: true,
+            recycle_bin_path: "/bin".into(),
+            ..Default::default()
+        };
+        let vault = Vault::new_locked();
+        let mut first = SiteStore::load(&path).unwrap();
+        first.upsert(SiteEntry::from_config(&config, "", &vault).unwrap()).unwrap();
+        first.save().unwrap();
+
+        let mut second = SiteStore::load(&path).unwrap();
+        let mut noted = first.find_by_name("web").unwrap().clone();
+        noted.note = "of the first".into();
+        first.upsert(noted).unwrap();
+        first.save().unwrap();
+        let mut off = second.find_by_name("web").unwrap().clone();
+        off.recycle_deleted = false;
+        off.recycle_overwritten = false;
+        off.recycle_bin_path.clear();
+        second.upsert(off).unwrap();
+        second.set_default_site_template(Some(SessionConfig::default()));
+        second.save().unwrap();
+
+        let saved = SiteStore::load(&path).unwrap();
+        let web = saved.find_by_name("web").unwrap();
+        assert_eq!(web.note, "of the first");
+        assert!(!web.recycle_deleted && !web.recycle_overwritten);
+        assert_eq!(web.recycle_bin_path, "");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("recycle_"));
+        assert!(saved.default_site_template().is_some());
+    }
+
+    #[test]
     fn default_site_template_never_stores_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sites.json");
@@ -2484,7 +2562,8 @@ mod tests {
         assert_eq!(tpl.username, "deploy");
         assert!(matches!(
             &tpl.auth,
-            AuthMethod::PrivateKey { path, passphrase: None } if path.ends_with("id_ed25519")
+            AuthMethod::PrivateKey { path, passphrase: None }
+                if path.to_string_lossy().ends_with("id_ed25519")
         ));
         assert!(matches!(
             &tpl.proxy,

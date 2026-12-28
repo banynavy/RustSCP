@@ -44,14 +44,18 @@ Phiên bản tái thiết kế hoàn chỉnh của **WinSCP** viết bằng **Ru
   - **Kéo thả hai chiều với Explorer**: kéo từ khung Remote thả thẳng vào thư mục hoặc Desktop. Explorer đọc tệp trực tiếp từ máy chủ, không tải tạm trước, giữ cây thư mục và ngày giờ.
   - **Transfer Queue 7 cột**: tạm dừng giữa chừng (mid-transfer pause), đổi thứ tự ưu tiên (▲/▼), hủy từng mục. Với FTP/FTPS, hàng đợi tự mở thêm kết nối để khung duyệt không phải chờ; máy chủ không cho thêm kết nối thì dùng chung kết nối chính. Đồng bộ, Keep up to Date và truyền tiền cảnh vẫn dùng kết nối chính.
   - Hủy giữa chừng thì phần đã tải nằm lại dưới dạng `.filepart` để lần sau chép tiếp.
+  - **Hàng đợi không mất khi thoát hay sập**: các lượt chưa xong được ghi vào thư mục `queue` của cấu hình (không có mật khẩu). Lần sau nối vào đúng máy chủ và tài khoản đó, chương trình hỏi chạy tiếp, bỏ, hay để sau. Tệp đã sang đủ không truyền lại; tệp dở được hoàn tất sau khi so nội dung; tệp khác nội dung vẫn được hỏi như thường. Tắt được ở **Tùy chỉnh**.
+  - **Báo khi xong**: cửa sổ đang ở phía sau mà truyền hoặc đồng bộ xong thì có thông báo của hệ điều hành và nháy trên thanh tác vụ. "Khi hết hàng đợi" có thêm **Ngủ** và **Tắt máy**: chỉ có hiệu lực một lần, đếm ngược 60 giây và hủy được; còn tài liệu chưa lưu thì không tắt máy, và cửa sổ RustSCP khác còn việc thì chờ.
   - **Console & SSH Terminal**: chạy lệnh trong đúng thư mục remote hiện tại (`cwd`), hỗ trợ `cd`, lịch sử lệnh phím ↑/↓, kết quả hiện dần, không giới hạn thời gian, có nút **Stop**, gợi ý khi chạy lệnh interactive (`top`), và nút **Open SSH Terminal** mở terminal PTY thật của hệ điều hành. Nút này từ chối kèm lý do khi terminal ngoài không đi đúng đường của site: site qua proxy, khóa `.ppk` mà terminal không phải PuTTY, hoặc PuTTY với site dùng SSH tunnel.
   - **Lệnh tùy chỉnh**: `!` và `!.` chạy mỗi tệp một lần, `!&` chạy một lần cho mọi tệp; tên tệp được thoát theo dấu nháy của lệnh. Chỉ chạy cho mục đang chọn và đang hiện trong khung; ô "Áp dụng cho thư mục" quyết định có lấy cả thư mục hay không.
+  - **Thùng rác phía máy chủ** (theo từng site, **Cài đặt nâng cao**): tệp bị xóa và bản cũ của tệp bị ghi đè được chuyển vào một thư mục trên máy chủ, tên có thêm ngày giờ như WinSCP (`báo cáo-20261228-135415.txt`). `Shift+F8` xóa hẳn. Không chuyển được vào thùng thì tệp giữ nguyên và báo lỗi, không xóa và không ghi đè. Áp dụng cho cả tệp lưu từ trình soạn thảo, đồng bộ, Keep up to Date, script và `rscp sync`; đồng bộ không bao giờ đụng tới chính thư mục thùng.
+  - **Hồ sơ đồng bộ**: lưu cặp thư mục, chiều, bộ lọc, độ lệch múi giờ dưới một tên; mở lại từ hộp Đồng bộ hoặc menu. Chọn từ menu thì chương trình nối vào site rồi chỉ so sánh; bạn xem danh sách rồi mới bấm Đồng bộ. Dòng lệnh dùng chung: `rscp sync --profile <tên>`.
   - Đầy đủ Find Files, Bookmarks, Synchronize Checklist, Keep Remote Directory up to Date, Internal/External Editor, Chmod/Properties & Checksum. Đổi quyền nhiều tệp: ô có gạch ngang nghĩa là giữ nguyên quyền của từng tệp. Xóa, chuyển và đổi quyền trên máy chủ dừng được giữa chừng; phần đã làm không được hoàn tác.
 
 ## Khác biệt đã biết so với WinSCP gốc
 
 - Kéo tệp từ khung Remote ra ngoài (Windows) luôn là **sao chép**, chế độ Binary. Chương trình nhận phải hiểu "tệp ảo" như Explorer; chương trình chỉ nhận đường dẫn tệp có sẵn thì dùng `Ctrl+C` rồi dán.
-- Chưa có: thẻ Local–Local, preset truyền tệp có tên kèm quy tắc tự chọn, màu theo loại tệp, thùng rác phía máy chủ, mã hóa tệp (`EncryptKey`), xác thực GSSAPI, WebDAV Digest/NTLM, chứng thư TLS phía máy khách.
+- Chưa có: thẻ Local–Local, preset truyền tệp có tên kèm quy tắc tự chọn, màu theo loại tệp, mã hóa tệp (`EncryptKey`), xác thực GSSAPI, WebDAV Digest/NTLM, chứng thư TLS phía máy khách.
 - Chế độ Explorer dùng phím tắt của Commander.
 - Tải một liên kết tới thư mục thì tải nội dung thư mục đích (WinSCP bỏ qua). Chuyển (`F6`) liên kết như vậy chỉ sao chép và giữ nguồn.
 - Bộ lọc tệp áp cả cho mục bạn chọn trực tiếp; mục bị bỏ qua có dòng `Skipped` trong nhật ký. Mục bị ô lọc hoặc thiết lập tệp ẩn che đi thì rời khỏi lựa chọn.
@@ -64,8 +68,10 @@ Phiên bản tái thiết kế hoàn chỉnh của **WinSCP** viết bằng **Ru
 - Đổi giao thức trong hộp Đăng nhập chỉ đổi cổng khi ô cổng trống hoặc đang là cổng mặc định của giao thức cũ.
 - Đường dẫn khóa và thư mục cục bộ của site có thể chứa biến dạng `%USERPROFILE%` (Windows). Biến được mở rộng lúc dùng, chữ lưu trong site giữ nguyên.
 - Đồng bộ có so thời gian luôn giữ thời gian sửa đổi của tệp, kể cả khi thiết lập truyền tắt nó. Chỉ so kích thước thì theo thiết lập truyền.
-- Ô "Độ lệch múi giờ" khi đồng bộ được tính cả lúc đặt giờ cho tệp vừa truyền, nên lần sau không truyền lại. Bản 0.1.2 trở về trước không tính, và đồng bộ hai chiều có thể chép bản cũ đè lên bản vừa sửa. Keep up to Date có ô riêng, điền sẵn theo hộp Đồng bộ của cùng thẻ; lệnh `synchronize` và `rscp sync` không có độ lệch này, nên đừng dùng chúng trên cùng thư mục. Lần đồng bộ đầu tiên bằng bản này có độ lệch khác 0 thì nên bấm xem trước và kiểm danh sách.
+- Ô "Độ lệch múi giờ" khi đồng bộ được tính cả lúc đặt giờ cho tệp vừa truyền, nên lần sau không truyền lại. Bản 0.1.2 trở về trước không tính, và đồng bộ hai chiều có thể chép bản cũ đè lên bản vừa sửa. Keep up to Date có ô riêng, điền sẵn theo hộp Đồng bộ của cùng thẻ; `rscp sync` có `--time-offset <giây>`, hoặc lấy từ hồ sơ. Lệnh `synchronize` của script không có độ lệch này, nên đừng dùng nó trên cùng thư mục. Lần đồng bộ đầu tiên bằng bản này có độ lệch khác 0 thì nên bấm xem trước và kiểm danh sách.
 - Phần truyền dở chỉ được truyền tiếp với đúng máy chủ và tài khoản đã bắt đầu.
+- Hàng đợi được giữ lại chỉ gồm lượt truyền trong hàng đợi. Lượt có cửa sổ tiến độ, đồng bộ, lệnh đang chạy và lượt đã báo lỗi thì không. Trả lời "Ghi đè tất cả" của lần trước không được nhớ.
+- Thùng rác phía máy chủ: thùng ghi bằng đường dẫn tương đối thì tính từ thư mục nhà của tài khoản; máy chủ không cho biết thư mục nhà thì phải ghi đường dẫn tuyệt đối. Trên S3, thư mục được chuyển từng tệp nên lâu hơn. Tài khoản chỉ có quyền ghi thì không dùng được thùng cho tệp ghi đè. Chương trình không tự dọn thùng. Chính thư mục thùng và thư mục chứa nó chỉ xóa được bằng `Shift+F8`; thùng không được là `/` hay thư mục nhà. Chuyển (`F6`) từ máy chủ về máy này thì xóa hẳn nguồn, vì bản đủ đã ở máy này. Đồng bộ một thư mục qua liên kết mà thùng nằm trong thư mục thật thì chương trình không nhận ra thùng; hãy ghi hai đường dẫn cùng một kiểu.
 - S3 không giữ ngày sửa tệp. WebDAV giữ được nếu máy chủ cho đặt giờ; không thì đồng bộ hai chiều có thể tải ngược tệp về, như WinSCP.
 - `Enter` không trả lời thay ở ba chỗ, phải bấm nút: chấp nhận khóa máy chủ, thoát khi còn tài liệu chưa lưu, dừng lượt truyền đang chạy. Câu hỏi tự hiện lên bỏ qua phím trong 0,25 giây đầu. Đang mở hộp thoại mà bấm chuột vào bảng tệp thì hộp chỉ còn nhận `Esc`, tới khi bấm lại vào hộp. Hộp Thuộc tính và Lệnh tùy chỉnh chưa có nút mặc định cho `Enter`.
 - Lệnh tùy chỉnh: `!.` đứng trước chữ hoặc số là tên tệp cộng phần đuôi (`!.bak`), còn lại là tên bỏ đuôi. `!/` không có dấu `/` ở cuối. Chưa hỗ trợ `!s`, `!e`, `!@`, `!u`, `!p`, `!k`, `!#`, `!n`, `!^!` và mẫu `` !`lệnh` ``; gặp thì báo lỗi, không chạy.
@@ -81,6 +87,7 @@ Phiên bản tái thiết kế hoàn chỉnh của **WinSCP** viết bằng **Ru
 - Script viết cho 0.1.1 cần xem lại nếu nó đọc kết quả in ra: `ls`, `stat` và `/xmllog` nay theo định dạng của WinSCP, `put`/`get` thư mục và `synchronize` in thêm một dòng cho mỗi tệp.
 - Script viết cho 0.1.2 cần xem lại nếu nó mở phiên kèm thư mục chưa có: `open` nay báo lỗi ngay và nêu tên thư mục, như WinSCP. Với S3, điều này cũng áp dụng cho "thư mục" chưa có tệp nào; hãy mở phiên ở bucket rồi `put` tới đường dẫn đầy đủ. Bucket không tồn tại thì tới lệnh sau mới lộ ra. Tài khoản S3 chỉ có quyền ghi vẫn mở được phiên.
 - Site đã nhập từ WinSCP, PuTTY hoặc FileZilla bằng bản cũ không tự đổi khoảng giữ kết nối và kiểu mã hóa FTP; hãy nhập lại và chọn ghi đè, hoặc sửa tay. Tệp truyền dở do 0.1.2 để lại được truyền lại từ đầu.
+- Từ bản 0.2.0: ba thiết lập thùng rác của WinSCP được nhập từ `WinSCP.ini`. Site đã nhập bằng bản cũ thì nhập lại và chọn ghi đè, hoặc đặt tay. Bản cũ đọc được `sites.json` của 0.2.0 nhưng không biết thùng rác, nên sẽ xóa hẳn.
 - Nếu sau khi nâng cấp bạn đặt hoặc đổi Master Password thì bản sao trên cũng được mã hóa lại bằng Master Password đó.
 
 ## Chạy theo lịch và trong script
@@ -98,6 +105,8 @@ Phiên bản tái thiết kế hoàn chỉnh của **WinSCP** viết bằng **Ru
 - `sites.json` không đọc được: có cảnh báo, chỉ lệnh `open` bằng tên site báo lỗi, script dùng URL vẫn chạy.
 - Mất kết nối, đăng nhập hỏng và lệnh sai luôn cho mã 1.
 - `rscp sync` chép tiếp khi một tệp lỗi. Lượt đó không xóa gì và trả mã 1.
+- `rscp sync --list-profiles` liệt kê hồ sơ đồng bộ; `rscp sync --profile <tên>` chạy một hồ sơ, thêm `--dry-run` để chỉ xem. Site của hồ sơ có mật khẩu và kho đặt Master Password thì thêm `--master-password-file <tệp>`.
+- Thùng rác phía máy chủ trong script: `-rawsettings DeleteToRecycleBin=1 OverwrittenToRecycleBin=1 RecycleBinPath=<thư mục>`, hoặc mở bằng site đã đặt sẵn. `rm`, `rmdir`, `put`, `synchronize` và `keepuptodate` đều theo.
 
 ## Cấu hình portable
 
@@ -140,8 +149,12 @@ iscc .\deployment\RustSCP.iss
 ```bash
 # macOS / Linux: tạo gói portable .tar.gz trong dist/
 chmod +x ./scripts/package-unix.sh
-./scripts/package-unix.sh 0.1.3
+./scripts/package-unix.sh 0.2.0
 ```
+
+## GitHub Actions
+
+`.github/workflows/rustscp.yml` chạy clippy và toàn bộ test trên Windows, Linux và macOS mỗi khi `rustscp/` đổi. Chạy tay hoặc đẩy nhãn `rustscp-v<phiên bản>` thì có thêm gói cho ba hệ điều hành trong mục Artifacts của lần chạy; không có gì được tự đăng lên Releases.
 
 ## Cụm server Docker tuỳ chọn cho kiểm thử ngoài
 

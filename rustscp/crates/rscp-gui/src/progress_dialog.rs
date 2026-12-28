@@ -12,6 +12,7 @@ use rscp_core::{
     format_size, OverwriteChoice, SyncCriterion, SyncDirection, SyncOptions, TransferDirection,
     TransferOptions, TransferProgress, TransferStatus,
 };
+use rscp_win_shell::PowerAction;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -154,7 +155,7 @@ fn format_duration_hms(total_secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-fn direction_meta(dir: TransferDirection, txt: &UiText) -> (IconKind, &'static str, Color32) {
+pub(crate) fn direction_meta(dir: TransferDirection, txt: &UiText) -> (IconKind, &'static str, Color32) {
     match dir {
         TransferDirection::Upload => (
             IconKind::Upload,
@@ -540,9 +541,56 @@ fn speed_limit_label(kb: u64, txt: &UiText) -> String {
     }
 }
 
+/// Label of [`once_empty_combo`].
+fn once_empty_label(
+    stored: QueueOnceEmptyAction,
+    power: Option<PowerAction>,
+    txt: &UiText,
+) -> &'static str {
+    match (power, stored) {
+        (Some(PowerAction::Suspend), _) => txt.po_sleep,
+        (Some(PowerAction::ShutDown), _) => txt.po_shut_down,
+        (None, QueueOnceEmptyAction::StayIdle) => txt.fg_stay_idle,
+        (None, QueueOnceEmptyAction::Disconnect) => txt.fg_disconnect,
+    }
+}
+
+/// What is done when transfers have ended. `power` is for the whole computer and only once, so it is
+/// not a part of the setting.
+pub(crate) fn once_empty_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    is_small: bool,
+    stored: &mut QueueOnceEmptyAction,
+    power: &mut Option<PowerAction>,
+    txt: &UiText,
+) {
+    let mut shown = RichText::new(once_empty_label(*stored, *power, txt));
+    if is_small {
+        shown = shown.small();
+    }
+    egui::ComboBox::from_id_salt(id).width(width).selected_text(shown).show_ui(ui, |ui| {
+        for action in [QueueOnceEmptyAction::StayIdle, QueueOnceEmptyAction::Disconnect] {
+            let is_chosen = power.is_none() && *stored == action;
+            if ui.selectable_label(is_chosen, once_empty_label(action, None, txt)).clicked() {
+                (*stored, *power) = (action, None);
+            }
+        }
+        for action in [PowerAction::Suspend, PowerAction::ShutDown] {
+            let label = once_empty_label(*stored, Some(action), txt);
+            let entry = ui.selectable_label(*power == Some(action), label);
+            if entry.on_hover_text(txt.po_once_hint).clicked() {
+                *power = Some(action);
+            }
+        }
+    });
+}
+
 pub fn show_foreground_progress_dialog(
     ctx: &egui::Context,
     state: &mut ForegroundProgressState,
+    power: &mut Option<PowerAction>,
     txt: &UiText,
 ) -> ForegroundProgressAction {
     if !state.open {
@@ -779,25 +827,8 @@ pub fn show_foreground_progress_dialog(
                     ui.end_row();
 
                     ui.label(txt.fg_once_finished);
-                    let once_label = match state.once_finished {
-                        QueueOnceEmptyAction::StayIdle => txt.fg_stay_idle,
-                        QueueOnceEmptyAction::Disconnect => txt.fg_disconnect,
-                    };
-                    egui::ComboBox::from_id_salt("fg_once_finished_combo")
-                        .width(190.0)
-                        .selected_text(once_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.once_finished,
-                                QueueOnceEmptyAction::StayIdle,
-                                txt.fg_stay_idle,
-                            );
-                            ui.selectable_value(
-                                &mut state.once_finished,
-                                QueueOnceEmptyAction::Disconnect,
-                                txt.fg_disconnect,
-                            );
-                        });
+                    let id = "fg_once_finished_combo";
+                    once_empty_combo(ui, id, 190.0, false, &mut state.once_finished, power, txt);
                     ui.end_row();
                 });
 
@@ -1138,6 +1169,7 @@ pub fn show_keep_up_to_date_dialog(
                         sync_on_start: state.sync_on_start,
                         timestamps_only: false,
                         newer_only: false,
+                        remote_bin: None,
                     };
                     action = KeepUpToDateDialogAction::Start {
                         tab_id: effective_tab,

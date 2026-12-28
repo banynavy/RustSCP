@@ -11,6 +11,7 @@ pub mod names;
 pub mod proxy;
 pub mod queue;
 pub mod reconnect;
+pub mod recycle;
 pub mod report;
 pub mod sync;
 pub mod tls_pin;
@@ -52,8 +53,12 @@ pub use model::{
 };
 pub use names::{decode_name, encode_name, has_raw_bytes};
 pub use proxy::connect_tcp_through_proxy;
-pub use queue::{QueueItemSnapshot, QueueTaskKind, SessionNoticeFn, TransferBatch, TransferQueue, UnfinishedItem};
+pub use queue::{
+    QueueItemSnapshot, QueueTaskKind, SavedQueueItem, SessionNoticeFn, TransferBatch, TransferQueue,
+    UnfinishedItem,
+};
 pub use reconnect::ReconnectingFileSystem;
+pub use recycle::RecycleBin;
 pub use report::{ItemAction, ItemReport};
 pub use sync::{
     DeleteLocalFn, IncompleteFile, IncompleteSide, KeepUpToDateWatcher, ScannedDir,

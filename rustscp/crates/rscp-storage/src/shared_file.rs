@@ -16,12 +16,16 @@ pub(crate) const LOCK_LIMIT: Duration = Duration::from_secs(5);
 pub(crate) const DAMAGED_SUFFIX: &str = "damaged-";
 
 /// Keeps other processes from writing a file, see [`lock_for_writing`].
-pub(crate) struct FileLock(File);
+pub(crate) struct FileLock {
+    file: File,
+    /// Others are kept out. Some network drives have no locks.
+    pub is_exclusive: bool,
+}
 
 impl Drop for FileLock {
     fn drop(&mut self) {
         // Windows may take a while to release the lock of a file that was only closed.
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
 }
 
@@ -47,16 +51,23 @@ pub(crate) fn lock_for_writing(path: &Path, limit: Duration) -> StorageResult<Fi
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(FileLock(file)),
+            Ok(()) => {
+                return Ok(FileLock {
+                    file,
+                    is_exclusive: true,
+                });
+            }
             Err(TryLockError::WouldBlock) if start.elapsed() < limit => {
                 sleep(Duration::from_millis(50));
             }
             Err(TryLockError::WouldBlock) => return Err(StorageError::Busy(path.to_path_buf())),
             Err(TryLockError::Error(error)) => {
-                // Some network drives have no locks. Merging works there too, just not at the very
-                // same moment.
+                // Merging works there too, just not at the very same moment.
                 tracing::warn!(path = %path.display(), %error, "Cannot lock the file");
-                return Ok(FileLock(file));
+                return Ok(FileLock {
+                    file,
+                    is_exclusive: false,
+                });
             }
         }
     }

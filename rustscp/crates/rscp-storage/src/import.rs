@@ -659,6 +659,9 @@ pub fn import_winscp_ini_with(
             remember_last_dir: winscp_bool(map, "UpdateDirectories", true),
             color_hex: winscp_color_hex(map),
             aws_profile,
+            recycle_deleted: winscp_bool(map, "DeleteToRecycleBin", false),
+            recycle_overwritten: winscp_bool(map, "OverwrittenToRecycleBin", false),
+            recycle_bin_path: winscp_string(map, "RecycleBinPath").unwrap_or_default(),
             ..Default::default()
         };
 
@@ -2231,6 +2234,27 @@ S3Profile=work
         assert_eq!(sites[3].s3_region, None);
         assert_eq!(sites[4].aws_profile.as_deref(), Some("env"));
         assert_eq!(sites[5].aws_profile, None);
+    }
+
+    #[test]
+    fn winscp_ini_imports_the_recycle_bin() {
+        let vault = Vault::from_master_password("test");
+        let ini = r#"
+[Sessions\Binned]
+HostName=a.local
+DeleteToRecycleBin=1
+OverwrittenToRecycleBin=1
+RecycleBinPath=/tmp/th%C3%B9ng%20r%C3%A1c
+
+[Sessions\Plain]
+HostName=b.local
+"#;
+        let sites = import_winscp_ini(ini, &vault).unwrap();
+        let bin = |site: &SiteEntry| {
+            (site.recycle_deleted, site.recycle_overwritten, site.recycle_bin_path.clone())
+        };
+        assert_eq!(bin(&sites[0]), (true, true, "/tmp/th\u{f9}ng r\u{e1}c".to_string()));
+        assert_eq!(bin(&sites[1]), (false, false, String::new()));
     }
 
     #[test]

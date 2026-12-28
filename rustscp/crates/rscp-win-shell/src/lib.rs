@@ -1,3 +1,6 @@
+mod notify;
+mod power;
+
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -50,6 +53,29 @@ pub fn copy_files_to_clipboard_hdrop(paths: &[PathBuf]) -> WinShellResult<()> {
 /// Move a local file or directory to the OS Recycle Bin / Trash.
 pub fn move_to_trash(path: &Path) -> WinShellResult<()> {
     imp::move_to_trash(path)
+}
+
+/// What the computer does when all work is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Suspend,
+    ShutDown,
+}
+
+/// Begins it and returns. Programs with unsaved documents can stop the shutdown.
+pub fn start_power_action(action: PowerAction) -> WinShellResult<()> {
+    power::start(action)
+}
+
+/// Shows a message of the system next to the clock. `on_click` is called on another thread when the
+/// user clicks it, where the system tells that. Returns at once.
+pub fn show_notification(
+    title: &str,
+    text: &str,
+    is_error: bool,
+    on_click: Option<Box<dyn FnOnce() + Send>>,
+) -> WinShellResult<()> {
+    notify::show(title, text, is_error, on_click)
 }
 
 /// Open a local file or directory with the OS default registered application, as a double click in

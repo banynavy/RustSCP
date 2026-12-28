@@ -106,6 +106,8 @@ impl PrefsPage {
                 txt.panel_queue,
                 txt.prefs_max_concurrent,
                 txt.prefs_bg_default,
+                txt.prefs_save_queue,
+                txt.prefs_notify_done,
                 txt.queue_once_empty,
                 txt.fg_stay_idle,
                 txt.fg_disconnect,
@@ -942,6 +944,8 @@ fn render_page_transfer_queue(
             &mut prefs.transfer_in_background_default,
             txt.prefs_bg_default,
         );
+        ui.checkbox(&mut prefs.save_queue, txt.prefs_save_queue);
+        ui.checkbox(&mut prefs.notify_when_done, txt.prefs_notify_done);
     });
 
     ui.add_space(8.0);

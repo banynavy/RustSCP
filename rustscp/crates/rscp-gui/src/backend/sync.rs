@@ -5,7 +5,7 @@ use super::*;
 use crate::messages::{SyncEnd, SyncFailure, SyncProgress, SyncRun, SyncScope};
 use rscp_core::sync::{ScannedDir, SyncItemStart, SyncOutcome};
 use rscp_core::{
-    FileErrorPolicy, IncompleteSide, SyncChecklistItem, SyncEngine, SyncHooks, TransferRest,
+    FileErrorPolicy, IncompleteSide, SyncChecklistItem, SyncEngine, TransferRest,
 };
 use std::sync::{MutexGuard, PoisonError};
 
@@ -133,17 +133,21 @@ impl News {
         const PAUSE: Duration = Duration::from_millis(100);
         let (mut dir, mut item, mut file) = (None, None, None);
         let mut shown = SyncProgress::default();
+        let keep = |last: Option<&TransferProgress>, next: TransferProgress| {
+            tell_what_was_left(&next, &ev_tx, &ctx);
+            keep_file(last, next)
+        };
         loop {
             tokio::select! {
                 Some(next) = self.dirs.recv() => dir = Some(next),
                 Some(next) = self.items.recv() => item = Some(next),
-                Some(next) = self.files.recv() => file = Some(keep_file(file.as_ref(), next)),
+                Some(next) = self.files.recv() => file = Some(keep(file.as_ref(), next)),
                 else => break,
             }
             latest(&mut self.dirs, &mut dir);
             latest(&mut self.items, &mut item);
             while let Ok(next) = self.files.try_recv() {
-                file = Some(keep_file(file.as_ref(), next));
+                file = Some(keep(file.as_ref(), next));
             }
             let progress = SyncProgress {
                 dir: dir.clone(),
@@ -176,23 +180,30 @@ pub(super) async fn compare(
     sessions: &SessionMap,
     id: Uuid,
     scope: SyncScope,
+    server: Option<ServerIdentity>,
     ev_tx: &mpsc::UnboundedSender<AppEvent>,
     ctx: &egui::Context,
 ) {
     const WHAT: &str = "Sync preview";
     let running = Running::new(sessions, id, ev_tx, ctx).await;
-    let job = match session_job(sessions, scope.tab_id, None).await {
+    let job = match session_job(sessions, scope.tab_id, server.as_ref()).await {
         Ok(job) => job,
         Err(e) => return running.fail(WHAT, e.into()),
     };
     running.begin(&job);
+    // An empty side would mean that everything on the other one is deleted.
+    let local_dir = job.run(async { Ok(tokio::fs::metadata(&scope.local_root).await) }).await;
+    if matches!(local_dir, Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound) {
+        return running.fail(WHAT, SyncFailure::NoLocalDir(scope.local_root));
+    }
     let (senders, news) = News::channels();
     tokio::spawn(news.forward(id, ev_tx.clone(), ctx.clone()));
+    let options = options_for(&job, &scope);
     let result = SyncEngine::compare_directories(
         job.fs.as_ref(),
         &scope.local_root,
         &scope.remote_root,
-        &scope.options,
+        &options,
         &job.cancel,
         Some(&senders.dirs),
     );
@@ -233,6 +244,14 @@ pub(super) fn hooks(use_trash: bool) -> SyncHooks {
     }
 }
 
+/// The window does not know the recycle bin of the session for sure, so it is not asked.
+fn options_for(job: &SessionJob, scope: &SyncScope) -> SyncOptions {
+    SyncOptions {
+        remote_bin: job.bins.any(),
+        ..scope.options.clone()
+    }
+}
+
 /// Runs a checklist in the directories it was made for. `job` has to be of its server.
 pub(super) async fn execute(
     job: &SessionJob,
@@ -241,12 +260,18 @@ pub(super) async fn execute(
     hooks: SyncHooks,
     progress_tx: &mpsc::UnboundedSender<TransferProgress>,
 ) -> SyncOutcome {
+    let options = options_for(job, &run.scope);
+    let hooks = SyncHooks {
+        recycle_deleted: job.bins.deleted.clone(),
+        recycle_overwritten: job.bins.overwritten.clone(),
+        ..hooks
+    };
     let outcome = SyncEngine::run_checklist(
         job.fs.as_ref(),
         &run.scope.local_root,
         &run.scope.remote_root,
         items,
-        &run.scope.options,
+        &options,
         Some(progress_tx),
         job.cancel.clone(),
         hooks,

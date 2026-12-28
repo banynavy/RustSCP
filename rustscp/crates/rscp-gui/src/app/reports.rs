@@ -5,7 +5,9 @@ use super::*;
 use crate::backend::is_unfinished;
 use crate::dialogs::{incomplete_text, written_side};
 use crate::messages::{ForegroundEnd, SyncEnd, SyncRun, TransferTally};
-use crate::transfer_report::{show_transfer_report, ReportAction, ReportView};
+use crate::transfer_report::{
+    copied_text, show_transfer_report, tally_text, ReportAction, ReportView,
+};
 use rscp_core::sync::{UndoneReason, UndoneSyncItem};
 use rscp_core::{IncompleteSide, SyncSummary, TransferProgress, TransferRest};
 
@@ -232,6 +234,8 @@ pub(super) struct QueueRun {
     /// Items whose results are known.
     ended: HashSet<Uuid>,
     was_active: bool,
+    /// Something has ended by itself, also when it had nothing to transfer.
+    has_results: bool,
 }
 
 enum ReportSource {
@@ -259,6 +263,19 @@ pub(super) struct Report {
     notes: Vec<String>,
     /// Trying again does also what was not begun, which the message does not list.
     runs_rest: bool,
+}
+
+impl Report {
+    fn view(&self, waiting: usize, can_retry: bool) -> ReportView<'_> {
+        ReportView {
+            tally: &self.tally,
+            stopped: self.stopped.as_deref(),
+            notes: &self.notes,
+            runs_rest: self.runs_rest,
+            waiting,
+            can_retry,
+        }
+    }
 }
 
 fn undone_reason_text(reason: &UndoneReason, txt: &UiText) -> String {
@@ -510,6 +527,10 @@ impl RustScpApp {
         if run.given_up {
             return;
         }
+        if !run.cancelled {
+            let has_failed = !run.tally.failed.is_empty();
+            self.work_ended(run.tab_id, tally_text(&run.tally, txt), has_failed);
+        }
         if !run.tally.failed.is_empty() {
             if is_shown {
                 // One message is enough.
@@ -603,6 +624,7 @@ impl RustScpApp {
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             let run = &mut tab.queue_run;
             run.ended.insert(item_id);
+            run.has_results = true;
             if !tally.failed.is_empty() {
                 run.failed.push(item_id);
             }
@@ -644,6 +666,14 @@ impl RustScpApp {
         let was_active = run.was_active && is_empty;
         run.was_active &= !is_empty;
         let connected = tab.connected;
+        // The user has closed a session that has not failed.
+        let is_told = is_empty
+            && std::mem::take(&mut run.has_results)
+            && (connected || !failed.is_empty());
+        if is_told {
+            let text = tally_text(&tally, UiText::for_lang(self.prefs.lang));
+            self.work_ended(tab_id, text, !failed.is_empty());
+        }
         if !failed.is_empty() {
             self.push_report(Report {
                 source: ReportSource::Queue {
@@ -675,6 +705,10 @@ impl RustScpApp {
         let txt = UiText::for_lang(self.prefs.lang);
         let tab_id = run.scope.tab_id;
         let status = sync_summary_text(&summary, undone.len(), &end, txt);
+        if end != SyncEnd::Cancelled {
+            let has_failed = !undone.is_empty() || end != SyncEnd::Finished;
+            self.work_ended(tab_id, status.clone(), has_failed);
+        }
         let server = run.server.clone();
         self.sync_dialog.execution_ended(id, server, &undone, rest.clone(), status);
         let session = self.server_of(tab_id);
@@ -718,7 +752,7 @@ impl RustScpApp {
             *reason = shown_text(reason).into_owned();
         }
         report.stopped = report.stopped.map(|reason| shown_text(&reason).into_owned());
-        let summary = crate::transfer_report::tally_text(&report.tally, txt);
+        let summary = tally_text(&report.tally, txt);
         self.push_log(LogLevel::Error, format!("{}: {summary}", txt.rp_title));
         if let ReportSource::Queue { tab_id, items } = &report.source {
             // More have failed before the user has closed the message.
@@ -798,14 +832,7 @@ impl RustScpApp {
         let Some(report) = self.reports.first() else {
             return;
         };
-        let view = ReportView {
-            tally: &report.tally,
-            stopped: report.stopped.as_deref(),
-            notes: &report.notes,
-            runs_rest: report.runs_rest,
-            waiting: self.reports.len() - 1,
-            can_retry: self.can_retry(&report.source),
-        };
+        let view = report.view(self.reports.len() - 1, self.can_retry(&report.source));
         match show_transfer_report(ctx, &view, txt) {
             ReportAction::None => {}
             ReportAction::Close => {
@@ -816,6 +843,12 @@ impl RustScpApp {
                 self.retry_report(report);
             }
         }
+    }
+
+    /// Everything that the user has not read yet about what has gone wrong.
+    pub(super) fn report_texts(&self, txt: &UiText) -> Vec<String> {
+        let reports = self.reports.iter().map(|report| copied_text(&report.view(0, false), txt));
+        reports.chain(self.error_messages.iter().cloned()).collect()
     }
 
     /// Report of the visual audit.

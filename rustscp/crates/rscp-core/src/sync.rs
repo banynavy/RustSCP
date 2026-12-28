@@ -5,9 +5,10 @@ use crate::masks::FileMask;
 use crate::model::{
     join_remote_path, EntryKind, FsCapabilities, Protocol, RemoteEntry, TimePrecision,
 };
+use crate::recycle::{Moving, RecycleBin};
 use crate::report::{ItemAction, ItemReport};
 use crate::transfer::{
-    apply_case_to_local_path, apply_filename_case, finish_or_cancel, insist, is_hidden_local,
+    absolute_remote_path, apply_case_to_local_path, apply_filename_case, finish_or_cancel, insist, is_hidden_local,
     is_hidden_remote, is_left_download, is_left_upload, is_session_error, is_upload_leftover,
     resolve_remote_link, was_left_incomplete, FileErrorPolicy, FileTransferOutcome,
     FilenameCaseMode, OverwritePolicy, TransferDirection, TransferEngine, TransferHooks,
@@ -72,6 +73,10 @@ pub struct SyncOptions {
     /// interrupted transfer has left incomplete is replaced as well.
     #[serde(default)]
     pub newer_only: bool,
+    /// This directory of the server is neither compared nor changed, although it may be in the
+    /// synchronized one. Not a part of saved options, as it belongs to the session.
+    #[serde(skip)]
+    pub remote_bin: Option<RecycleBin>,
 }
 
 impl Default for SyncOptions {
@@ -89,6 +94,7 @@ impl Default for SyncOptions {
             sync_on_start: false,
             timestamps_only: false,
             newer_only: false,
+            remote_bin: None,
         }
     }
 }
@@ -141,6 +147,11 @@ pub struct SyncHooks {
     /// Is told about everything that was done or has failed. What was not even tried is only in
     /// [`SyncOutcome::undone`].
     pub report: Option<mpsc::UnboundedSender<ItemReport>>,
+    /// Takes the remote files that are deleted. Directories are deleted only when nothing is left in
+    /// them, so they do not get there. A file that cannot be moved there is not deleted.
+    pub recycle_deleted: Option<RecycleBin>,
+    /// See [`TransferHooks::recycle_overwritten`].
+    pub recycle_overwritten: Option<RecycleBin>,
 }
 
 /// Item of a checklist that is just being started.
@@ -321,9 +332,11 @@ impl SyncEngine {
         let mask = options
             .mask
             .rooted_at(&[&local_root.to_string_lossy(), remote_root]);
+        let bin = find_bin(fs, remote_root, options).await?;
         let filter = ScanFilter {
             mask: &mask,
             exclude_hidden: options.transfer_options.exclude_hidden,
+            bin: bin.as_deref(),
         };
         let local = collect_local_tree(local_root, filter, options.recursive, on_dir).await?;
         let scan =
@@ -459,6 +472,7 @@ impl SyncEngine {
                         if options.delete_extraneous
                             && !options.timestamps_only
                             && !remote.is_linked(key)
+                            && !remote.has_bin_below(key)
                         {
                             checklist.push(SyncChecklistItem {
                                 relative_path: rs.rel.clone(),
@@ -797,11 +811,23 @@ impl ChecklistRun<'_> {
         ordered.sort_by(|a, b| compare_checklist_order(a, b));
         let mut undone: Vec<UndoneSyncItem> = Vec::new();
         let mut end = None;
+        let mut bin = None;
+        if !ordered.is_empty() {
+            let find = || find_bin(self.fs, self.remote_root, self.options);
+            match insist(self.fs, &self.cancel, |_| {}, find).await {
+                Ok(found) => bin = found,
+                Err(e) => end = Some(e),
+            }
+        }
         let total = ordered.len();
         for (index, item) in ordered.into_iter().enumerate() {
             // Not among the undone items either, as another run would not know about it any more.
             if self.was_written(item).await {
                 warn!(path = %self.shown_path(item), "Not deleting what was created by this synchronization");
+                continue;
+            }
+            if bin.as_deref().is_some_and(|bin| spares_bin(item, bin)) {
+                warn!(path = %self.shown_path(item), "Leaving the recycle bin alone");
                 continue;
             }
             let mut item = item.clone();
@@ -987,6 +1013,7 @@ impl ChecklistRun<'_> {
             rest: Some(self.rest.clone()),
             report: self.hooks.report.clone(),
             time_offset_secs: self.options.time_offset_secs,
+            recycle_overwritten: self.hooks.recycle_overwritten.clone(),
             ..Default::default()
         }
     }
@@ -1252,7 +1279,20 @@ impl ChecklistRun<'_> {
                         Err(e) => return Err(e),
                     }
                 } else {
-                    match self.on_server(item, || fs.remove_file(&remote_path)).await {
+                    let deleted = match &self.hooks.recycle_deleted {
+                        Some(bin) => {
+                            let moving = tokio::sync::Mutex::new(Moving::default());
+                            let recycle = || {
+                                let (path, moving) = (&remote_path, &moving);
+                                Box::pin(async move {
+                                    recycle_file(fs, bin, path, &mut *moving.lock().await).await
+                                })
+                            };
+                            self.on_server(item, recycle).await
+                        }
+                        None => self.on_server(item, || fs.remove_file(&remote_path)).await,
+                    };
+                    match deleted {
                         Ok(()) => {
                             self.summary.deleted_remote += 1;
                             self.report(item, Ok(0));
@@ -1300,6 +1340,27 @@ impl ChecklistRun<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether the item is not done because of the recycle bin with this key: it is in it, or it would
+/// delete a directory that has it in it.
+fn spares_bin(item: &SyncChecklistItem, bin: &str) -> bool {
+    let key = path_key(&item.relative_path);
+    is_key_within(&key, bin)
+        || (item.kind == SyncActionKind::DeleteRemote && is_key_within(bin, &key.to_lowercase()))
+}
+
+/// Moves a file to the recycle bin instead of deleting it, unless it is in there.
+async fn recycle_file(
+    fs: &dyn RemoteFileSystem,
+    bin: &RecycleBin,
+    path: &str,
+    moving: &mut Moving,
+) -> CoreResult<()> {
+    if bin.is_exempt(fs, path).await? {
+        return fs.remove_file(path).await;
+    }
+    bin.take_known(fs, path, moving, false).await.map(|_| ())
 }
 
 async fn delete_local_with(
@@ -1620,6 +1681,40 @@ fn leave_out_empty_dirs(
 struct ScanFilter<'a> {
     mask: &'a FileMask,
     exclude_hidden: bool,
+    /// See [`find_bin`].
+    bin: Option<&'a str>,
+}
+
+impl ScanFilter<'_> {
+    fn is_in_bin(&self, key: &str) -> bool {
+        self.bin.is_some_and(|bin| is_key_within(key, bin))
+    }
+}
+
+/// Key of [`TreeScan`], in lower case, for the directory that [`SyncOptions::remote_bin`] excludes.
+/// `None` when it is not in the synchronized one.
+async fn find_bin(
+    fs: &dyn RemoteFileSystem,
+    remote_root: &str,
+    options: &SyncOptions,
+) -> CoreResult<Option<String>> {
+    let Some(bin) = &options.remote_bin else {
+        return Ok(None);
+    };
+    let dir = bin.locate(fs).await?;
+    let root = absolute_remote_path(fs, remote_root).await?;
+    if dir.holds(&root) {
+        return Err(CoreError::InvalidPath(format!(
+            "The recycle bin cannot be synchronized: {remote_root}"
+        )));
+    }
+    Ok(dir.relative_to(&root).map(|rel| path_key(rel).to_lowercase()))
+}
+
+/// Whether the item is `dir` or something in it, by keys. `dir` is in lower case.
+fn is_key_within(key: &str, dir: &str) -> bool {
+    let key = key.to_lowercase();
+    key.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// One side of the comparison. The keys are relative paths where each name is replaced by its
@@ -1637,9 +1732,16 @@ struct TreeScan {
     /// Paths that were deleted on this side, to choose among remote names that would be the same
     /// locally.
     gone: BTreeMap<String, String>,
+    /// See [`find_bin`]. Only when whole trees were scanned.
+    bin: Option<String>,
 }
 
 impl TreeScan {
+    /// Whether the recycle bin is in this directory, which cannot be deleted then.
+    fn has_bin_below(&self, key: &str) -> bool {
+        self.bin.as_deref().is_some_and(|bin| is_key_within(bin, &key.to_lowercase()))
+    }
+
     fn block_tree(&mut self, key: String) {
         self.blocked.insert(key, true);
     }
@@ -1829,6 +1931,10 @@ async fn scan_local_dirs(
                 scan.block_tree(key);
                 continue;
             }
+            if filter.is_in_bin(&key) {
+                scan.block_tree(key);
+                continue;
+            }
             let node = match LocalNode::read(&path).await {
                 Ok(node) => node,
                 Err(e) => {
@@ -1923,7 +2029,11 @@ async fn scan_remote_dirs(
     on_dir: Option<&mpsc::UnboundedSender<ScannedDir>>,
 ) -> CoreResult<TreeScan> {
     let mask = filter.mask;
-    let mut scan = TreeScan::default();
+    let mut scan = TreeScan {
+        // Otherwise the item stands for everything in the directory, and that is looked at later.
+        bin: filter.bin.filter(|_| depth == ScanDepth::Tree).map(str::to_string),
+        ..Default::default()
+    };
     let mut stack = vec![start];
     while let Some((dir, dir_rel, dir_key)) = stack.pop() {
         if let Some(on_dir) = on_dir {
@@ -1983,7 +2093,7 @@ async fn scan_remote_dirs(
         }
 
         for (key, entry) in by_key {
-            if filter.exclude_hidden && is_hidden_remote(&entry.name) {
+            if filter.is_in_bin(&key) || (filter.exclude_hidden && is_hidden_remote(&entry.name)) {
                 scan.block_tree(key);
                 continue;
             }
@@ -2307,6 +2417,7 @@ const COMPARISON_VALIDITY: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
     Root,
+    Bin,
     Dir,
     File,
     Delete,
@@ -2404,6 +2515,10 @@ impl RemoteFileSystem for WatchedServer {
         self.call(self.fs.cd(path)).await
     }
 
+    async fn home_dir(&self) -> CoreResult<Option<String>> {
+        self.call(self.fs.home_dir()).await
+    }
+
     async fn list_dir(&self, path: &str) -> CoreResult<Vec<RemoteEntry>> {
         self.call(self.fs.list_dir(path)).await
     }
@@ -2430,6 +2545,14 @@ impl RemoteFileSystem for WatchedServer {
 
     async fn rename(&self, from: &str, to: &str, overwrite: bool) -> CoreResult<()> {
         self.call(self.fs.rename(from, to, overwrite)).await
+    }
+
+    async fn copy_remote(&self, from: &str, to: &str) -> CoreResult<()> {
+        self.call(self.fs.copy_remote(from, to)).await
+    }
+
+    async fn read_link(&self, path: &str) -> CoreResult<String> {
+        self.call(self.fs.read_link(path)).await
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> CoreResult<()> {
@@ -2482,6 +2605,9 @@ struct WatchJob {
     log_tx: Option<mpsc::UnboundedSender<WatchLog>>,
     cancel: CancellationToken,
     comparison_validity: Duration,
+    hooks: SyncHooks,
+    /// See [`find_bin`]. `None` before it was found.
+    bin: Option<Option<String>>,
 
     pending: WatchWork,
     own: OwnUploads,
@@ -2523,6 +2649,7 @@ impl WatchJob {
         mut options: SyncOptions,
         log_tx: Option<mpsc::UnboundedSender<WatchLog>>,
         cancel: CancellationToken,
+        hooks: SyncHooks,
     ) -> CoreResult<Self> {
         options.mask.ensure_valid()?;
         options.direction = SyncDirection::Remote;
@@ -2552,6 +2679,14 @@ impl WatchJob {
             log_tx,
             cancel,
             comparison_validity: COMPARISON_VALIDITY,
+            hooks: SyncHooks {
+                // One item is done at a time, and its own error decides what happens next.
+                on_file_error: FileErrorPolicy::Stop,
+                // An incomplete new file must not be taken for the old version.
+                rest: hooks.recycle_overwritten.is_some().then(TransferRest::default),
+                ..hooks
+            },
+            bin: None,
             pending: WatchWork::new(),
             own: OwnUploads::default(),
             failures: HashMap::new(),
@@ -2607,6 +2742,7 @@ impl WatchJob {
         ScanFilter {
             mask: &self.mask,
             exclude_hidden: self.options.transfer_options.exclude_hidden,
+            bin: self.bin.as_ref().and_then(Option::as_deref),
         }
     }
 
@@ -2688,6 +2824,18 @@ impl WatchJob {
         for (key, work) in changes {
             add_work(&mut queue, &key, work);
         }
+        if self.bin.is_none() {
+            match find_bin(&self.fs, &self.remote_root, &self.options).await {
+                Ok(bin) => self.bin = Some(bin),
+                Err(e) => {
+                    self.pending = queue;
+                    let _ = self.failed(Step::Bin, "", "looking for the recycle bin", e).await;
+                    return;
+                }
+            }
+            self.succeeded(Step::Bin, "");
+        }
+        queue.retain(|key, _| !self.filter().is_in_bin(key));
         let mut stopped = false;
         while let Some((key, work)) = queue.pop_first() {
             match self.sync_dir(&key, &work, &mut queue).await {
@@ -3402,7 +3550,7 @@ impl WatchJob {
 
     async fn apply(&mut self, item: &SyncChecklistItem) -> CoreResult<SyncSummary> {
         let (progress_tx, mut progress) = mpsc::unbounded_channel();
-        let run = SyncEngine::execute_checklist(
+        let run = SyncEngine::execute_checklist_with_hooks(
             &self.fs,
             &self.local_root,
             &self.remote_root,
@@ -3410,6 +3558,7 @@ impl WatchJob {
             &self.options,
             Some(&progress_tx),
             self.cancel.clone(),
+            self.hooks.clone(),
         );
         tokio::pin!(run);
         let rel = &item.relative_path;
@@ -3661,13 +3810,26 @@ impl KeepUpToDateWatcher {
         options: SyncOptions,
         log_tx: Option<mpsc::UnboundedSender<WatchLog>>,
     ) -> CoreResult<Self> {
+        Self::start_with_hooks(fs, local_root, remote_root, options, log_tx, SyncHooks::default())
+    }
+
+    /// Of the hooks, `rest` and `on_file_error` are not used.
+    pub fn start_with_hooks(
+        fs: Arc<dyn RemoteFileSystem>,
+        local_root: PathBuf,
+        remote_root: String,
+        options: SyncOptions,
+        log_tx: Option<mpsc::UnboundedSender<WatchLog>>,
+        hooks: SyncHooks,
+    ) -> CoreResult<Self> {
         let watch_mode = if options.recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
         let cancel = CancellationToken::new();
-        let job = WatchJob::new(fs, &local_root, remote_root, options, log_tx, cancel.clone())?;
+        let job =
+            WatchJob::new(fs, &local_root, remote_root, options, log_tx, cancel.clone(), hooks)?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
@@ -6031,6 +6193,7 @@ mod tests {
             options,
             Some(log_tx),
             CancellationToken::new(),
+            SyncHooks::default(),
         )
         .unwrap();
         Watched {
@@ -7075,5 +7238,274 @@ mod tests {
             let events = watch_events(Event::new(kind).add_path("a.txt".into()));
             assert_eq!(events.first().map(|e| e.appeared), expected, "{kind:?}");
         }
+    }
+
+    use crate::transfer::hooked::in_dir;
+
+    const BIN: &str = "/dst/misc/.Trash";
+
+    fn recycling_hooks() -> SyncHooks {
+        SyncHooks {
+            recycle_deleted: RecycleBin::new(BIN),
+            recycle_overwritten: RecycleBin::new(BIN),
+            ..Default::default()
+        }
+    }
+
+    /// Contents of the recycle bin, sorted.
+    async fn recycled(fs: &MemFs) -> Vec<Vec<u8>> {
+        let mut contents: Vec<_> =
+            in_dir(fs, BIN).await.into_iter().map(|(_, content)| content).collect();
+        contents.sort();
+        contents
+    }
+
+    #[tokio::test]
+    async fn mirroring_keeps_old_files_in_a_recycle_bin_in_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        save_old(dir.path(), "changed.txt", b"new content");
+        save_old(dir.path(), "added.txt", b"added");
+        // Something of the same name here is not uploaded into the bin either.
+        std::fs::create_dir_all(dir.path().join("misc2/.trash")).unwrap();
+        let mut options = deleting(SyncDirection::Remote);
+        options.mirror = true;
+        options.remote_bin = RecycleBin::new(BIN);
+        for has_bin in [false, true] {
+            let mut fs = HookedFs::without_hooks();
+            fs.fs.repeat_policy = RepeatPolicy::Times(1);
+            for path in ["/dst", "/dst/misc", "/dst/gone", "/dst/gone/deep"] {
+                fs.fs.dir(path);
+            }
+            fs.fs.file("/dst/changed.txt", b"old");
+            fs.fs.file("/dst/gone/deep/a.txt", b"deleted");
+            fs.fs.file("/dst/misc/b.txt", b"deleted too");
+            let mut expected = vec![b"deleted".to_vec(), b"deleted too".to_vec(), b"old".to_vec()];
+            if has_bin {
+                fs.fs.dir(BIN);
+                fs.fs.file(&format!("{BIN}/earlier"), b"earlier");
+                expected.push(b"earlier".to_vec());
+            }
+            expected.sort();
+            // The answer to moving the first one is lost.
+            fs.fs.drop_answers_to_rename(1);
+            for run in 0..2 {
+                let items = SyncEngine::compute_checklist(&fs, dir.path(), "/dst", &options)
+                    .await
+                    .unwrap();
+                let paths: Vec<_> = items.iter().map(|i| i.relative_path.as_str()).collect();
+                assert!(!paths.iter().any(|p| p.to_lowercase().starts_with("misc/.trash")), "{paths:?}");
+                assert!(!paths.contains(&"misc"), "{paths:?}");
+                assert_eq!(items.is_empty(), run == 1, "{paths:?}");
+                let outcome =
+                    run_items(&fs, dir.path(), &items, &options, recycling_hooks()).await;
+                assert!(outcome.error.is_none(), "{outcome:?}");
+                assert_eq!(recycled(&fs.fs).await, expected, "{has_bin} {run}");
+            }
+            assert_eq!(fs.fs.data("/dst/changed.txt").unwrap(), b"new content");
+            assert_eq!(fs.fs.data("/dst/added.txt").unwrap(), b"added");
+            assert!(!fs.fs.exists("/dst/gone") && fs.fs.exists("/dst/misc"));
+        }
+    }
+
+    #[tokio::test]
+    async fn recycle_bin_is_left_alone_in_all_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("misc/.trash/sub")).unwrap();
+        save_old(&dir.path().join("misc/.trash"), "mine", b"mine");
+        save_old(&dir.path().join("misc/.trash"), "both", b"mine, but another");
+        save_old(&dir.path().join("misc/.trash/sub"), "mine", b"mine");
+        for direction in [SyncDirection::Remote, SyncDirection::Local, SyncDirection::Both] {
+            for has_bin in [false, true] {
+                let fs = MemFs::new();
+                for path in ["/dst", "/dst/misc"] {
+                    fs.dir(path);
+                }
+                if has_bin {
+                    fs.dir(BIN);
+                    fs.file(&format!("{BIN}/both"), b"theirs");
+                    fs.file(&format!("{BIN}/theirs"), b"theirs");
+                }
+                let mut options = deleting(direction);
+                options.delete_extraneous = direction != SyncDirection::Both;
+                options.remote_bin = RecycleBin::new("/dst/misc/../misc/.Trash/");
+                let list = SyncEngine::compute_checklist(&fs, dir.path(), "/dst", &options);
+                assert!(list.await.unwrap().is_empty(), "{direction:?} {has_bin}");
+
+                // Nor are items done that were found before the bin was known.
+                options.remote_bin = None;
+                let items =
+                    SyncEngine::compute_checklist(&fs, dir.path(), "/dst", &options).await.unwrap();
+                assert!(!items.is_empty());
+                options.remote_bin = RecycleBin::new(BIN);
+                let outcome = run_items(&fs, dir.path(), &items, &options, go_on()).await;
+                assert!(outcome.error.is_none() && outcome.undone.is_empty(), "{outcome:?}");
+                let left = in_dir(&fs, BIN).await.len();
+                assert_eq!(left, if has_bin { 2 } else { 0 }, "{direction:?}");
+                let local = dir.path().join("misc/.trash");
+                assert_eq!(std::fs::read(local.join("mine")).unwrap(), b"mine");
+                assert!(local.join("sub/mine").exists() && !local.join("theirs").exists());
+                assert_eq!(std::fs::read(local.join("both")).unwrap(), b"mine, but another");
+            }
+        }
+
+        // Whoever wants to synchronize it is told that this is not done.
+        let fs = MemFs::new();
+        fs.dir("/dst");
+        fs.dir("/dst/misc");
+        fs.dir(BIN);
+        let mut options = deleting(SyncDirection::Local);
+        options.remote_bin = RecycleBin::new(BIN);
+        let error = SyncEngine::compute_checklist(&fs, dir.path(), BIN, &options).await;
+        assert!(matches!(error, Err(CoreError::InvalidPath(_))), "{error:?}");
+        assert!(dir.path().join("misc").exists());
+    }
+
+    #[tokio::test]
+    async fn directory_with_the_recycle_bin_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = MemFs::new();
+        // Not created yet, so the directory looks empty.
+        for path in ["/dst", "/dst/misc", "/dst/other"] {
+            fs.dir(path);
+        }
+        let mut options = deleting(SyncDirection::Remote);
+        let items = SyncEngine::compute_checklist(&fs, dir.path(), "/dst", &options).await.unwrap();
+        assert_eq!(items.len(), 2);
+        options.remote_bin = RecycleBin::new(BIN);
+        let listed = SyncEngine::compute_checklist(&fs, dir.path(), "/dst", &options).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        run_items(&fs, dir.path(), &items, &options, recycling_hooks()).await;
+        assert!(fs.exists("/dst/misc") && !fs.exists("/dst/other"));
+    }
+
+    #[tokio::test]
+    async fn file_that_cannot_be_recycled_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        for error in [CoreError::PermissionDenied, CoreError::NotFound] {
+            let fs = HookedFs::failing("rename", "/dst/a.txt", error);
+            fs.fs.dir("/dst");
+            fs.fs.dir("/dst/sub");
+            for path in ["/dst/a.txt", "/dst/b.txt"] {
+                fs.fs.file(path, b"old");
+            }
+            let options = deleting(SyncDirection::Remote);
+            let items =
+                SyncEngine::compute_checklist(&fs, dir.path(), "/dst", &options).await.unwrap();
+            let hooks = SyncHooks {
+                on_file_error: FileErrorPolicy::GoOn,
+                recycle_deleted: RecycleBin::new("/trash"),
+                ..Default::default()
+            };
+            let outcome = run_items(&fs, dir.path(), &items, &options, hooks).await;
+            assert_eq!(undone(&outcome), [("a.txt", "failed")]);
+            assert_eq!(fs.fs.data("/dst/a.txt").unwrap(), b"old");
+            assert_eq!(in_dir(&fs.fs, "/trash").await.len(), 1);
+
+            // What is in the bin already is deleted for good.
+            let hooks = SyncHooks {
+                recycle_deleted: RecycleBin::new("/dst"),
+                ..Default::default()
+            };
+            run_items(&fs, dir.path(), &items, &options, hooks).await.error.ok_or(()).unwrap_err();
+            assert!(!fs.fs.exists("/dst/a.txt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_uses_the_recycle_bin_and_leaves_it_alone() {
+        let mut w = watched_with_delete();
+        w.job.options.remote_bin = RecycleBin::new(BIN);
+        w.job.hooks = SyncHooks {
+            rest: Some(TransferRest::default()),
+            ..recycling_hooks()
+        };
+        w.server.fs.dir("/dst/misc");
+        w.put_remote("/dst/misc/a.txt", "old", 0);
+        w.save("misc/a.txt", "new content", 1000);
+        w.save("misc/gone.txt", "deleted", 0);
+        w.save("misc/.trash/sub/b.txt", "mine", 1000);
+        w.batch(&["misc/gone.txt", "misc/.trash"], &["misc/a.txt", "misc/.trash/sub/b.txt"]).await;
+        assert_eq!(w.remote("/dst/misc/a.txt"), "new content");
+        assert_eq!(w.remote("/dst/misc/gone.txt"), "deleted");
+        assert_eq!(recycled(&w.server.fs).await, [b"old"]);
+        assert!(!w.server.fs.exists(&format!("{BIN}/sub")));
+
+        std::fs::remove_file(w.local("misc/gone.txt")).unwrap();
+        std::fs::remove_dir_all(w.local("misc/.trash")).unwrap();
+        w.batch(&[], &["misc/gone.txt", "misc/.trash", "misc/.trash/sub/b.txt"]).await;
+        assert!(!w.server.fs.exists("/dst/misc/gone.txt"));
+        assert_eq!(recycled(&w.server.fs).await, [b"deleted".to_vec(), b"old".to_vec()]);
+
+        // The directory stays because of the bin.
+        std::fs::remove_dir_all(w.local("misc")).unwrap();
+        w.batch(&[], &["misc"]).await;
+        assert!(!w.server.fs.exists("/dst/misc/a.txt") && w.server.fs.exists("/dst/misc"));
+        assert_eq!(recycled(&w.server.fs).await.len(), 3);
+        let (errors, _) = w.messages();
+        assert!(errors.is_empty() && w.job.pending.is_empty(), "{errors:?}");
+    }
+
+    #[tokio::test]
+    async fn watcher_recycles_an_old_version_only_once() {
+        let mut fs = MemFs::new();
+        fs.protocol = Protocol::Ftp;
+        let mut w = watched_on(fs, SyncOptions::default());
+        w.job.hooks = SyncHooks {
+            rest: Some(TransferRest::default()),
+            recycle_overwritten: RecycleBin::new("/trash"),
+            ..Default::default()
+        };
+        w.put_remote("/dst/a.txt", "old", 0);
+        w.server.fs.set_mode("/dst/a.txt", 0o640);
+        w.save("a.txt", &"new content".repeat(5000), 1000);
+        w.server.fs.refuse_writes_after(20_000, std::io::ErrorKind::Other);
+        w.batch(&[], &["a.txt"]).await;
+        assert_eq!(w.remote("/dst/a.txt").len(), 20_000);
+        w.server.fs.lose_connection_after(None, None);
+        w.retry().await;
+        assert_eq!(w.remote("/dst/a.txt"), "new content".repeat(5000));
+        assert_eq!(w.server.fs.mode("/dst/a.txt"), 0o640);
+        let old: Vec<_> = in_dir(&w.server.fs, "/trash").await;
+        assert!(old.len() == 1 && old[0].1 == b"old", "{old:?}");
+    }
+
+    #[tokio::test]
+    async fn started_watcher_gets_the_recycle_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        save_old(dir.path(), "a.txt", b"new content");
+        let fs = Arc::new(MemFs::new());
+        fs.dir("/dst");
+        fs.file("/dst/a.txt", b"old");
+        fs.file("/dst/b.txt", b"deleted");
+        let options = SyncOptions {
+            sync_on_start: true,
+            remote_bin: RecycleBin::new("/dst/bin"),
+            mirror: true,
+            ..deleting(SyncDirection::Remote)
+        };
+        let hooks = SyncHooks {
+            recycle_deleted: RecycleBin::new("/dst/bin"),
+            recycle_overwritten: RecycleBin::new("/dst/bin"),
+            ..Default::default()
+        };
+        let (log_tx, mut log) = mpsc::unbounded_channel();
+        let _watcher = KeepUpToDateWatcher::start_with_hooks(
+            fs.clone(),
+            dir.path().to_path_buf(),
+            "/dst".into(),
+            options,
+            Some(log_tx),
+            hooks,
+        )
+        .unwrap();
+        let finished = async {
+            while !log.recv().await.unwrap().to_string().contains("Initial sync finished") {}
+        };
+        tokio::time::timeout(Duration::from_secs(20), finished).await.unwrap();
+        assert_eq!(fs.data("/dst/a.txt").unwrap(), b"new content");
+        let mut old: Vec<_> =
+            in_dir(&fs, "/dst/bin").await.into_iter().map(|(_, content)| content).collect();
+        old.sort();
+        assert_eq!(old, [b"deleted".to_vec(), b"old".to_vec()]);
     }
 }

@@ -67,6 +67,8 @@ pub(super) struct Ending {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Losses {
     transfers: Vec<Uuid>,
+    /// Transfers of queues that are kept for the next session. They stop as well.
+    kept_transfers: Vec<Uuid>,
     synchronizations: Vec<Uuid>,
     commands: Vec<Uuid>,
     remote_work: Vec<Uuid>,
@@ -157,8 +159,16 @@ impl RustScpApp {
         for ids in [&mut transfers, &mut synchronizations, &mut commands, &mut remote_work] {
             ids.retain(|id| !ending.cancelled.contains(id));
         }
+        let kept: HashSet<Uuid> = self
+            .tabs
+            .iter()
+            .filter(|tab| self.saved_queues.keeps(tab.id))
+            .flat_map(|tab| tab.queue_items.iter().map(|item| item.id))
+            .collect();
+        let (kept_transfers, transfers) = transfers.into_iter().partition(|id| kept.contains(id));
         Losses {
             transfers,
+            kept_transfers,
             synchronizations,
             commands,
             remote_work,
@@ -302,6 +312,7 @@ impl RustScpApp {
                 let answer = show_losses_dialog(ctx, &ending.action, &lines, &losses, txt);
                 if answer == Some(true) {
                     ending.cancelled.extend(losses.transfers);
+                    ending.cancelled.extend(losses.kept_transfers);
                     ending.cancelled.extend(losses.synchronizations);
                     ending.cancelled.extend(losses.commands);
                     ending.cancelled.extend(losses.remote_work);
@@ -405,6 +416,11 @@ impl RustScpApp {
         if !lines.is_empty() {
             lines.push(txt.end_will_cancel.to_string());
         }
+        // After that, because it is not true for these.
+        if !losses.kept_transfers.is_empty() {
+            let count = losses.kept_transfers.len();
+            lines.push(format!("{} {count}. {}", txt.end_kept_transfers, txt.end_kept));
+        }
         if losses.documents {
             lines.push(txt.confirm_close_unsaved_msg.to_string());
         }
@@ -473,6 +489,7 @@ fn show_losses_dialog(
     // It stays the same question while more and more of it is done.
     let kinds = [
         losses.transfers.is_empty(),
+        losses.kept_transfers.is_empty(),
         losses.synchronizations.is_empty(),
         losses.commands.is_empty(),
         losses.remote_work.is_empty(),
@@ -633,6 +650,43 @@ mod tests {
         let other = ui.app.tabs[1].id;
         ui.app.disconnect_tab_by_id(other);
         assert!(!ui.app.is_ending());
+        assert_eq!(sent(&mut commands, closes), Some("disconnect"));
+    }
+
+    #[test]
+    fn user_is_told_which_transfers_are_kept_and_which_are_lost() {
+        let mut ui = Headless::new();
+        let (_events, mut commands) = ui.detach_backend();
+        let txt = en();
+        let tab_id = ui.app.tabs[0].id;
+        let kept = format!("{} 2. {}", txt.end_kept_transfers, txt.end_kept);
+        ui.app.saved_queues = SavedQueues::new(Some(ui.dir.path().join("queue")), true);
+        ui.app.disconnect_tab_by_id(tab_id);
+        ui.settle();
+        assert!(ui.shows(&kept) && !ui.shows(txt.end_will_cancel));
+        ui.click_button(txt.btn_no, txt.end_ask_disconnect);
+
+        // One in the foreground is not kept.
+        ui.app.prefs.confirm_copy = false;
+        ui.app.prefs.transfer_in_background_default = false;
+        ui.app.active_pane = ActivePane::Remote;
+        ui.app.tabs[0].remote_selected = HashSet::from([5]);
+        ui.app.trigger_transfer_selected();
+        ui.app.fg_progress.open = false;
+        assert!(ui.app.asks_before_closing());
+        ui.settle();
+        assert!(ui.shows(&kept) && ui.shows(txt.end_will_cancel));
+        assert!(ui.shows(&format!("{} 1.", txt.end_transfers)));
+
+        // Nor is anything when the user does not want that.
+        ui.app.saved_queues.set_wanted(false);
+        ui.settle();
+        assert!(!ui.shows(&kept) && ui.shows(&format!("{} 3.", txt.end_transfers)));
+        ui.click_button(txt.btn_no, txt.end_ask_quit);
+        ui.app.saved_queues.set_wanted(true);
+        ui.app.disconnect_tab_by_id(tab_id);
+        ui.click_button(txt.btn_yes, txt.end_ask_disconnect);
+        ui.settle();
         assert_eq!(sent(&mut commands, closes), Some("disconnect"));
     }
 

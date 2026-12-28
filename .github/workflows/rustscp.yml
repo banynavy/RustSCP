@@ -1,0 +1,146 @@
+name: RustSCP
+
+on:
+  push:
+    branches: [main]
+    tags: ["rustscp-v*"]
+    paths: ["rustscp/**", ".github/workflows/rustscp.yml"]
+  pull_request:
+    paths: ["rustscp/**", ".github/workflows/rustscp.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustscp-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    working-directory: rustscp
+    shell: bash
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The C++ sources of the original are not needed.
+          sparse-checkout: |
+            rustscp
+            license.txt
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version | tee "$RUNNER_TEMP/rustc-version"
+
+      # The FTPS and HTTPS test servers are Python scripts.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rustscp/target
+          key: rustscp-${{ matrix.os }}-${{ hashFiles('rustscp/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: rustscp-${{ matrix.os }}-${{ hashFiles('rustscp/Cargo.lock') }}-
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets
+
+      - name: Build the tests
+        run: cargo test --locked --workspace --no-run
+
+      # The tests of the window start hundreds of threads. Next to them, those of the protocols can miss
+      # their time limits.
+      - name: Test everything but the window
+        run: cargo test --locked --workspace --exclude rscp-gui -- --test-threads 4
+
+      - name: Test the window
+        run: cargo test --locked -p rscp-gui -- --test-threads 4
+
+  package:
+    name: Package (${{ matrix.os }})
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/rustscp-v')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            rustscp
+            license.txt
+
+      - name: Version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "rustscp-v$version" ]]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not belong to version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --release --workspace
+          pwsh -File scripts/package-portable.ps1 -Version "$VERSION"
+
+      - name: Package for Linux and macOS
+        if: runner.os != 'Windows'
+        run: bash scripts/package-unix.sh "$VERSION"
+
+      - name: Checksums
+        run: |
+          cd dist
+          for file in *; do
+            openssl dgst -sha256 -r "$file" > "$file.sha256"
+          done
+
+      # Only kept with the run. Nothing is published as a release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustscp-${{ env.VERSION }}-${{ matrix.os }}
+          path: rustscp/dist/*
+          if-no-files-found: error

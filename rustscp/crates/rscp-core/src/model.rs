@@ -500,6 +500,16 @@ pub struct SessionConfig {
     pub color_hex: Option<String>,
     #[serde(default)]
     pub aws_profile: Option<String>,
+    /// Files that the user deletes on the server are moved to `recycle_bin_path`.
+    #[serde(default)]
+    pub recycle_deleted: bool,
+    /// The old version of a file that is overwritten is moved to `recycle_bin_path`.
+    #[serde(default)]
+    pub recycle_overwritten: bool,
+    /// Directory of the server, see [`RecycleBin`](crate::recycle::RecycleBin). Without it both
+    /// options above have no effect.
+    #[serde(default)]
+    pub recycle_bin_path: String,
 }
 
 impl Default for SessionConfig {
@@ -537,6 +547,9 @@ impl Default for SessionConfig {
             remember_last_dir: false,
             color_hex: None,
             aws_profile: None,
+            recycle_deleted: false,
+            recycle_overwritten: false,
+            recycle_bin_path: String::new(),
         }
     }
 }

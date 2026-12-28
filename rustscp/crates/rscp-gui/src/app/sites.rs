@@ -1005,7 +1005,7 @@ mod tests {
             let mut opened = Vec::new();
             while let Ok(cmd) = commands.try_recv() {
                 match cmd {
-                    UiCommand::Connect { tab_id, config } => opened.push((tab_id, config.host)),
+                    UiCommand::Connect { tab_id, config, .. } => opened.push((tab_id, config.host)),
                     UiCommand::Disconnect { .. } => panic!("a session is closed"),
                     _ => {}
                 }
@@ -1107,7 +1107,7 @@ mod tests {
     /// Tab and host of the session that is opened next.
     fn opened(commands: &mut mpsc::UnboundedReceiver<UiCommand>) -> Option<(Uuid, SessionConfig)> {
         sent(commands, |cmd| match cmd {
-            UiCommand::Connect { tab_id, config } => Some((tab_id, config)),
+            UiCommand::Connect { tab_id, config, .. } => Some((tab_id, config)),
             _ => None,
         })
     }

@@ -506,6 +506,7 @@ impl Credentials {
 const USED_RAW_SETTINGS: &[&str] = &[
     "AgentFwd",
     "Compression",
+    "DeleteToRecycleBin",
     "FSProtocol",
     "FtpPasvMode",
     "Ftps",
@@ -513,6 +514,7 @@ const USED_RAW_SETTINGS: &[&str] = &[
     "LocalDirectory",
     "Name",
     "Note",
+    "OverwrittenToRecycleBin",
     "PingInterval",
     "PingIntervalSec",
     "PingIntervalSecs",
@@ -523,6 +525,7 @@ const USED_RAW_SETTINGS: &[&str] = &[
     "ProxyPort",
     "ProxyUsername",
     "PublicKeyFile",
+    "RecycleBinPath",
     "RemoteDirectory",
     "S3DefaultRegion",
     "S3Profile",
@@ -570,10 +573,8 @@ const FIXED_RAW_SETTINGS: &[(&str, &str)] = &[
     ("AuthGSSAPIKEX", "0"),
     ("AuthKI", "1"),
     ("AuthKIPassword", "1"),
-    ("DeleteToRecycleBin", "0"),
     ("FollowDirectorySymlinks", "0"),
     ("FtpProxyLogonType", "0"),
-    ("OverwrittenToRecycleBin", "0"),
     ("ResolveSymlinks", "1"),
     ("SshNoUserAuth", "0"),
     ("TryAgent", "0"),
@@ -748,6 +749,15 @@ pub(crate) fn apply_raw_settings(
     }
     if let Some(on) = raw.take_bool("FtpPasvMode")? {
         cfg.ftp_passive = on;
+    }
+    if let Some(on) = raw.take_bool("DeleteToRecycleBin")? {
+        cfg.recycle_deleted = on;
+    }
+    if let Some(on) = raw.take_bool("OverwrittenToRecycleBin")? {
+        cfg.recycle_overwritten = on;
+    }
+    if let Some(dir) = raw.take("RecycleBinPath") {
+        cfg.recycle_bin_path = dir;
     }
     if matches!(
         cfg.protocol,
@@ -1160,8 +1170,13 @@ pub fn generate_session_url_with_options(config: &SessionConfig, opts: &UrlGenOp
         config.protocol == Protocol::S3 && opts.include_advanced && !profile.trim().is_empty()
     });
 
+    // Without a directory or anything to move there, the settings have no effect.
+    let uses_bin = opts.include_advanced
+        && !config.recycle_bin_path.trim().is_empty()
+        && (config.recycle_deleted || config.recycle_overwritten);
+
     let mut out = format!("{scheme}://");
-    let has_raw_settings = raw_password.is_some() || profile.is_some();
+    let has_raw_settings = raw_password.is_some() || profile.is_some() || uses_bin;
     if !login.user.is_empty() || secret.is_some() || has_raw_settings {
         out.push_str(&percent_encode_component(login.user));
         if let Some(secret) = secret {
@@ -1175,6 +1190,16 @@ pub fn generate_session_url_with_options(config: &SessionConfig, opts: &UrlGenOp
         if let Some(profile) = profile {
             out.push_str(";x-S3Profile=");
             out.push_str(&percent_encode_component(profile));
+        }
+        if uses_bin {
+            if config.recycle_deleted {
+                out.push_str(";x-DeleteToRecycleBin=1");
+            }
+            if config.recycle_overwritten {
+                out.push_str(";x-OverwrittenToRecycleBin=1");
+            }
+            out.push_str(";x-RecycleBinPath=");
+            out.push_str(&percent_encode_component(&config.recycle_bin_path));
         }
         out.push('@');
     }
@@ -2001,6 +2026,36 @@ mod tests {
         let again = parse_session_url(&url).unwrap();
         assert_eq!(again.aws_profile, config.aws_profile, "{url}");
         assert!(again.username.is_empty(), "{url}");
+    }
+
+    #[test]
+    fn recycle_bin_survives_a_session_url() {
+        let bin = |config: &SessionConfig| {
+            (config.recycle_deleted, config.recycle_overwritten, config.recycle_bin_path.clone())
+        };
+        for (deleted, overwritten, username) in
+            [(true, false, "joe"), (false, true, ""), (true, true, "joe")]
+        {
+            let config = SessionConfig {
+                protocol: Protocol::Sftp,
+                host: "h".into(),
+                username: username.into(),
+                recycle_deleted: deleted,
+                recycle_overwritten: overwritten,
+                recycle_bin_path: "/home/joe/th\u{f9}ng r\u{e1}c;@:1".into(),
+                ..Default::default()
+            };
+            let url = generate_session_url(&config, false);
+            assert_eq!(bin(&parse_session_url(&url).unwrap()), bin(&config), "{url}");
+        }
+        // Without anything to move there, the directory is not a part of the URL.
+        let config = SessionConfig {
+            protocol: Protocol::Sftp,
+            host: "h".into(),
+            recycle_bin_path: "/bin".into(),
+            ..Default::default()
+        };
+        assert_eq!(generate_session_url(&config, false), "sftp://h");
     }
 
     #[test]

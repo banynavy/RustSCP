@@ -4,7 +4,7 @@ use crate::backend::ANSWER_LIMIT;
 use crate::messages::{RelocateFailure, RelocateOp};
 use rscp_core::{
     CoreError, CoreResult, EntryKind, OverwriteChoice, OverwritePromptFn, OverwriteQuery,
-    Protocol, RemoteEntry, RemoteFileSystem, TransferDirection,
+    Protocol, RecycleBin, RemoteEntry, RemoteFileSystem, TransferDirection,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,8 @@ pub struct Relocated {
     pub changed: bool,
     /// The session was closed before everything was done.
     pub stopped: Option<StoppedAt>,
+    /// Files that were overwritten, and where their old versions are now.
+    pub recycled: Vec<(String, String)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,8 +50,10 @@ struct Batch<'a> {
     fs: &'a dyn RemoteFileSystem,
     op: RelocateOp,
     prompt: &'a OverwritePromptFn,
+    bin: Option<&'a RecycleBin>,
     cancel: &'a CancellationToken,
     overwrite_all: Option<bool>,
+    recycled: Vec<(String, String)>,
     changed: bool,
     /// Whether the server was asked to change something for the current item.
     is_begun: bool,
@@ -124,6 +128,46 @@ impl Batch<'_> {
                 copied?;
                 Ok(Outcome::Done)
             }
+        }
+    }
+
+    /// Moves the file that is to be overwritten to the recycle bin, and returns its place there.
+    /// `None` when it is lost by being overwritten. After an error it must not be overwritten.
+    async fn recycle(&mut self, target: &str) -> CoreResult<Option<String>> {
+        let Some(bin) = self.bin else {
+            return Ok(None);
+        };
+        if bin.is_exempt(self.fs, target).await? {
+            return Ok(None);
+        }
+        let old = bin.take(self.fs, target).await?;
+        self.recycled.push((target.to_string(), old.clone()));
+        Ok(Some(old))
+    }
+
+    /// The new file has not arrived, so the old version comes back if its place is still free.
+    async fn put_back(
+        &mut self,
+        old: &str,
+        target: &str,
+        failure: RelocateFailure,
+    ) -> RelocateFailure {
+        let is_lost = matches!(failure, RelocateFailure::ConnectionLost(_));
+        if !is_lost
+            && matches!(look_up(self.fs, target).await, Ok(None))
+            && self.fs.rename(old, target, false).await.is_ok()
+        {
+            self.recycled.pop();
+            return failure;
+        }
+        let note = |e: String| {
+            let e = e.trim_end_matches('.');
+            format!("{e}. The old version of '{target}' is in the recycle bin as '{old}'")
+        };
+        match failure {
+            RelocateFailure::ConnectionLost(e) => RelocateFailure::ConnectionLost(note(e)),
+            RelocateFailure::Other(e) => RelocateFailure::Other(note(e)),
+            other => other,
         }
     }
 
@@ -213,11 +257,18 @@ impl Batch<'_> {
         // Even a failure may have removed the target.
         self.changed = true;
         self.is_begun = true;
-        match self.op {
-            RelocateOp::Rename => self.fs.rename(from, to, true).await?,
-            RelocateOp::Duplicate => return self.copy(from, to).await,
+        let old = self.recycle(to).await?;
+        let result = match self.op {
+            RelocateOp::Rename => {
+                let renamed = self.fs.rename(from, to, old.is_none()).await;
+                renamed.map(|()| Outcome::Done).map_err(RelocateFailure::from)
+            }
+            RelocateOp::Duplicate => self.copy(from, to).await,
+        };
+        match (result, old) {
+            (Err(failure), Some(old)) => Err(self.put_back(&old, to, failure).await),
+            (result, _) => result,
         }
-        Ok(Outcome::Done)
     }
 
     /// When the session is being closed, the item gets a moment to end, but the server may not
@@ -243,12 +294,13 @@ impl Batch<'_> {
 
 /// Processes `items` (old and new full path) in order. `report` gets the result of each item that
 /// was done or failed, and how many of the following ones are given up because of the failure.
-/// `cancel` means that the session is being closed.
+/// Files that are overwritten go to the `bin`. `cancel` means that the session is being closed.
 pub async fn relocate(
     fs: &dyn RemoteFileSystem,
     op: RelocateOp,
     items: &[(String, String)],
     prompt: &OverwritePromptFn,
+    bin: Option<&RecycleBin>,
     cancel: &CancellationToken,
     report: &mut (dyn FnMut(&str, &str, Result<(), RelocateFailure>, usize) + Send),
 ) -> Relocated {
@@ -256,8 +308,10 @@ pub async fn relocate(
         fs,
         op,
         prompt,
+        bin,
         cancel,
         overwrite_all: None,
+        recycled: Vec::new(),
         changed: false,
         is_begun: false,
     };
@@ -295,6 +349,7 @@ pub async fn relocate(
     Relocated {
         changed: batch.changed,
         stopped,
+        recycled: batch.recycled,
     }
 }
 
@@ -325,7 +380,7 @@ pub(crate) mod tests {
         pub read_only: bool,
         /// Writers wait until a permit is available.
         pub write_gate: Option<Arc<tokio::sync::Semaphore>>,
-        /// Paths that may not be written.
+        /// Paths that may neither be written nor renamed.
         pub refused: Mutex<Vec<String>>,
         /// Closed for good, like a session of the user.
         pub closed: AtomicBool,
@@ -335,6 +390,10 @@ pub(crate) mod tests {
         pub breaks_after: Mutex<Option<usize>>,
         /// Listing a directory or deleting something is an error of the program.
         pub panics: bool,
+        /// Renaming goes on when a permit is available.
+        pub rename_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// Home directory of the account.
+        pub home: Option<String>,
         /// The command `wait` goes on when a permit is available.
         pub command_gate: Option<Arc<tokio::sync::Semaphore>>,
     }
@@ -438,6 +497,13 @@ pub(crate) mod tests {
             Ok("/".into())
         }
 
+        async fn home_dir(&self) -> CoreResult<Option<String>> {
+            if self.unreachable.as_deref() == Some("~") {
+                return Err(CoreError::ConnectionLost("simulated".into()));
+            }
+            Ok(self.home.clone())
+        }
+
         async fn cd(&self, path: &str) -> CoreResult<String> {
             self.answer().await;
             if self.unreachable.as_deref() == Some(path) {
@@ -505,8 +571,13 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        async fn remove_dir(&self, path: &str, _recursive: bool) -> CoreResult<()> {
-            self.remove_file(path).await
+        async fn remove_dir(&self, path: &str, recursive: bool) -> CoreResult<()> {
+            self.remove_file(path).await?;
+            if recursive {
+                let below = format!("{path}/");
+                self.files.lock().unwrap().retain(|path, _| !path.starts_with(&below));
+            }
+            Ok(())
         }
 
         async fn rename(&self, from: &str, to: &str, overwrite: bool) -> CoreResult<()> {
@@ -514,6 +585,12 @@ pub(crate) mod tests {
             self.answer().await;
             if self.unreachable.as_deref() == Some(from) {
                 return Err(CoreError::ConnectionLost("simulated".into()));
+            }
+            if let Some(gate) = &self.rename_gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            if self.refused.lock().unwrap().iter().any(|path| path == from) {
+                return Err(CoreError::PermissionDenied(from.to_string()));
             }
             let source = self
                 .find(from)
@@ -528,6 +605,12 @@ pub(crate) mod tests {
                 files.remove(&target);
             }
             files.insert(to.to_string(), content);
+            let below = format!("{source}/");
+            let inside: Vec<_> = files.keys().filter(|p| p.starts_with(&below)).cloned().collect();
+            for path in inside {
+                let content = files.remove(&path).unwrap();
+                files.insert(format!("{to}/{}", &path[below.len()..]), content);
+            }
             Ok(())
         }
 
@@ -703,7 +786,7 @@ pub(crate) mod tests {
         let (mut done, mut failed) = (Vec::new(), Vec::new());
         let cancel = CancellationToken::new();
         let items = pairs(items);
-        let relocated = relocate(fs, op, &items, &prompt, &cancel, &mut |from, _, result, rest| {
+        let relocated = relocate(fs, op, &items, &prompt, None, &cancel, &mut |from, _, result, rest| {
             match result {
                 Ok(()) => done.push(from.to_string()),
                 Err(e) => failed.push((from.to_string(), e, rest)),
@@ -741,11 +824,73 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn overwritten_file_goes_to_the_recycle_bin_or_stays() {
+        let bin = RecycleBin::new("/trash").unwrap();
+        let relocated = |fs: Arc<FakeServer>, op, items: &[(&str, &str)]| {
+            let (bin, items) = (bin.clone(), pairs(items));
+            async move {
+                let (prompt, _) = answers(&[OverwriteAll]);
+                let cancel = CancellationToken::new();
+                let mut failed = Vec::new();
+                let mut report = |_: &str, _: &str, result: Result<(), RelocateFailure>, _| {
+                    failed.extend(result.err().map(|e| e.to_string()));
+                };
+                let bin = Some(&bin);
+                let done = relocate(&*fs, op, &items, &prompt, bin, &cancel, &mut report).await;
+                (done.recycled, failed)
+            }
+        };
+        for op in [Rename, Duplicate] {
+            let fs = Arc::new(FakeServer::new(&[("/a", "new"), ("/b", "old")]));
+            let (recycled, failed) = relocated(fs.clone(), op, &[("/a", "/b")]).await;
+            assert!(failed.is_empty(), "{failed:?}");
+            let [(from, to)] = &recycled[..] else {
+                panic!("{recycled:?}");
+            };
+            assert!(from == "/b" && to.starts_with("/trash/b-"), "{to}");
+            assert_eq!(fs.text(to).as_deref(), Some("old"));
+            assert_eq!(fs.text("/b").as_deref(), Some("new"));
+
+            // One that is in the bin has been there long enough.
+            fs.put("/a", "newer");
+            let (recycled, failed) = relocated(fs.clone(), op, &[("/a", to.as_str())]).await;
+            assert!(recycled.is_empty() && failed.is_empty());
+            assert_eq!(fs.text(to).as_deref(), Some("newer"));
+
+            // There is a file where the bin should be.
+            let fs = Arc::new(FakeServer::new(&[("/a", "new"), ("/b", "old"), ("/trash", "x")]));
+            let (recycled, failed) = relocated(fs.clone(), op, &[("/a", "/b")]).await;
+            assert!(recycled.is_empty() && failed.len() == 1, "{failed:?}");
+            assert_eq!(fs.text("/a").as_deref(), Some("new"));
+            assert_eq!(fs.text("/b").as_deref(), Some("old"));
+        }
+
+        // The new file cannot get there, so the old one comes back.
+        let fs = Arc::new(FakeServer::new(&[("/a", "new"), ("/b", "old")]));
+        let (prompt, _) = answers(&[Overwrite]);
+        let asked = fs.clone();
+        let refuses: OverwritePromptFn = Arc::new(move |query| {
+            asked.refused.lock().unwrap().push("/a".into());
+            prompt(query)
+        });
+        let (items, cancel) = (pairs(&[("/a", "/b")]), CancellationToken::new());
+        let mut failures = 0;
+        let mut report = |_: &str, _: &str, result: Result<(), RelocateFailure>, _: usize| {
+            failures += usize::from(result.is_err());
+        };
+        let done =
+            relocate(&*fs, Rename, &items, &refuses, Some(&bin), &cancel, &mut report).await;
+        assert!(done.recycled.is_empty() && failures == 1);
+        assert_eq!(fs.text("/a").as_deref(), Some("new"));
+        assert_eq!(fs.text("/b").as_deref(), Some("old"));
+    }
+
+    #[tokio::test]
     async fn question_shows_both_files() {
         let fs = FakeServer::new(&[("/a", "12345"), ("/b", "1")]);
         let (prompt, asked) = answers(&[Skip]);
         let (items, cancel) = (pairs(&[("/a", "/b")]), CancellationToken::new());
-        relocate(&fs, Rename, &items, &prompt, &cancel, &mut |_, _, _, _| {}).await;
+        relocate(&fs, Rename, &items, &prompt, None, &cancel, &mut |_, _, _, _| {}).await;
         let asked = asked.lock().unwrap();
         assert_eq!((asked[0].source_path.as_str(), asked[0].source_size), ("/a", 5));
         assert_eq!((asked[0].dest_path.as_str(), asked[0].dest_size), ("/b", 1));
@@ -814,7 +959,7 @@ pub(crate) mod tests {
             }
             cancel.cancel();
         };
-        let work = relocate(&fs, Duplicate, &items, &prompt, &cancel, &mut report);
+        let work = relocate(&fs, Duplicate, &items, &prompt, None, &cancel, &mut report);
         let (relocated, ()) = tokio::join!(work, close);
         assert_eq!((fs.count("copy"), reported), (1, 0));
         let is_begun = true;
@@ -832,23 +977,23 @@ pub(crate) mod tests {
             closing.cancel();
             Box::pin(std::future::pending())
         });
-        let relocated = relocate(&fs, Rename, &items, &prompt, &cancel, &mut |_, _, _, _| {}).await;
+        let relocated = relocate(&fs, Rename, &items, &prompt, None, &cancel, &mut |_, _, _, _| {}).await;
         let stopped = Some(StoppedAt {
             index: 1,
             is_begun: false,
         });
-        assert_eq!(relocated, Relocated { changed: true, stopped });
+        assert_eq!((relocated.changed, relocated.stopped), (true, stopped));
         assert_eq!(fs.text("/b").as_deref(), Some("b"));
         assert_eq!(fs.text("/d/b").as_deref(), Some("old"));
 
         // Closed before the first one.
         let fs = FakeServer::new(&[("/a", "a")]);
-        let relocated = relocate(&fs, Rename, &items, &prompt, &cancel, &mut |_, _, _, _| {}).await;
+        let relocated = relocate(&fs, Rename, &items, &prompt, None, &cancel, &mut |_, _, _, _| {}).await;
         let stopped = Some(StoppedAt {
             index: 0,
             is_begun: false,
         });
-        assert_eq!(relocated, Relocated { changed: false, stopped });
+        assert_eq!((relocated.changed, relocated.stopped), (false, stopped));
         assert_eq!(fs.count("rename"), 0);
     }
 

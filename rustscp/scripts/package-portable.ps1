@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.3",
+    [string]$Version = "0.2.0",
     # Where rscp.exe and rscp-gui.exe are. Cargo cannot replace the ones in target\release while they are running.
     [string]$ReleaseDir
 )

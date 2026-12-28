@@ -9,6 +9,7 @@ use crate::messages::{
 use crate::site_dialogs::{
     self, join_names, open_vault, secrets_of, storage_error_text, ImportKind, VaultReason,
 };
+use crate::sync_profile_dialog::{show_profile_row, ChosenProfile, ProfileRow};
 use crate::theme::UiTheme;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use egui::{Color32, RichText, ScrollArea, Sense, TextEdit};
@@ -29,6 +30,7 @@ use rscp_storage::{
     CustomCommandStore, EncryptedBlob, LocationProfile, LockedSecrets, SiteEntry, SiteStore,
     StorageError, Vault, WorkspaceEntry,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -584,6 +586,7 @@ pub enum AdvancedCategory {
     #[default]
     Environment,
     Directories,
+    RecycleBin,
     Connection,
     Sftp,
     ScpShell,
@@ -675,7 +678,7 @@ struct LoadedSite {
 }
 
 /// Settings that have a meaning only together: names in the form and names of the stored fields.
-const COUPLED_SETTINGS: [(&[&str], &[&str]); 3] = [
+const COUPLED_SETTINGS: [(&[&str], &[&str]); 4] = [
     (
         &["protocol", "host", "port", "username", "auth", "extra_password", "aws_profile"],
         &[
@@ -696,6 +699,10 @@ const COUPLED_SETTINGS: [(&[&str], &[&str]); 3] = [
     ),
     (&["proxy"], &["proxy", "encrypted_proxy_password"]),
     (&["ssh_tunnel"], &["ssh_tunnel", "encrypted_tunnel_secret"]),
+    (
+        &["recycle_deleted", "recycle_overwritten", "recycle_bin_path"],
+        &["recycle_deleted", "recycle_overwritten", "recycle_bin_path"],
+    ),
 ];
 
 fn to_json(value: &impl serde::Serialize) -> serde_json::Value {
@@ -715,19 +722,28 @@ fn keep_untouched(
     stored: &SiteEntry,
 ) -> SiteEntry {
     let changed = |field: &&str| before[*field] != now[*field];
-    let stored = to_json(stored);
-    let mut fields = to_json(&site);
-    for (field, value) in fields.as_object_mut().into_iter().flatten() {
-        let field = field.as_str();
+    let (serde_json::Value::Object(stored), serde_json::Value::Object(mut fields)) =
+        (to_json(stored), to_json(&site))
+    else {
+        return site;
+    };
+    // A setting that is not used is left out, so the names of both are needed.
+    let names: BTreeSet<String> = fields.keys().chain(stored.keys()).cloned().collect();
+    for name in names {
+        let field = name.as_str();
         let touched = match COUPLED_SETTINGS.iter().find(|(_, names)| names.contains(&field)) {
             Some((shown, _)) => shown.iter().any(changed),
             None => changed(&field),
         };
-        if !touched {
-            *value = stored[field].clone();
+        if touched {
+            continue;
         }
+        match stored.get(field) {
+            Some(value) => fields.insert(name, value.clone()),
+            None => fields.remove(field),
+        };
     }
-    serde_json::from_value(fields).unwrap_or(site)
+    serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or(site)
 }
 
 fn is_ssh(protocol: Protocol) -> bool {
@@ -785,6 +801,10 @@ pub struct LoginFormState {
     pub initial_local_dir: String,
     pub sync_browsing_on_connect: bool,
     pub remember_last_dir: bool,
+    /// Both are off without a path.
+    pub recycle_deleted: bool,
+    pub recycle_overwritten: bool,
+    pub recycle_bin_path: String,
     pub keepalive_secs: String,
     pub timeout_secs: String,
     pub expected_hostkey: String,
@@ -845,6 +865,11 @@ impl LoginFormState {
     pub fn has_unsaved_edit(&self) -> bool {
         let is_editable = self.selected_site_id.is_none() || self.editing_saved_site;
         is_editable && self.shown != self.shown_settings()
+    }
+
+    /// Whether the user is just being asked what becomes of the changes in the form.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
     }
 
     /// Whether the form has what a login needs at least.
@@ -967,6 +992,9 @@ impl Default for LoginFormState {
             initial_local_dir: String::new(),
             sync_browsing_on_connect: false,
             remember_last_dir: false,
+            recycle_deleted: false,
+            recycle_overwritten: false,
+            recycle_bin_path: String::new(),
             keepalive_secs: String::new(),
             timeout_secs: String::new(),
             expected_hostkey: String::new(),
@@ -1079,6 +1107,7 @@ impl LoginFormState {
         self.initial_local_dir.clear();
         self.sync_browsing_on_connect = false;
         self.remember_last_dir = false;
+        self.apply_recycle_bin("", false, false);
         self.keepalive_secs = "30".to_string();
         self.timeout_secs = "30".to_string();
         self.expected_hostkey.clear();
@@ -1118,6 +1147,19 @@ impl LoginFormState {
             self.name.clear();
             self.shown = self.shown_settings();
         }
+    }
+
+    /// Neither the root nor the home directory can be the bin: then everything would be in it.
+    fn has_unusable_bin(&self) -> bool {
+        let path = self.recycle_bin_path.trim();
+        !path.is_empty() && normalize_remote_path(&format!("/{path}")) == "/"
+    }
+
+    fn apply_recycle_bin(&mut self, path: &str, deleted: bool, overwritten: bool) {
+        self.recycle_bin_path = path.to_string();
+        let has_bin = !path.trim().is_empty();
+        self.recycle_deleted = deleted && has_bin;
+        self.recycle_overwritten = overwritten && has_bin;
     }
 
     fn apply_aws_profile_opt(&mut self, profile: Option<&str>) {
@@ -1270,6 +1312,8 @@ impl LoginFormState {
             .unwrap_or_default();
         self.sync_browsing_on_connect = cfg.sync_browsing_on_connect;
         self.remember_last_dir = cfg.remember_last_dir;
+        let bin = &cfg.recycle_bin_path;
+        self.apply_recycle_bin(bin, cfg.recycle_deleted, cfg.recycle_overwritten);
         self.keepalive_secs = cfg.keepalive_secs.to_string();
         self.timeout_secs = cfg.timeout_secs.to_string();
         self.expected_hostkey = cfg.expected_hostkey.clone().unwrap_or_default();
@@ -1320,6 +1364,8 @@ impl LoginFormState {
             .unwrap_or_default();
         self.sync_browsing_on_connect = entry.sync_browsing_on_connect;
         self.remember_last_dir = entry.remember_last_dir;
+        let bin = &entry.recycle_bin_path;
+        self.apply_recycle_bin(bin, entry.recycle_deleted, entry.recycle_overwritten);
         self.webdav_base_path = entry.webdav_base_path.clone().unwrap_or_default();
         self.s3_region = entry.s3_region.clone().unwrap_or_default();
         self.s3_bucket = entry.s3_bucket.clone().unwrap_or_default();
@@ -1591,6 +1637,8 @@ impl LoginFormState {
             name => name.to_string(),
         });
 
+        let has_bin = !self.recycle_bin_path.trim().is_empty();
+
         SessionConfig {
             name: self.name.trim().to_string(),
             protocol: self.protocol,
@@ -1632,6 +1680,10 @@ impl LoginFormState {
             remember_last_dir: self.remember_last_dir,
             color_hex: self.color_hex.clone(),
             aws_profile,
+            // The boxes stay checked while another path is being typed.
+            recycle_deleted: self.recycle_deleted && has_bin,
+            recycle_overwritten: self.recycle_overwritten && has_bin,
+            recycle_bin_path: self.recycle_bin_path.trim().to_string(),
         }
     }
 }
@@ -2599,6 +2651,20 @@ fn go_to(
         return None;
     }
     take_site_step(step, form, site_store, vault, txt)
+}
+
+/// Logs in to a stored site for something outside of the dialog. The dialog is opened if it has to
+/// ask about changes in the form first.
+pub fn log_in_to_site(
+    id: Uuid,
+    form: &mut LoginFormState,
+    site_store: &mut SiteStore,
+    vault: &mut Vault,
+    txt: &UiText,
+) -> Option<LoginTask> {
+    let task = go_to(SiteStep::Login(id), form, site_store, vault, txt);
+    form.open |= form.leaving.is_some();
+    task
 }
 
 /// Does the step that has been waiting for the decision about the changes in the form.
@@ -4672,7 +4738,7 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
         .collapsible(false)
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
-                // Left 12-category list (matching SiteAdvanced.dfm)
+                // Left category list (matching SiteAdvanced.dfm)
                 ui.vertical(|ui| {
                     ui.set_width(196.0);
                     white_box(ui, |ui| {
@@ -4693,6 +4759,11 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
                                         AdvancedCategory::Directories,
                                         IconKind::Folder,
                                         txt.adv_cat_directories,
+                                    ),
+                                    (
+                                        AdvancedCategory::RecycleBin,
+                                        IconKind::Delete,
+                                        txt.adv_cat_recycle_bin,
                                     ),
                                     (
                                         AdvancedCategory::Connection,
@@ -4834,6 +4905,33 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
                                     txt.adv_sync_on_connect,
                                 );
                                 ui.checkbox(&mut form.remember_last_dir, txt.adv_remember_dir);
+                            }
+                            AdvancedCategory::RecycleBin => {
+                                dialog_header(ui, IconKind::Delete, txt.adv_cat_recycle_bin, None);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                let has_bin = !form.recycle_bin_path.trim().is_empty();
+                                for (value, label) in [
+                                    (&mut form.recycle_deleted, txt.adv_bin_deleted),
+                                    (&mut form.recycle_overwritten, txt.adv_bin_overwritten),
+                                ] {
+                                    ui.add_enabled(has_bin, egui::Checkbox::new(value, label));
+                                }
+                                ui.add_space(8.0);
+                                ui.label(txt.adv_bin_path);
+                                ui.add(
+                                    TextEdit::singleline(&mut form.recycle_bin_path)
+                                        .hint_text("/tmp/recycle-bin")
+                                        .desired_width(320.0),
+                                );
+                                ui.add_space(4.0);
+                                if form.has_unusable_bin() {
+                                    let color = ui.visuals().error_fg_color;
+                                    let text = RichText::new(txt.adv_bin_unusable).color(color);
+                                    ui.add(egui::Label::new(text).wrap());
+                                }
+                                let hint = RichText::new(txt.adv_bin_hint).small();
+                                ui.add(egui::Label::new(hint).wrap());
                             }
                             AdvancedCategory::Connection => {
                                 dialog_header(ui, IconKind::Connect, txt.adv_cat_connection, None);
@@ -5250,6 +5348,11 @@ pub fn show_advanced_site_dialog(ctx: &egui::Context, form: &mut LoginFormState,
     // In a text of several lines, the field keeps the focus.
     close_requested |= keys.confirms(ctx);
     cancel |= !open || keys.escape;
+    if close_requested && editable && form.has_unusable_bin() {
+        // The page tells why.
+        form.advanced_category = AdvancedCategory::RecycleBin;
+        close_requested = false;
+    }
     if close_requested || cancel {
         let before = form.before_advanced.take();
         if let Some(before) = before.filter(|_| !close_requested) {
@@ -5441,9 +5544,57 @@ pub struct DeleteConfirmState {
     pub open: bool,
     pub is_remote: bool,
     /// What is really going to happen to local files, not what the preferences say: Shift+F8 does
-    /// the opposite. On the server there is no Recycle Bin.
+    /// the opposite.
     pub use_trash: bool,
+    /// The recycle bin of the server that gets the items, unless they are deleted for good.
+    pub bin: Option<DeleteToBin>,
     pub item_names: Vec<String>,
+}
+
+/// See [`DeleteConfirmState::bin`].
+pub struct DeleteToBin {
+    pub dir: String,
+    /// Whether it is known where the bin is, and so which items are exempt from it.
+    pub is_located: bool,
+    /// Positions of the items that are in the bin, and so are deleted for good.
+    pub exempt: HashSet<usize>,
+    /// Positions of those that stay: the bin itself, and directories that have it in them.
+    pub refused: HashSet<usize>,
+}
+
+impl DeleteConfirmState {
+    /// Whether the dialog can do anything with the items.
+    fn can_delete(&self) -> bool {
+        self.bin.as_ref().is_none_or(|bin| bin.refused.len() < self.item_names.len())
+    }
+
+    /// What is going to happen.
+    fn warning(&self, txt: &UiText) -> Cow<'static, str> {
+        match &self.bin {
+            Some(bin) => {
+                let (exempt, refused) = (bin.exempt.len(), bin.refused.len());
+                let mut lines = Vec::new();
+                if exempt + refused < self.item_names.len() {
+                    lines.push(format!("{} {}", txt.delete_warn_bin, shown_name(&bin.dir)));
+                }
+                if !bin.is_located {
+                    lines.push(txt.delete_bin_unknown.into());
+                }
+                if exempt == self.item_names.len() {
+                    lines.push(txt.delete_bin_all_exempt.into());
+                } else if exempt > 0 {
+                    lines.push(txt.delete_bin_exempt.into());
+                }
+                if refused > 0 {
+                    lines.push(txt.delete_bin_refused.into());
+                }
+                lines.join("\n").into()
+            }
+            None if self.is_remote => txt.delete_warn_remote.into(),
+            None if self.use_trash => txt.delete_warn_recycle.into(),
+            None => txt.delete_warn_local.into(),
+        }
+    }
 }
 
 pub fn show_delete_confirm_dialog(
@@ -5471,14 +5622,8 @@ pub fn show_delete_confirm_dialog(
         .collapsible(false)
         .show(ctx, |ui| {
             let header_title = format!("{} ({})", txt.delete_prompt, state.item_names.len());
-            let subtitle = if state.is_remote {
-                txt.delete_warn_remote
-            } else if state.use_trash {
-                txt.delete_warn_recycle
-            } else {
-                txt.delete_warn_local
-            };
-            dialog_header(ui, IconKind::Warning, &header_title, Some(subtitle));
+            let warning = state.warning(txt);
+            dialog_header(ui, IconKind::Warning, &header_title, Some(&warning));
 
             white_box(ui, |ui| {
                 ui.set_min_width(420.0);
@@ -5502,6 +5647,17 @@ pub fn show_delete_confirm_dialog(
                                     ui.set_min_width(406.0);
                                     ui.horizontal(|ui| {
                                         icons::draw_icon(ui, IconKind::FileGeneric, 14.0);
+                                        let mark = state.bin.as_ref().and_then(|bin| {
+                                            if bin.refused.contains(&idx) {
+                                                return Some(txt.delete_mark_refused);
+                                            }
+                                            let is_exempt = bin.exempt.contains(&idx);
+                                            is_exempt.then_some(txt.delete_mark_exempt)
+                                        });
+                                        if let Some(mark) = mark {
+                                            let color = ui.visuals().warn_fg_color;
+                                            ui.label(RichText::new(mark).small().color(color));
+                                        }
                                         ui.label(
                                             RichText::new(shown_name(name)).monospace().color(text_color),
                                         );
@@ -5523,10 +5679,10 @@ pub fn show_delete_confirm_dialog(
                     Some(IconKind::Delete),
                     txt.act_delete,
                     DialogBtnStyle::Danger,
-                    true,
+                    state.can_delete(),
                 )
                 .clicked()
-                    || keys.enter
+                    || (keys.enter && state.can_delete())
                 {
                     result = Some(true);
                     close_requested = true;
@@ -7073,6 +7229,8 @@ pub struct SyncChecklist {
     half_written: HashSet<String>,
     /// From the execution that has not done the items.
     rest: TransferRest,
+    /// That execution has deleted local files to the Recycle Bin.
+    use_trash: bool,
 }
 
 impl SyncChecklist {
@@ -7085,6 +7243,7 @@ impl SyncChecklist {
             incomplete: Vec::new(),
             half_written: HashSet::new(),
             rest: TransferRest::default(),
+            use_trash: false,
         }
     }
 }
@@ -7110,6 +7269,10 @@ struct SyncWork {
     id: Uuid,
     scope: SyncScope,
     is_comparison: bool,
+    /// Local files are deleted to the Recycle Bin.
+    use_trash: bool,
+    /// The profile that was chosen when it began.
+    profile: Option<ChosenProfile>,
     /// The user has stopped it.
     is_stopping: bool,
     progress: SyncProgress,
@@ -7135,6 +7298,7 @@ pub struct SyncDialogState {
     /// The open dialog stays in the directories of an execution although the panels go elsewhere.
     stays: bool,
     pub status: Option<String>,
+    pub profiles: ProfileRow,
 }
 
 impl Default for SyncDialogState {
@@ -7156,6 +7320,7 @@ impl Default for SyncDialogState {
             shown: None,
             stays: false,
             status: None,
+            profiles: ProfileRow::default(),
         }
     }
 }
@@ -7168,20 +7333,25 @@ fn same_sync_options(a: &SyncOptions, b: &SyncOptions) -> bool {
 }
 
 impl SyncDialogState {
+    /// With the settings that are shown. `transfer_options` are those of the program, which a
+    /// profile does not use.
     pub fn options(&self, transfer_options: &TransferOptions) -> SyncOptions {
+        let saved = self.profiles.chosen.as_ref().map(|profile| &profile.options);
         SyncOptions {
             direction: self.direction,
             criterion: self.criterion,
             delete_extraneous: self.delete_extraneous,
             mirror: self.mirror,
             mask: FileMask::parse(&self.mask),
-            transfer_options: transfer_options.clone(),
+            transfer_options: saved.map_or(transfer_options, |o| &o.transfer_options).clone(),
             time_offset_secs: self.time_offset_input.trim().parse::<i64>().unwrap_or(0),
             recursive: self.recursive,
             existing_only: self.existing_only,
-            sync_on_start: false,
+            // The dialog does not show these.
+            sync_on_start: saved.is_some_and(|o| o.sync_on_start),
             timestamps_only: self.timestamps_only,
-            newer_only: false,
+            newer_only: saved.is_some_and(|o| o.newer_only),
+            remote_bin: None,
         }
     }
 
@@ -7196,6 +7366,28 @@ impl SyncDialogState {
         self.recursive = options.recursive;
         self.existing_only = options.existing_only;
         self.timestamps_only = options.timestamps_only;
+    }
+
+    /// Shows the directories and the settings of the profile, or with `None` the directories of the
+    /// panels. The command stops what is not needed any more.
+    pub fn choose_profile(&mut self, profile: Option<ChosenProfile>) -> Option<UiCommand> {
+        let command = self.clear();
+        if let Some(profile) = &profile {
+            self.show_options(&profile.options);
+        }
+        self.profiles.chosen = profile;
+        command
+    }
+
+    /// The directories that the dialog is about when the panels are in these ones.
+    pub fn shown_dirs(&self, local_dir: &Path, remote_dir: &str) -> (PathBuf, String) {
+        if let Some(scope) = self.place() {
+            return (scope.local_root.clone(), scope.remote_root.clone());
+        }
+        match &self.profiles.chosen {
+            Some(profile) => (profile.local_dir.clone(), profile.remote_dir.clone()),
+            None => (local_dir.to_path_buf(), remote_dir.to_string()),
+        }
     }
 
     /// Forgets what is shown. The command stops a comparison that nobody waits for any more; an
@@ -7224,6 +7416,7 @@ impl SyncDialogState {
         self.open = true;
         self.owner_tab_id = Some(tab_id);
         self.stays = false;
+        self.profiles.chosen = None;
         self.show_for(tab_id, local_dir, remote_dir)
     }
 
@@ -7241,6 +7434,7 @@ impl SyncDialogState {
         let mut executions = self.running.iter().filter(|w| !w.is_comparison);
         if let Some(work) = executions.find(|w| w.scope.tab_id == tab_id) {
             let (id, options) = (work.id, work.scope.options.clone());
+            self.profiles.chosen.clone_from(&work.profile);
             let command = if self.shown == Some(id) {
                 None
             } else {
@@ -7281,6 +7475,7 @@ impl SyncDialogState {
         let other_server = self.checklist.as_ref().is_some_and(|c| c.server != *server);
         // The comparison is of the previous session, and it is not known yet of which server.
         let comparing = self.shown_work().is_some_and(|w| w.is_comparison);
+        self.profiles.chosen.take_if(|profile| profile.server != *server);
         if other_server || comparing {
             // Nothing has to be stopped, as this was done together with the session.
             self.clear();
@@ -7293,9 +7488,19 @@ impl SyncDialogState {
             id,
             scope: scope.clone(),
             is_comparison,
+            use_trash: false,
+            profile: self.profiles.chosen.clone(),
             is_stopping: false,
             progress: SyncProgress::default(),
         });
+        id
+    }
+
+    fn start_execution(&mut self, run: &SyncRun) -> Uuid {
+        let id = self.start_work(&run.scope, false);
+        if let Some(work) = self.running.last_mut() {
+            work.use_trash = run.use_trash;
+        }
         id
     }
 
@@ -7308,13 +7513,19 @@ impl SyncDialogState {
         self.checklist = None;
         let id = self.start_work(&scope, true);
         self.show_work(id, txt.sync_scanning);
-        UiCommand::SyncPreview { id, scope }
+        let server = self.profiles.chosen.as_ref().map(|profile| profile.server.clone());
+        UiCommand::SyncPreview { id, scope, server }
     }
 
     /// Executions that have not ended yet, with their tabs. The dialog may show something else.
     pub fn executions(&self) -> impl Iterator<Item = (Uuid, Uuid)> + '_ {
         let executions = self.running.iter().filter(|w| !w.is_comparison);
         executions.map(|w| (w.id, w.scope.tab_id))
+    }
+
+    /// Whether anything is compared or synchronized, in any tab.
+    pub fn is_working(&self) -> bool {
+        !self.running.is_empty()
     }
 
     pub fn is_executing(&self, tab_id: Uuid) -> bool {
@@ -7330,10 +7541,10 @@ impl SyncDialogState {
         let run = SyncRun {
             scope: list.scope.clone(),
             server: list.server.clone(),
-            use_trash,
+            use_trash: use_trash || list.use_trash,
         };
         let (items, rest) = (list.items.clone(), list.rest.clone());
-        let id = self.start_work(&run.scope, false);
+        let id = self.start_execution(&run);
         self.show_work(id, txt.sync_running);
         Some(UiCommand::SyncExecute {
             id,
@@ -7351,7 +7562,7 @@ impl SyncDialogState {
         rest: TransferRest,
         txt: &UiText,
     ) -> UiCommand {
-        let id = self.start_work(&run.scope, false);
+        let id = self.start_execution(&run);
         let is_shown = self.shown.is_none()
             && self.checklist.as_ref().is_some_and(|list| {
                 list.server == run.server
@@ -7365,6 +7576,9 @@ impl SyncDialogState {
                 list.items.clone_from(&items);
             }
             self.show_work(id, txt.sync_running);
+        } else if let Some(work) = self.running.last_mut() {
+            // It is not what the dialog is about.
+            work.profile = None;
         }
         UiCommand::SyncExecute {
             id,
@@ -7433,6 +7647,7 @@ impl SyncDialogState {
             incomplete,
             half_written,
             rest,
+            use_trash: work.use_trash,
             ..SyncChecklist::new(work.scope, server, items)
         });
         self.stays &= self.checklist.is_some();
@@ -7568,13 +7783,17 @@ pub fn show_sync_dialog(
         return;
     }
     // The panels can go elsewhere while the dialog is open.
+    let own = state.profiles.chosen.as_ref();
+    let own = own.map(|profile| (profile.local_dir.clone(), profile.remote_dir.clone()));
+    let (local_dir, remote_dir) = match &own {
+        Some((local_dir, remote_dir)) => (local_dir.as_path(), remote_dir.as_str()),
+        None => (local_dir, remote_dir),
+    };
     if let Some(command) = state.show_for(tab_id, local_dir, remote_dir) {
         let _ = cmd_tx.send(command);
     }
-    let (local_dir, remote_dir) = match state.place() {
-        Some(scope) => (scope.local_root.clone(), scope.remote_root.clone()),
-        None => (local_dir.to_path_buf(), remote_dir.to_string()),
-    };
+    let (local_dir, remote_dir) = state.shown_dirs(local_dir, remote_dir);
+    let use_trash = use_trash || state.profiles.chosen.as_ref().is_some_and(|p| p.use_trash);
 
     let mut open = state.open;
     let mut close_requested = false;
@@ -7585,9 +7804,9 @@ pub fn show_sync_dialog(
     egui::Window::new(txt.sync_title)
         .id(egui::Id::new("winscp_sync_dialog_v2"))
         .open(&mut open)
-        .default_pos(centered_window_pos(ctx, 840.0, 560.0))
-        .default_size([840.0, 560.0])
-        .min_size([740.0, 490.0])
+        .default_pos(centered_window_pos(ctx, 840.0, 600.0))
+        .default_size([840.0, 600.0])
+        .min_size([740.0, 530.0])
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
@@ -7605,6 +7824,11 @@ pub fn show_sync_dialog(
                     ui.disable();
                 }
                 ui.set_min_width(ui.available_width().max(680.0));
+                let is_changed = state.profiles.chosen.as_ref().is_some_and(|profile| {
+                    !same_sync_options(&profile.options, &state.options(transfer_options))
+                });
+                show_profile_row(ui, &mut state.profiles, is_changed, txt);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(txt.sync_direction).strong());
                     ui.radio_value(&mut state.direction, SyncDirection::Remote, txt.sync_dir_remote);
@@ -7642,12 +7866,20 @@ pub fn show_sync_dialog(
                 });
 
                 ui.add_space(4.0);
-                let mut used = transfer_options.clone();
+                let mut used = match state.shown_work() {
+                    Some(work) => work.scope.options.transfer_options.clone(),
+                    None => state.options(transfer_options).transfer_options,
+                };
                 // Files that are compared by time keep it.
                 used.preserve_timestamp |= state.criterion != SyncCriterion::Size;
                 let summary = transfer_summary_text(&used, txt);
-                let summary = format!("{}: {summary}", txt.xfer_title);
+                let of_profile = state.profiles.chosen.is_some();
+                let title = if of_profile { txt.sp_transfer } else { txt.xfer_title };
+                let summary = format!("{title}: {summary}");
                 ui.add(egui::Label::new(RichText::new(summary).small()).wrap());
+                if state.profiles.chosen.as_ref().is_some_and(|p| p.options.newer_only) {
+                    ui.label(RichText::new(txt.sp_newer_only).small());
+                }
             });
 
             let options = state.options(transfer_options);

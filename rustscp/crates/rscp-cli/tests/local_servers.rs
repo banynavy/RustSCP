@@ -1,8 +1,10 @@
 //! Runs the program against small servers on this computer.
 
-use rscp_core::HostKeyInfo;
+use rscp_core::{HostKeyInfo, Protocol, SessionConfig, SyncDirection, SyncOptions};
 use rscp_script::parse_session_url;
-use rscp_storage::{KnownHostsStore, SiteEntry, SiteStore};
+use rscp_storage::{
+    KnownHostsStore, SiteEntry, SiteStore, SyncProfile, SyncProfileStore, Vault,
+};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -461,4 +463,200 @@ fn stored_type_of_host_key_is_requested() {
         assert_eq!(types[0].starts_with("rsa-sha2-"), stored_type_first, "{types:?}\n{text}");
         assert!(types.iter().any(|name| name == "ssh-ed25519"), "{types:?}");
     }
+}
+
+/// A site of the protocol `local`, whose server is a directory.
+fn save_local_site(dir: &Dir, folder: &str, config: SessionConfig) -> SiteEntry {
+    let mut store = SiteStore::load(dir.0.join("config").join("sites.json")).unwrap();
+    // Nothing is encrypted, so the key of the user is not needed.
+    let entry = SiteEntry::from_config(&config, folder, &Vault::new_locked()).unwrap();
+    store.upsert(entry.clone()).unwrap();
+    store.save().unwrap();
+    entry
+}
+
+fn local_site(name: &str, directory: PathBuf) -> SessionConfig {
+    SessionConfig {
+        name: name.into(),
+        protocol: Protocol::Local,
+        initial_remote_dir: Some(directory.to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+}
+
+fn save_profile(dir: &Dir, profile: SyncProfile) {
+    let path = dir.0.join("config").join("sync_profiles.json");
+    let mut store = SyncProfileStore::load(path).unwrap();
+    store.upsert(profile);
+    store.save().unwrap();
+}
+
+fn profile(dir: &Dir, name: &str, site_name: &str, remote_dir: &str) -> SyncProfile {
+    SyncProfile {
+        id: Default::default(),
+        name: name.into(),
+        site_id: None,
+        site_name: site_name.into(),
+        local_dir: dir.0.join("local"),
+        remote_dir: dir.0.join(remote_dir).to_string_lossy().into_owned(),
+        options: SyncOptions::default(),
+        use_trash: false,
+    }
+}
+
+fn args(args: &[&str]) -> Vec<String> {
+    args.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn sync_profile_has_the_site_the_directories_and_the_options() {
+    let dir = Dir::new("profile");
+    dir.write("local/new.txt", "new");
+    dir.write("remote/extra.txt", "extra");
+    dir.write("elsewhere/other.txt", "other");
+    let site = save_local_site(&dir, "Work", local_site("box", dir.0.join("elsewhere")));
+    // By the id, although the name is another one now. Its directory wins over that of the site.
+    let mut by_id = profile(&dir, "Đẩy lên", "Old/name", "remote");
+    by_id.site_id = Some(site.id);
+    by_id.options.delete_extraneous = true;
+    save_profile(&dir, by_id);
+    let mut by_name = profile(&dir, "pull", "work/BOX", "remote");
+    by_name.options.direction = SyncDirection::Local;
+    save_profile(&dir, by_name);
+
+    let (output, text) = dir.run(&args(&["sync", "--list-profiles"]));
+    assert!(output.status.success(), "{text}");
+    let listed = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(listed.contains("Đẩy lên\tremote\tOld/name\t"), "{text}");
+    assert!(listed.contains("pull\tlocal\twork/BOX\t"), "{text}");
+
+    let (output, text) = dir.run(&args(&["sync", "--profile", "đẩy LÊN", "--dry-run"]));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("new.txt") && text.contains("extra.txt"), "{text}");
+    assert!(!dir.0.join("remote/new.txt").exists(), "{text}");
+
+    let (output, text) = dir.run(&args(&["sync", "--profile", "Đẩy lên"]));
+    assert!(output.status.success(), "{text}");
+    assert!(dir.0.join("remote/new.txt").exists(), "{text}");
+    assert!(!dir.0.join("remote/extra.txt").exists(), "{text}");
+    assert!(dir.0.join("elsewhere/other.txt").exists(), "{text}");
+
+    dir.write("remote/from there.txt", "there");
+    let (output, text) = dir.run(&args(&["sync", "--profile", "pull"]));
+    assert!(output.status.success(), "{text}");
+    assert!(dir.0.join("local/from there.txt").exists(), "{text}");
+}
+
+#[test]
+fn sync_profile_that_cannot_run_says_why() {
+    let dir = Dir::new("noprofile");
+    dir.write("local/a.txt", "a");
+    dir.write("remote/b.txt", "b");
+    let (output, text) = dir.run(&args(&["sync", "--list-profiles"]));
+    assert!(output.status.success() && text.contains("No saved"), "{text}");
+    let (output, text) = dir.run(&args(&["sync", "--profile", "web"]));
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("none is saved"), "{text}");
+
+    // Another folder has a site of this name.
+    save_local_site(&dir, "Other", local_site("box", dir.0.join("remote")));
+    save_profile(&dir, profile(&dir, "First", "box", "remote"));
+    save_profile(&dir, profile(&dir, "Second", "Other/box", "missing"));
+    for (name, told) in [
+        ("web", "Saved profiles: First, Second"),
+        ("First", "The site 'box' of the profile 'First' is not found"),
+        ("Second", "missing"),
+    ] {
+        let (output, text) = dir.run(&args(&["sync", "--profile", name]));
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains(told), "{text}");
+    }
+    assert!(!dir.0.join("remote/a.txt").exists());
+}
+
+#[test]
+fn sync_profile_asks_for_the_master_password() {
+    let dir = Dir::new("profilemaster");
+    dir.write("local/up.txt", "from here");
+    dir.write("right.txt", "m\u{1ead}t");
+    let (server, url) = FtpServer::start(&[]);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "helper_saves_a_site_under_a_master_password"])
+        .env("RUSTSCP_CONFIG_DIR", dir.0.join("config"))
+        .env(SAVED_SESSION, url)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut saved = profile(&dir, "ftp", "web", "");
+    saved.remote_dir = "/".into();
+    save_profile(&dir, saved);
+
+    let (output, text) = dir.run(&args(&["--nointeractiveinput", "sync", "--profile", "ftp"]));
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(server.data("/up.txt"), None, "{text}");
+
+    // The directory where the session happens to start is not meant.
+    let mut nowhere = profile(&dir, "nowhere", "web", "");
+    nowhere.remote_dir = " ".into();
+    save_profile(&dir, nowhere);
+    let (output, text) = dir.run(&args(&["--nointeractiveinput", "sync", "--profile", "nowhere"]));
+    assert!(output.status.code() == Some(1) && text.contains("no remote directory"), "{text}");
+
+    let mut with_password = args(&["--master-password-file=right.txt"]);
+    with_password.extend(args(&["sync", "--profile", "ftp"]));
+    let (output, text) = dir.run(&with_password);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(server.data("/up.txt").as_deref(), Some("from here"), "{text}");
+}
+
+#[test]
+fn time_offset_of_sync_is_added_to_the_times_of_the_server() {
+    let dir = Dir::new("offset");
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (path, seconds) in [("local/a.txt", 3600), ("remote/a.txt", 0)] {
+        dir.write(path, "same");
+        let file = std::fs::File::options().write(true).open(dir.0.join(path)).unwrap();
+        file.set_modified(time + Duration::from_secs(seconds)).unwrap();
+    }
+    let url = format!("local://{}", dir.0.join("remote").to_string_lossy().replace('\\', "/"));
+    for (offset, same) in [("3600", true), ("-3600", false), ("0", false)] {
+        let run = ["sync", "local", &url, "--dry-run", "--time-offset", offset];
+        let (output, text) = dir.run(&args(&run));
+        assert!(output.status.success(), "{text}");
+        assert_eq!(text.contains("already synchronized"), same, "{offset}: {text}");
+    }
+}
+
+#[test]
+fn sync_moves_what_it_replaces_and_deletes_to_the_bin_of_the_site() {
+    let dir = Dir::new("recycle");
+    dir.write("local/a.txt", "new content");
+    dir.write("remote/a.txt", "old");
+    dir.write("remote/extra.txt", "extra");
+    let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let old = std::fs::File::options().write(true).open(dir.0.join("remote/a.txt")).unwrap();
+    old.set_modified(time).unwrap();
+    drop(old);
+    let mut site = local_site("box", dir.0.join("remote"));
+    site.recycle_deleted = true;
+    site.recycle_overwritten = true;
+    site.recycle_bin_path = dir.0.join("remote/trash").to_string_lossy().into_owned();
+    save_local_site(&dir, "", site);
+    let mut saved = profile(&dir, "push", "box", "remote");
+    saved.options.delete_extraneous = true;
+    save_profile(&dir, saved);
+
+    let (output, text) = dir.run(&args(&["sync", "--profile", "push"]));
+    assert!(output.status.success(), "{text}");
+    assert!(!dir.0.join("remote/extra.txt").exists(), "{text}");
+    let mut binned: Vec<String> = std::fs::read_dir(dir.0.join("remote/trash"))
+        .expect(&text)
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .map(|name| name.split('-').next().unwrap().to_string())
+        .collect();
+    binned.sort();
+    assert_eq!(binned, ["a", "extra"], "{text}");
+    // The bin is not compared, so nothing is left to do.
+    let (output, text) = dir.run(&args(&["sync", "--profile", "push", "--dry-run"]));
+    assert!(output.status.success() && text.contains("already synchronized"), "{text}");
 }

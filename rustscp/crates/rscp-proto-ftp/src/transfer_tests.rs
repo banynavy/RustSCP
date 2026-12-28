@@ -930,12 +930,11 @@ async fn tls_1_3_is_offered_only_to_servers_that_refuse_1_2() {
 #[tokio::test]
 async fn tls_handshake_has_a_time_limit() {
     in_time(async {
-        // The server waits for a line of text.
-        let silent = Server {
-            silent: "220",
-            ..Default::default()
-        };
-        let (_, mut config) = silent.listen().await;
+        // It accepts the connection and never answers. The other server of these tests would take the
+        // handshake for lines of text, and hang up.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_, mut config) = Server::default().listen().await;
+        config.port = listener.local_addr().unwrap().port();
         config.protocol = Protocol::FtpsImplicit;
         let result = FtpFileSystem::connect_within(&config, LIMIT).await.map(drop);
         assert!(is_lost(&result), "{result:?}");

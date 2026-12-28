@@ -210,6 +210,10 @@ impl RustScpApp {
     /// All transfers of the tab have ended, and the user wants to disconnect then. Other work on the
     /// server is waited for.
     pub(super) fn disconnect_when_idle(&mut self, tab_id: Uuid) {
+        if self.power.wanted.is_some() {
+            // The user has chosen that instead.
+            return;
+        }
         let is_working = self.is_working_on_server(tab_id);
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             tab.disconnects_when_idle = is_working;

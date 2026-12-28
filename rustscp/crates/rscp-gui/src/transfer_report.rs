@@ -46,7 +46,7 @@ pub fn tally_text(tally: &TransferTally, txt: &UiText) -> String {
 }
 
 /// The message as text for the clipboard, one item on a line.
-fn copied_text(view: &ReportView, txt: &UiText) -> String {
+pub fn copied_text(view: &ReportView, txt: &UiText) -> String {
     let mut lines = vec![tally_text(view.tally, txt)];
     lines.extend(view.stopped.map(|reason| format!("{} {reason}", txt.rp_stopped)));
     lines.extend(view.notes.iter().cloned());

@@ -6,7 +6,9 @@ use crate::local::{
 use crate::masks::FileMask;
 use crate::model::{
     join_remote_path, parent_remote_path, EntryKind, FsCapabilities, Protocol, RemoteEntry,
+    TimePrecision,
 };
+use crate::recycle::{Moving, RecycleBin};
 use crate::report::{ItemAction, ItemReport};
 use crate::sync::apply_time_offset;
 use serde::{Deserialize, Serialize};
@@ -176,6 +178,17 @@ struct RestState {
     remaining: Option<RemainingTransfer>,
     /// Targets that may have been left incomplete under their final names, with their sources.
     half_written: HashMap<(TransferDirection, String), String>,
+    /// Remote targets that are not complete yet, and what has become of their old versions.
+    recycled: HashMap<String, Recycled>,
+    /// See [`TransferRest::of_earlier_run`].
+    earlier_run: bool,
+}
+
+/// The old version of a target, which was moved to the recycle bin.
+#[derive(Debug, Clone)]
+struct Recycled {
+    path: String,
+    mode: Option<u32>,
 }
 
 /// Memory of one transfer, by which it can be continued after an error or a cancellation: only with
@@ -185,6 +198,17 @@ struct RestState {
 pub struct TransferRest(Arc<std::sync::Mutex<RestState>>);
 
 impl TransferRest {
+    /// For a transfer that an earlier run of the program has begun, and about which it is not known
+    /// what was done. A file that has arrived already is not transferred again, and an incomplete one
+    /// is completed, both without a question. About any other file it is asked as usual.
+    pub fn of_earlier_run() -> Self {
+        let state = RestState {
+            earlier_run: true,
+            ..Default::default()
+        };
+        Self(Arc::new(std::sync::Mutex::new(state)))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, RestState> {
         self.0.lock().expect("transfer rest lock")
     }
@@ -208,6 +232,22 @@ impl TransferRest {
         let state = self.state();
         let mut left = state.half_written.iter();
         left.any(|((d, _), s)| *d == direction && s == source)
+    }
+
+    fn is_of_earlier_run(&self) -> bool {
+        self.state().earlier_run
+    }
+
+    fn recycled(&self, target: &str) -> Option<Recycled> {
+        self.state().recycled.get(target).cloned()
+    }
+
+    fn remember_recycled(&self, target: &str, old: Option<Recycled>) {
+        let mut state = self.state();
+        match old {
+            Some(old) => state.recycled.insert(target.to_string(), old),
+            None => state.recycled.remove(target),
+        };
     }
 
     fn is_half_written(&self, direction: TransferDirection, target: &str) -> bool {
@@ -398,6 +438,9 @@ pub struct TransferHooks {
     /// What a synchronization adds to the times of the server when it compares them. A transferred
     /// file gets its time so that it does not differ the next time.
     pub time_offset_secs: i64,
+    /// Takes the old version of every remote file that is overwritten. When it cannot, the file is
+    /// not overwritten and its transfer fails.
+    pub recycle_overwritten: Option<RecycleBin>,
 }
 
 impl TransferHooks {
@@ -665,6 +708,34 @@ pub async fn directory_behind_link(
     Ok(behind.filter(RemoteEntry::is_dir).map(|dir| dir.full_path))
 }
 
+/// Path of the file that a link leads to, and not that of another link. `None` when there is none.
+async fn file_behind_link(
+    fs: &dyn RemoteFileSystem,
+    link: &RemoteEntry,
+) -> CoreResult<Option<String>> {
+    if fs.protocol() == Protocol::Local {
+        // What is read by this path is the file.
+        return Ok(fs.stat(&link.full_path).await?.is_file().then(|| link.full_path.clone()));
+    }
+    let mut entry = link.clone();
+    for _ in 0..MAX_LINK_HOPS {
+        if entry.kind != EntryKind::Symlink {
+            return Ok((!entry.is_dir()).then_some(entry.full_path));
+        }
+        let target = match entry.symlink_target.take().filter(|target| !target.is_empty()) {
+            Some(target) => target,
+            None => remote(fs.read_link(&entry.full_path).await)?,
+        };
+        let path = join_remote_path(&parent_remote_path(&entry.full_path), &target);
+        entry = match remote(fs.lstat(&path).await) {
+            Ok(entry) => entry,
+            Err(e) if is_missing(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+    }
+    Err(CoreError::InvalidPath(format!("Too many links: {}", link.full_path)))
+}
+
 async fn is_remote_link(fs: &dyn RemoteFileSystem, path: &str) -> CoreResult<bool> {
     match fs.lstat(path).await {
         Ok(entry) => Ok(entry.kind == EntryKind::Symlink),
@@ -776,7 +847,7 @@ fn absolute_local_path(path: &Path) -> String {
         .into_owned()
 }
 
-async fn absolute_remote_path(fs: &dyn RemoteFileSystem, path: &str) -> CoreResult<String> {
+pub(crate) async fn absolute_remote_path(fs: &dyn RemoteFileSystem, path: &str) -> CoreResult<String> {
     if fs.protocol() == Protocol::Local {
         let full = Path::new(&fs.pwd().await?).join(path);
         Ok(full.to_string_lossy().into_owned())
@@ -839,17 +910,21 @@ async fn remote_part_matches(
 
 /// Whether `part` is the beginning of `whole`, and how much of it was read. The text mode changes
 /// line ends and may remove the BOM, so these do not matter.
+///
+/// They do matter if it has to be `exact`.
 async fn compare_beginning<P, W>(
     part: &mut P,
     part_error: impl Fn(std::io::Error) -> CoreError,
     whole: &mut W,
     whole_error: impl Fn(std::io::Error) -> CoreError,
+    exact: bool,
 ) -> CoreResult<(bool, u64)>
 where
     P: AsyncRead + Unpin + ?Sized,
     W: AsyncRead + Unpin + ?Sized,
 {
     const BOM: &[u8] = b"\xEF\xBB\xBF";
+    let is_compared = |b: &u8| exact || *b != b'\r';
     let mut buf = vec![0u8; 64 * 1024];
     let mut expected: Vec<u8> = Vec::new();
     let mut read = 0u64;
@@ -858,15 +933,15 @@ where
         if n == 0 {
             return Ok((true, read));
         }
-        let data: Vec<u8> = buf[..n].iter().copied().filter(|b| *b != b'\r').collect();
+        let data: Vec<u8> = buf[..n].iter().copied().filter(is_compared).collect();
         while expected.len() < data.len() + BOM.len() {
             let n = whole.read(&mut buf).await.map_err(&whole_error)?;
             if n == 0 {
                 break;
             }
-            expected.extend(buf[..n].iter().filter(|b| **b != b'\r'));
+            expected.extend(buf[..n].iter().filter(|b| is_compared(b)));
         }
-        if read == 0 && expected.starts_with(BOM) && data.first() != BOM.first() {
+        if !exact && read == 0 && expected.starts_with(BOM) && data.first() != BOM.first() {
             expected.drain(..BOM.len());
         }
         read += n as u64;
@@ -905,6 +980,17 @@ pub(crate) async fn is_upload_leftover(
     if remote_size > local_size {
         return Ok(false);
     }
+    is_beginning_of_local(fs, remote_path, remote_size, local_path, false).await
+}
+
+/// Reads all of the remote file.
+async fn is_beginning_of_local(
+    fs: &dyn RemoteFileSystem,
+    remote_path: &str,
+    remote_size: u64,
+    local_path: &Path,
+    exact: bool,
+) -> CoreResult<bool> {
     let read_error = |e| local_error(local_path, e);
     let mut local = tokio::fs::File::open(local_path).await.map_err(read_error)?;
     let mut remote = fs.open_read(remote_path, 0).await?;
@@ -913,12 +999,35 @@ pub(crate) async fn is_upload_leftover(
         CoreError::from_remote_stream,
         &mut local,
         read_error,
+        exact,
     )
     .await?;
     if !same {
         end_reading(fs, &mut remote).await?;
     }
     Ok(same && read == remote_size)
+}
+
+/// Reads as much of the remote file as there is in the local one.
+async fn is_beginning_of_remote(
+    fs: &dyn RemoteFileSystem,
+    remote_path: &str,
+    local_path: &Path,
+    exact: bool,
+) -> CoreResult<bool> {
+    let read_error = |e| local_error(local_path, e);
+    let mut local = tokio::fs::File::open(local_path).await.map_err(read_error)?;
+    let mut remote = fs.open_read(remote_path, 0).await?;
+    let (same, _) = compare_beginning(
+        &mut local,
+        read_error,
+        &mut remote,
+        CoreError::from_remote_stream,
+        exact,
+    )
+    .await?;
+    end_reading(fs, &mut remote).await?;
+    Ok(same)
 }
 
 /// Like [`is_upload_leftover`], but reads only the start and the end of a file that was not
@@ -960,18 +1069,7 @@ pub(crate) async fn is_left_download(
         {
             return Ok(true);
         }
-        let read_error = |e| local_error(local_path, e);
-        let mut local = tokio::fs::File::open(local_path).await.map_err(read_error)?;
-        let mut remote = fs.open_read(remote_path, 0).await?;
-        let (same, _) = compare_beginning(
-            &mut local,
-            read_error,
-            &mut remote,
-            CoreError::from_remote_stream,
-        )
-        .await?;
-        end_reading(fs, &mut remote).await?;
-        Ok(same)
+        is_beginning_of_remote(fs, remote_path, local_path, false).await
     };
     unless_unreadable(remote_path, compared.await)
 }
@@ -1025,22 +1123,27 @@ fn split_filename_stem_ext(name: &str) -> (&str, &str) {
     (name, "")
 }
 
-fn resolve_non_colliding_local_path(local_path: &Path) -> CoreResult<PathBuf> {
+/// `name.ext` with a mark after the name.
+fn marked_local_path(local_path: &Path, mark: &str) -> PathBuf {
     let parent = local_path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = local_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let (stem, ext) = split_filename_stem_ext(&file_name);
+    parent.join(format!("{stem}{mark}{ext}"))
+}
+
+fn resolve_non_colliding_local_path(local_path: &Path) -> CoreResult<PathBuf> {
     for idx in 1..=999u32 {
-        let candidate = parent.join(format!("{stem} ({idx}){ext}"));
+        let candidate = marked_local_path(local_path, &format!(" ({idx})"));
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Err(e) => return Err(local_error(&candidate, e)),
         }
     }
-    Ok(parent.join(format!("{stem}_{}{ext}", Uuid::new_v4())))
+    Ok(marked_local_path(local_path, &format!("_{}", Uuid::new_v4())))
 }
 
 fn apply_case_to_remote_path(remote_path: &str, mode: FilenameCaseMode) -> String {
@@ -1282,6 +1385,22 @@ impl FileVersion {
     }
 }
 
+/// What an earlier run of the program has done with a target, see [`TransferRest::of_earlier_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EarlierTarget {
+    /// It has arrived, with its time.
+    Done,
+    /// The whole content is there.
+    Complete,
+    /// The beginning of the content is there.
+    Incomplete,
+    /// Something else, or it is not known.
+    Other,
+}
+
+/// How many times a file may appear in the place of an upload just before it gets its name.
+const MAX_NEWCOMERS: usize = 3;
+
 /// Repeated attempts to transfer one file.
 #[derive(Default)]
 struct Attempts {
@@ -1334,7 +1453,7 @@ fn local_error(path: &Path, error: std::io::Error) -> CoreError {
 }
 
 /// Result of an operation of the server, with a lost connection recognized however it is reported.
-fn remote<T>(result: CoreResult<T>) -> CoreResult<T> {
+pub(crate) fn remote<T>(result: CoreResult<T>) -> CoreResult<T> {
     result.map_err(|e| match e {
         CoreError::Io(e) => CoreError::from_remote_stream(e),
         e => e,
@@ -1342,7 +1461,7 @@ fn remote<T>(result: CoreResult<T>) -> CoreResult<T> {
 }
 
 /// Whether there is surely nothing with this path.
-fn is_missing(error: &CoreError) -> bool {
+pub(crate) fn is_missing(error: &CoreError) -> bool {
     match error {
         CoreError::NotFound(_) => true,
         CoreError::Io(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -1366,7 +1485,7 @@ fn is_full(error: &CoreError) -> bool {
 }
 
 /// The error with one more sentence.
-fn with_note(error: CoreError, note: &str) -> CoreError {
+pub(crate) fn with_note(error: CoreError, note: &str) -> CoreError {
     match error {
         CoreError::ConnectionLost(text) => CoreError::ConnectionLost(format!("{text}. {note}")),
         CoreError::AuthFailed(text) => CoreError::AuthFailed(format!("{text}. {note}")),
@@ -1382,6 +1501,14 @@ fn with_note(error: CoreError, note: &str) -> CoreError {
             CoreError::Io(std::io::Error::new(e.kind(), format!("{e}. {note}")))
         }
         e => CoreError::Protocol(format!("{e}. {note}")),
+    }
+}
+
+/// A cancelled transfer has to stay one.
+fn with_note_unless_cancelled(error: CoreError, note: &str) -> CoreError {
+    match error {
+        CoreError::Cancelled => error,
+        error => with_note(error, note),
     }
 }
 
@@ -1470,6 +1597,10 @@ fn has_changed(path: &str) -> CoreError {
     CoreError::Protocol(format!(
         "{path} has changed while it was being transferred, so it was not deleted"
     ))
+}
+
+fn has_changed_target(path: &str) -> CoreError {
+    CoreError::Protocol(format!("{path} has just been changed, so it was not overwritten"))
 }
 
 /// The last step of moving a file to the server.
@@ -1721,6 +1852,22 @@ impl FileJob<'_> {
         );
     }
 
+    /// It was cancelled, but there is something that the user has to know.
+    fn emit_cancelled(&self, destination: &str, position: u64, total: u64, note: String) {
+        emit_progress(
+            self.progress_tx,
+            self.item_id,
+            self.direction,
+            self.source(),
+            destination.to_string(),
+            position,
+            total,
+            0,
+            TransferStatus::Cancelled,
+            Some(note),
+        );
+    }
+
     /// `reconnecting` tells why the connection was lost. `None` means that it works again.
     fn emit_connection(
         &self,
@@ -1864,6 +2011,8 @@ impl FileJob<'_> {
         let mut replaced: Option<RemoteEntry> = None;
         // The target was left incomplete by an earlier run of this transfer.
         let mut goes_on = false;
+        // It is complete already.
+        let mut is_complete = false;
         let mut query = OverwriteQuery {
             direction: TransferDirection::Upload,
             source_path: self.source(),
@@ -1880,7 +2029,13 @@ impl FileJob<'_> {
                 if is_same_file_here(fs, local_path, &target).await? && self.skips_itself()? {
                     return Ok(self.skipped(target, version));
                 }
-                goes_on = self.is_own_leftover(&target, &existing, total_bytes).await?;
+                let earlier = self.earlier_upload(&target, &existing, &version, ascii).await?;
+                if earlier == EarlierTarget::Done {
+                    return Ok(self.skipped(target, version));
+                }
+                is_complete = earlier == EarlierTarget::Complete;
+                goes_on = earlier != EarlierTarget::Other
+                    || self.is_own_leftover(&target, &existing, total_bytes).await?;
                 if goes_on {
                     effective_overwrite = OverwritePolicy::Overwrite;
                 } else {
@@ -1907,7 +2062,13 @@ impl FileJob<'_> {
                     return Ok(self.skipped(target, version));
                 }
                 if effective_overwrite == OverwritePolicy::Rename {
-                    (target, replaced) = self.free_remote_name(&target, total_bytes).await?;
+                    let earlier;
+                    (target, replaced, earlier) =
+                        self.free_remote_name(&target, &version, ascii).await?;
+                    if earlier == EarlierTarget::Done {
+                        return Ok(self.skipped(target, version));
+                    }
+                    is_complete = earlier == EarlierTarget::Complete;
                     goes_on = replaced.is_some();
                 } else {
                     replaced = Some(existing);
@@ -1924,6 +2085,12 @@ impl FileJob<'_> {
                         _ => false,
                     } =>
             {
+                if let Some(bin) = &self.hooks.recycle_overwritten {
+                    if !self.insist(0, total_bytes, || bin.is_exempt(fs, &target)).await? {
+                        let note = "An old version could not be moved to the recycle bin";
+                        return Err(with_note(e, note));
+                    }
+                }
                 query.dest_unknown = true;
                 match ask(query).await? {
                     OverwritePolicy::Overwrite | OverwritePolicy::Ask => {}
@@ -1935,6 +2102,18 @@ impl FileJob<'_> {
             // It may be there, so the overwrite policy must not be skipped.
             Err(e) => return Err(e),
         }
+        let bin = self.bin_for(&target, replaced.as_ref(), total_bytes).await?;
+        let is_own = goes_on
+            || match &replaced {
+                Some(old) if bin.is_some() => {
+                    was_left_incomplete(fs, self.direction, local_path, &target)
+                        && self.is_leftover(&target, old, total_bytes).await?
+                }
+                _ => false,
+            };
+        // As long as nothing else is there, the old version is still the one of an earlier run.
+        let recycled = self.hooks.rest.as_ref().and_then(|rest| rest.recycled(&target));
+        let recycled = recycled.filter(|_| goes_on || replaced.is_none());
         self.check_cancelled()?;
 
         // Everything the user decides is decided now and holds for all attempts.
@@ -1942,11 +2121,23 @@ impl FileJob<'_> {
             job: self,
             target,
             replaced,
+            bin,
+            is_own,
             resume_requested: effective_overwrite == OverwritePolicy::Resume,
             goes_on,
             reports_lost_details: fs.repeat_policy() != RepeatPolicy::Never,
         };
         let mut state = UploadState::new(local_meta, version, ascii);
+        upload.remember_recycled(recycled.clone());
+        if let Some(old) = recycled {
+            state.old = OldVersion::Moved(old);
+        }
+        if is_complete {
+            (state.attempts.committed, state.attempts.reached) = (true, total_bytes);
+            state.mode_to_restore = upload.kept_mode(&state);
+            upload.target_finished(&mut state);
+            upload.remember_recycled(None);
+        }
         loop {
             let error = match upload.attempt(&mut state).await {
                 Ok(()) => {
@@ -1964,9 +2155,21 @@ impl FileJob<'_> {
             let attempts = &mut state.attempts;
             if let Err(e) = self.wait_to_repeat(attempts, &upload.target, total, error).await {
                 upload.clean_up(&mut state, &e).await;
-                return Err(match &state.kept_part {
+                let e = match &state.kept_part {
                     Some(KeptPart { path, .. }) if !state.attempts.committed => {
                         with_note(e, &format!("The complete new content is on the server in '{path}'"))
+                    }
+                    _ => e,
+                };
+                return Err(match &state.old {
+                    OldVersion::Moved(old) if !state.attempts.committed => {
+                        let note = format!("The old version is in the recycle bin as '{}'", old.path);
+                        warn!(path = %upload.target, error = %e, "Not uploaded. {note}");
+                        if matches!(e, CoreError::Cancelled) {
+                            // The error has no text of its own.
+                            self.emit_cancelled(&upload.target, state.attempts.reached, total, note.clone());
+                        }
+                        with_note_unless_cancelled(e, &note)
                     }
                     _ => e,
                 });
@@ -1995,6 +2198,119 @@ impl FileJob<'_> {
         self.insist(0, total, compare).await
     }
 
+    /// Whether an earlier run of the program has transferred this file here already, or a part of it.
+    /// All of the content is compared, because that is not known from anything else, and the source
+    /// of a file that is moved is deleted then.
+    async fn earlier_upload(
+        &self,
+        path: &str,
+        existing: &RemoteEntry,
+        version: &FileVersion,
+        ascii: bool,
+    ) -> CoreResult<EarlierTarget> {
+        if !self.is_of_earlier_run() || !existing.is_file() {
+            return Ok(EarlierTarget::Other);
+        }
+        let time = self.hooks.local_time(existing.modified);
+        if existing.size == version.size
+            && self.keeps_time(version.modified, time, existing.time_precision)
+        {
+            return Ok(EarlierTarget::Done);
+        }
+        let compare = || {
+            Box::pin(async {
+                if existing.size == 0 {
+                    return Ok(true);
+                }
+                if existing.size > version.size {
+                    return Ok(false);
+                }
+                let (fs, local) = (self.fs, self.local_path);
+                let same = is_beginning_of_local(fs, path, existing.size, local, !ascii).await;
+                unless_unreadable(path, same)
+            })
+        };
+        let is_beginning = self.insist(0, version.size, compare).await?;
+        Ok(Self::earlier_target(is_beginning, existing.size == version.size, ascii))
+    }
+
+    /// See [`earlier_upload`](Self::earlier_upload).
+    async fn earlier_download(
+        &self,
+        path: &Path,
+        existing: &std::fs::Metadata,
+        source: &RemoteEntry,
+        ascii: bool,
+    ) -> CoreResult<EarlierTarget> {
+        if !self.is_of_earlier_run() || !existing.is_file() {
+            return Ok(EarlierTarget::Other);
+        }
+        let (size, time) = (existing.len(), self.hooks.local_time(source.modified));
+        if size == source.size
+            && self.keeps_time(time, existing.modified().ok(), TimePrecision::Second)
+        {
+            return Ok(EarlierTarget::Done);
+        }
+        let compare = || {
+            Box::pin(async {
+                if size == 0 {
+                    return Ok(true);
+                }
+                if size > source.size && !ascii {
+                    return Ok(false);
+                }
+                let same = is_beginning_of_remote(self.fs, self.remote_path, path, !ascii).await;
+                unless_unreadable(self.remote_path, same)
+            })
+        };
+        let is_beginning = self.insist(0, source.size, compare).await?;
+        Ok(Self::earlier_target(is_beginning, size == source.size, ascii))
+    }
+
+    fn earlier_target(is_beginning: bool, same_size: bool, ascii: bool) -> EarlierTarget {
+        match is_beginning {
+            false => EarlierTarget::Other,
+            // The converted content does not tell whether something is missing.
+            true if same_size && !ascii => EarlierTarget::Complete,
+            true => EarlierTarget::Incomplete,
+        }
+    }
+
+    fn is_of_earlier_run(&self) -> bool {
+        self.hooks.rest.as_ref().is_some_and(TransferRest::is_of_earlier_run)
+    }
+
+    /// Whether the time of the target is the one that this transfer gives it. For a file that is
+    /// moved that is not enough.
+    fn keeps_time(
+        &self,
+        source: Option<SystemTime>,
+        target: Option<SystemTime>,
+        precision: TimePrecision,
+    ) -> bool {
+        let times = to_unix_secs(source).zip(to_unix_secs(target));
+        !self.moves
+            && self.options.preserve_timestamp
+            && times.is_some_and(|(source, target)| precision.compare(source, target).is_eq())
+    }
+
+    /// Where the old version of a target goes to before it is overwritten. `None` when that is not
+    /// wanted. Another program may still create a target that is not there yet.
+    async fn bin_for(
+        &self,
+        target: &str,
+        old: Option<&RemoteEntry>,
+        total: u64,
+    ) -> CoreResult<Option<&RecycleBin>> {
+        let Some(bin) = &self.hooks.recycle_overwritten else {
+            return Ok(None);
+        };
+        // Found out before anything is sent.
+        let is_exempt =
+            old.is_some() && self.insist(0, total, || bin.is_exempt(self.fs, target)).await?;
+        Ok(Some(bin).filter(|_| !is_exempt))
+    }
+
     /// Whether a target that would be skipped could be just an incomplete one that another transfer
     /// of this process has left. Does not concern files about which the user was asked.
     fn may_be_incomplete(&self, policy: OverwritePolicy, local: &Path, remote: &str) -> bool {
@@ -2006,8 +2322,10 @@ impl FileJob<'_> {
     async fn free_remote_name(
         &self,
         remote_path: &str,
-        total: u64,
-    ) -> CoreResult<(String, Option<RemoteEntry>)> {
+        version: &FileVersion,
+        ascii: bool,
+    ) -> CoreResult<(String, Option<RemoteEntry>, EarlierTarget)> {
+        let total = version.size;
         let (parent_opt, file_name) = match remote_path.rfind('/') {
             Some(0) => (Some("/"), &remote_path[1..]),
             Some(idx) => (Some(&remote_path[..idx]), &remote_path[idx + 1..]),
@@ -2027,15 +2345,43 @@ impl FileJob<'_> {
             let candidate = build(format!("{stem} ({idx}){ext}"));
             match self.insist(0, total, || self.fs.stat(&candidate)).await {
                 Ok(existing) => {
-                    if self.is_own_leftover(&candidate, &existing, total).await? {
-                        return Ok((candidate, Some(existing)));
+                    let earlier =
+                        self.earlier_upload(&candidate, &existing, version, ascii).await?;
+                    if earlier != EarlierTarget::Other
+                        || self.is_own_leftover(&candidate, &existing, total).await?
+                    {
+                        return Ok((candidate, Some(existing), earlier));
                     }
                 }
-                Err(CoreError::NotFound(_)) => return Ok((candidate, None)),
+                Err(CoreError::NotFound(_)) => return Ok((candidate, None, EarlierTarget::Other)),
                 Err(e) => return Err(e),
             }
         }
-        Ok((build(format!("{stem}_{}{ext}", Uuid::new_v4())), None))
+        let unique = build(format!("{stem}_{}{ext}", Uuid::new_v4()));
+        Ok((unique, None, EarlierTarget::Other))
+    }
+
+    /// A name that is not used yet, or that of a file of an earlier run of the program.
+    async fn free_local_name(
+        &self,
+        local_path: &Path,
+        source: &RemoteEntry,
+        ascii: bool,
+    ) -> CoreResult<(PathBuf, EarlierTarget)> {
+        for idx in 1..=999u32 {
+            if !self.is_of_earlier_run() {
+                break;
+            }
+            let candidate = marked_local_path(local_path, &format!(" ({idx})"));
+            let Some(existing) = local_metadata(&candidate).await? else {
+                break;
+            };
+            let earlier = self.earlier_download(&candidate, &existing, source, ascii).await?;
+            if earlier != EarlierTarget::Other {
+                return Ok((candidate, earlier));
+            }
+        }
+        Ok((resolve_non_colliding_local_path(local_path)?, EarlierTarget::Other))
     }
 
     async fn download(&self) -> CoreResult<FileResult> {
@@ -2053,11 +2399,19 @@ impl FileJob<'_> {
         let cased_local_path = apply_case_to_local_path(self.local_path, options.filename_case);
         let mut target = cased_local_path.clone();
         let mut effective_overwrite = options.overwrite;
+        let ascii = options.use_ascii_for_file(self.remote_path, total_bytes, version.modified);
+        // What an earlier run of the program has left there.
+        let mut earlier = EarlierTarget::Other;
         // Any other error than a missing file ends here, so that the overwrite policy is not skipped.
         if let Some(local_meta) = local_metadata(&cased_local_path).await? {
             if is_same_file_here(fs, &cased_local_path, self.remote_path).await?
                 && self.skips_itself()?
             {
+                return Ok(self.skipped(target.to_string_lossy().into_owned(), version));
+            }
+            earlier =
+                self.earlier_download(&cased_local_path, &local_meta, &remote_meta, ascii).await?;
+            if earlier == EarlierTarget::Done {
                 return Ok(self.skipped(target.to_string_lossy().into_owned(), version));
             }
             let (local_mtime, len) = (local_meta.modified().ok(), local_meta.len());
@@ -2070,7 +2424,9 @@ impl FileJob<'_> {
             let shown_target = cased_local_path.to_string_lossy();
             let is_own =
                 rest.is_some_and(|rest| rest.is_half_written(self.direction, &shown_target));
-            effective_overwrite = if is_own && is_leftover().await? {
+            effective_overwrite = if earlier != EarlierTarget::Other
+                || (is_own && is_leftover().await?)
+            {
                 OverwritePolicy::Overwrite
             } else {
                 resolve_overwrite_policy(
@@ -2109,7 +2465,14 @@ impl FileJob<'_> {
                 return Ok(self.skipped(target.to_string_lossy().into_owned(), version));
             }
             if effective_overwrite == OverwritePolicy::Rename {
-                target = resolve_non_colliding_local_path(&cased_local_path)?;
+                (target, earlier) =
+                    self.free_local_name(&cased_local_path, &remote_meta, ascii).await?;
+                if earlier == EarlierTarget::Done {
+                    return Ok(self.skipped(target.to_string_lossy().into_owned(), version));
+                }
+                if earlier != EarlierTarget::Other {
+                    effective_overwrite = OverwritePolicy::Overwrite;
+                }
             }
         }
         self.check_cancelled()?;
@@ -2129,7 +2492,6 @@ impl FileJob<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => target.clone(),
             Err(e) => return Err(local_error(&target, e)),
         };
-        let ascii = options.use_ascii_for_file(self.remote_path, total_bytes, version.modified);
         let part_path =
             PathBuf::from(format!("{}{FILEPART_SUFFIX}", real_target.to_string_lossy()));
         let use_filepart = !ascii
@@ -2158,6 +2520,16 @@ impl FileJob<'_> {
             resume_requested: effective_overwrite == OverwritePolicy::Resume,
         };
         let mut state = DownloadState::new(remote_meta);
+        if earlier == EarlierTarget::Complete {
+            download.target_finished(&mut state);
+            download.set_attributes(&state.source);
+            self.emit_completed(&download.shown_target, total_bytes);
+            return Ok(FileResult {
+                outcome: FileTransferOutcome::Transferred(0),
+                version,
+                target: download.shown_target,
+            });
+        }
         loop {
             let error = match download.attempt(&mut state).await {
                 Ok(()) => {
@@ -2209,6 +2581,26 @@ struct UploadState {
     kept_part: Option<KeptPart>,
     /// Set from when the target is opened until it is complete.
     unfinished: Option<UnfinishedTarget>,
+    old: OldVersion,
+    /// See [`RecycleBin::take_known`].
+    moving: Moving,
+    /// The guard of the target was set before the old version was moved away.
+    was_damaged: bool,
+    /// What is at the target may be replaced. Otherwise nothing was there the last time.
+    replaces: bool,
+    /// The content goes after what is in the target already, which must not be emptied.
+    appends: bool,
+}
+
+/// What has become of the old version of a target that is overwritten.
+#[derive(Default)]
+enum OldVersion {
+    #[default]
+    InPlace,
+    /// To the recycle bin.
+    Moved(Recycled),
+    /// There is a copy of it in the recycle bin, nothing of it gets lost, or there was none.
+    Safe,
 }
 
 struct KeptPart {
@@ -2234,6 +2626,11 @@ impl UploadState {
             mode_to_restore: None,
             kept_part: None,
             unfinished: None,
+            old: OldVersion::default(),
+            moving: Moving::default(),
+            was_damaged: false,
+            replaces: true,
+            appends: false,
         }
     }
 }
@@ -2245,6 +2642,10 @@ struct Upload<'a> {
     target: String,
     /// The file that is there already.
     replaced: Option<RemoteEntry>,
+    /// Where it goes to, unless it is just overwritten.
+    bin: Option<&'a RecycleBin>,
+    /// `replaced` was left incomplete by this transfer or by another one of this process.
+    is_own: bool,
     resume_requested: bool,
     /// `replaced` was written by an earlier run of this transfer.
     goes_on: bool,
@@ -2261,10 +2662,7 @@ impl Upload<'_> {
             let result = if renamed {
                 Ok(true)
             } else {
-                match or_cancel(&self.job.cancel, self.send(state)).await {
-                    Ok(()) => self.commit(state).await,
-                    Err(e) => Err(e),
-                }
+                self.write(state).await
             };
             match result {
                 Ok(true) => {
@@ -2274,6 +2672,7 @@ impl Upload<'_> {
                     state.attempts.committed = true;
                     self.set_guard(false);
                     self.target_finished(state);
+                    self.remember_recycled(None);
                 }
                 // The temporary file stays until the target is complete.
                 Ok(false) => {
@@ -2299,8 +2698,19 @@ impl Upload<'_> {
         }
     }
 
-    /// Writes the content, except for what the server has already.
-    async fn send(&self, state: &mut UploadState) -> CoreResult<()> {
+    /// Writes the content and gives it its final name, see [`commit`](Self::commit).
+    async fn write(&self, state: &mut UploadState) -> CoreResult<bool> {
+        let cancel = &self.job.cancel;
+        or_cancel(cancel, self.prepare(state)).await?;
+        if state.use_filepart == Some(false) {
+            Box::pin(self.recycle_old(state)).await?;
+        }
+        or_cancel(cancel, self.send(state)).await?;
+        self.commit(state).await
+    }
+
+    /// Decides what is written, and where.
+    async fn prepare(&self, state: &mut UploadState) -> CoreResult<()> {
         let (job, fs, options) = (self.job, self.job.fs, self.job.options);
         let local_path = job.local_path;
         let source = tokio::fs::metadata(local_path)
@@ -2310,29 +2720,39 @@ impl Upload<'_> {
         let total_bytes = version.size;
         (state.source, state.version) = (source, version);
 
-        let use_filepart = match state.use_filepart {
-            Some(decided) => decided,
-            None => {
-                let name = self.target.rsplit('/').next().unwrap_or(&self.target);
-                // A converted file cannot be resumed, so it needs a temporary one only for its safety.
-                let decided = (!state.ascii || job.hooks.guarded_target.is_some())
-                    && allows_remote_filepart(fs.protocol())
-                    && fits_filepart_suffix(name)
-                    && options.should_use_filepart(total_bytes, fs.capabilities())
-                    // Renaming a temporary file over a symbolic link would replace the link.
-                    && !(self.replaced.is_some()
-                        && remote(is_remote_link(fs, &self.target).await)?)
-                    // See `FileJob::download`.
-                    && !is_same_file_here(
-                        fs,
-                        local_path,
-                        &format!("{}{FILEPART_SUFFIX}", self.target),
-                    )
-                    .await?;
-                state.use_filepart = Some(decided);
-                decided
-            }
-        };
+        if self.bin.is_some() {
+            // The old version does not have to make way for a file that cannot be read.
+            let readable = tokio::fs::File::open(local_path).await;
+            readable.map_err(|e| local_error(local_path, e))?;
+        }
+        if state.use_filepart.is_none() {
+            let name = self.target.rsplit('/').next().unwrap_or(&self.target);
+            // A converted file cannot be resumed, so it needs a temporary one only for its safety.
+            let decided = (!state.ascii || job.hooks.guarded_target.is_some())
+                && allows_remote_filepart(fs.protocol())
+                && fits_filepart_suffix(name)
+                && options.should_use_filepart(total_bytes, fs.capabilities())
+                // Renaming a temporary file over a symbolic link would replace the link.
+                && !(self.replaced.is_some()
+                    && remote(is_remote_link(fs, &self.target).await)?)
+                // See `FileJob::download`.
+                && !is_same_file_here(
+                    fs,
+                    local_path,
+                    &format!("{}{FILEPART_SUFFIX}", self.target),
+                )
+                .await?;
+            state.use_filepart = Some(decided);
+        }
+        Ok(())
+    }
+
+    /// Writes the content, except for what the server has already.
+    async fn send(&self, state: &mut UploadState) -> CoreResult<()> {
+        let (job, fs, options) = (self.job, self.job.fs, self.job.options);
+        let (local_path, version) = (job.local_path, state.version);
+        let total_bytes = version.size;
+        let use_filepart = state.use_filepart == Some(true);
         let write_path = self.write_path(state);
         state.record = if use_filepart {
             let full_path = remote(absolute_remote_path(fs, &write_path).await)?;
@@ -2349,6 +2769,9 @@ impl Upload<'_> {
         };
 
         let offset = self.written_before(state, &write_path).await?;
+        if state.appends && state.written.is_none() && offset == 0 {
+            return Err(has_changed_target(&self.target));
+        }
         let mut reader = tokio::fs::File::open(local_path)
             .await
             .map_err(|e| local_error(local_path, e))?;
@@ -2378,7 +2801,7 @@ impl Upload<'_> {
                         // The server may have emptied the target before.
                         self.set_guard(true);
                     }
-                } else if is_first && Box::pin(self.is_untouched()).await {
+                } else if is_first && Box::pin(self.is_untouched(state)).await {
                     if let Some(untouched) = state.unfinished.take() {
                         untouched.withdraw();
                     }
@@ -2411,10 +2834,12 @@ impl Upload<'_> {
             record.save();
         }
         // The connection of FTP can do nothing else until the file is complete.
-        let chosen_mode = self.chosen_mode().filter(|_| allows_remote_filepart(fs.protocol()));
-        let mode = chosen_mode.or_else(|| self.kept_mode(state));
-        if let Some(mode) = mode.filter(|mode| mode & 0o077 == 0) {
-            // Do not let others read a private file even before it is complete.
+        let mode = self.chosen_mode().or_else(|| self.kept_mode(state));
+        let mode = mode.filter(|_| allows_remote_filepart(fs.protocol()));
+        let is_new = !use_filepart && matches!(state.old, OldVersion::Moved(_));
+        if let Some(mode) = mode.filter(|mode| mode & 0o077 == 0 || is_new) {
+            // Do not let others read a private file even before it is complete. One that takes the
+            // place of the old version keeps its permissions also when it stays incomplete.
             let _ = fs.chmod(&write_path, mode | 0o600).await;
         }
 
@@ -2508,21 +2933,218 @@ impl Upload<'_> {
         can_chmod.then_some(mode & 0o7777)
     }
 
-    /// Renaming the temporary file would replace the permissions of the existing file.
+    /// Renaming the temporary file would replace the permissions of the existing file. They are lost
+    /// as well when that was moved away.
     fn kept_mode(&self, state: &UploadState) -> Option<u32> {
         let options = self.job.options;
-        let existing = self.replaced.as_ref()?.permissions?;
-        (state.use_filepart == Some(true)
-            && options.upload_chmod.is_none()
-            && !options.preserve_permissions
-            && self.job.fs.capabilities().contains(FsCapabilities::CHMOD))
-        .then(|| existing.mode())
+        if options.upload_chmod.is_some()
+            || options.preserve_permissions
+            || !self.job.fs.capabilities().contains(FsCapabilities::CHMOD)
+        {
+            return None;
+        }
+        match &state.old {
+            OldVersion::Moved(old) => old.mode,
+            _ if state.use_filepart == Some(true) => self.replaced_mode(),
+            _ => None,
+        }
+    }
+
+    fn replaced_mode(&self) -> Option<u32> {
+        self.replaced.as_ref()?.permissions.map(|permissions| permissions.mode())
+    }
+
+    /// Puts the old version into the recycle bin before the target changes, unless it is there
+    /// already. Only a copy of it if the target has to stay what it is: a link, or a file that would
+    /// get another owner. If this fails, the target must not be written.
+    ///
+    /// Looks every time what is there now, as it may have been created by another program.
+    async fn recycle_old(&self, state: &mut UploadState) -> CoreResult<()> {
+        let Some(bin) = self.bin else {
+            return Ok(());
+        };
+        let is_direct = state.use_filepart == Some(false);
+        let is_begun = state.unfinished.is_some() || state.written.is_some();
+        // What is there is the new file, or it was just found that there is nothing.
+        if is_direct && (is_begun || self.replaced.is_none()) {
+            return Ok(());
+        }
+        let (fs, cancel) = (self.job.fs, &self.job.cancel);
+        self.job.check_cancelled()?;
+        let refused = |e: CoreError| {
+            let note = "The old version could not be put into the recycle bin, \
+                        so the file was not overwritten";
+            with_note_unless_cancelled(e, note)
+        };
+        let found = match remote(fs.lstat(&self.target).await) {
+            Ok(entry) => Some(entry),
+            Err(e) if is_missing(&e) => None,
+            Err(e) => return Err(refused(e)),
+        };
+        let is_pending = state.moving.pending().is_some();
+        state.replaces = found.is_some() && !is_pending;
+        if state.replaces && or_cancel(cancel, self.loses_nothing(state)).await.map_err(refused)? {
+            if !matches!(state.old, OldVersion::Moved(_)) {
+                state.old = OldVersion::Safe;
+            }
+            return Ok(());
+        }
+        let copied = match &found {
+            // The upload is going to fail, whatever is done with it.
+            Some(dir) if dir.is_dir() => {
+                let text = format!("'{}' is a directory", self.target);
+                return Err(CoreError::InvalidPath(text));
+            }
+            Some(link) if is_direct && link.kind == EntryKind::Symlink => {
+                let file = or_cancel(cancel, file_behind_link(fs, link)).await.map_err(refused)?;
+                let Some(file) = file else {
+                    state.old = OldVersion::Safe;
+                    return Ok(());
+                };
+                if or_cancel(cancel, bin.is_exempt(fs, &file)).await.map_err(refused)? {
+                    state.old = OldVersion::Safe;
+                    return Ok(());
+                }
+                Some(file)
+            }
+            Some(_) if is_direct && self.job.hooks.guarded_target.is_some() => {
+                Some(self.target.clone())
+            }
+            None if !is_pending => {
+                // Otherwise it was deleted, but not by this transfer.
+                if !matches!(state.old, OldVersion::Moved(_)) {
+                    state.old = OldVersion::Safe;
+                }
+                return Ok(());
+            }
+            _ => None,
+        };
+        if let Some(path) = copied {
+            let copy = bin.keep_copy(fs, &path, &self.target, &mut state.moving);
+            let result = or_cancel(cancel, copy).await;
+            if cancel.is_cancelled() {
+                // It must not look like the whole old version.
+                if let Some(incomplete) = state.moving.pending() {
+                    let removal = fs.remove_file(incomplete);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), removal).await;
+                }
+            }
+            result.map_err(refused)?;
+            state.old = OldVersion::Safe;
+            return Ok(());
+        }
+
+        // Not interrupted by a cancel, so that it is known where the old version is.
+        state.replaces = false;
+        if !matches!(state.old, OldVersion::Moved(_)) {
+            state.was_damaged = self.is_guard_set();
+        }
+        self.set_guard(true);
+        let mode = found.and_then(|old| old.permissions).map(|permissions| permissions.mode());
+        let mode = mode.or_else(|| self.replaced_mode());
+        let taken = bin.take_known(fs, &self.target, &mut state.moving, false).await;
+        let path = match &taken {
+            Ok(path) => Some(path.clone()),
+            // Perhaps.
+            Err(_) => state.moving.pending().map(str::to_string),
+        };
+        if path.is_none() {
+            self.set_guard(state.was_damaged);
+        }
+        let old = path.map(|path| Recycled { path, mode });
+        self.remember_recycled(old.clone());
+        match (taken, old) {
+            (Ok(_), Some(old)) => state.old = OldVersion::Moved(old),
+            (Err(e), None) if is_missing(&e) => state.old = OldVersion::Safe,
+            (Err(e), _) => return Err(refused(e)),
+            (Ok(_), None) => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the file at the target can be replaced without a copy of it: it is in the recycle bin
+    /// itself, this process has left it incomplete, or the new content begins with all of it.
+    async fn loses_nothing(&self, state: &mut UploadState) -> CoreResult<bool> {
+        let (fs, local_path) = (self.job.fs, self.job.local_path);
+        if let Some(bin) = self.bin.filter(|_| self.replaced.is_none()) {
+            // It was not there when this was found out for the others.
+            return bin.is_exempt(fs, &self.target).await;
+        }
+        let Some(old) = self.replaced.as_ref().filter(|_| self.is_own || self.resume_requested)
+        else {
+            return Ok(false);
+        };
+        let now = match remote(fs.stat(&self.target).await) {
+            Ok(now) => now,
+            Err(e) if is_missing(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if (now.size, now.modified) != (old.size, old.modified) || now.is_dir() {
+            return Ok(false);
+        }
+        if self.is_own || now.size == 0 {
+            return Ok(true);
+        }
+        // What is there stays as it is when the rest is added to it.
+        if state.use_filepart == Some(false) && self.written_before(state, &self.target).await? > 0 {
+            state.appends = true;
+            return Ok(true);
+        }
+        if now.size > state.version.size {
+            return Ok(false);
+        }
+        let same = is_beginning_of_local(fs, &self.target, now.size, local_path, true).await;
+        unless_unreadable(&self.target, same)
+    }
+
+    /// Undoes [`recycle_old`](Self::recycle_old) if there is nothing in the place of the old version
+    /// now. Returns whether it is there again.
+    async fn put_old_back(&self, state: &mut UploadState) -> bool {
+        let OldVersion::Moved(old) = &state.old else {
+            return true;
+        };
+        let (fs, old_path) = (self.job.fs, old.path.clone());
+        let is_free = match remote(fs.lstat(&self.target).await) {
+            // Opening the target has created it, but nothing was written.
+            Ok(now) if now.is_file() && now.size == 0 && state.unfinished.is_some() => {
+                fs.remove_file(&self.target).await.is_ok()
+            }
+            Err(e) => is_missing(&e),
+            Ok(_) => false,
+        };
+        if !is_free {
+            return false;
+        }
+        if let Err(e) = remote(fs.rename(&old_path, &self.target, false).await) {
+            // Perhaps only the answer was lost.
+            let is_back = fs.lstat(&self.target).await.is_ok()
+                && remote(fs.lstat(&old_path).await).is_err_and(|e| is_missing(&e));
+            if !is_back {
+                warn!(path = %self.target, old = %old_path, error = %e, "Cannot put the old version back");
+                return false;
+            }
+        }
+        if let Some(unfinished) = state.unfinished.take() {
+            unfinished.finish();
+        }
+        state.old = OldVersion::InPlace;
+        self.remember_recycled(None);
+        self.set_guard(state.was_damaged);
+        true
+    }
+
+    /// For the next run of this transfer.
+    fn remember_recycled(&self, old: Option<Recycled>) {
+        if let Some(rest) = &self.job.hooks.rest {
+            rest.remember_recycled(&self.target, old);
+        }
     }
 
     /// Gives the complete temporary file its final name. Returns `false` when it has to stay for
     /// now, because the target is to be written directly.
     async fn commit(&self, state: &mut UploadState) -> CoreResult<bool> {
         if state.use_filepart != Some(true) {
+            state.mode_to_restore = self.kept_mode(state);
             return Ok(true);
         }
         let (fs, cancel) = (self.job.fs, &self.job.cancel);
@@ -2543,24 +3165,51 @@ impl Upload<'_> {
                 Err(_) => state.mode_to_restore = Some(mode),
             }
         }
-        state.renaming = true;
-        // Waited for also after a cancel. It may take more steps, and there is no file under the
-        // final name between them.
-        let Err(e) = remote(fs.rename(&part, &self.target, true).await) else {
-            return Ok(true);
+        let mut newcomers = 0;
+        let e = loop {
+            state.renaming = false;
+            if let Err(e) = Box::pin(self.recycle_old(state)).await {
+                if state.moving.pending().is_some() || !self.can_write_directly(&e) {
+                    return Err(e);
+                }
+                warn!(path = %self.target, error = %e, "The old version cannot be moved; writing the file directly");
+                return Ok(false);
+            }
+            state.renaming = true;
+            // Waited for also after a cancel. It may take more steps, and there is no file under the
+            // final name between them.
+            let Err(e) = remote(fs.rename(&part, &self.target, state.replaces).await) else {
+                return Ok(true);
+            };
+            if is_session_error(&e) {
+                // It is not known how far the server has got.
+                self.set_guard(true);
+                return Err(e);
+            }
+            // The file system may have asked again after a lost connection, although it was done.
+            match self.was_renamed(state).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                // The error may tell where the old file is.
+                Err(CoreError::Cancelled) if cancel.is_cancelled() => return Err(e),
+                Err(e) => return Err(e),
+            }
+            if state.replaces {
+                break e;
+            }
+            // Another program may have created a file there. It has to be recycled as well.
+            match remote(fs.lstat(&self.target).await) {
+                Ok(_) if newcomers < MAX_NEWCOMERS => newcomers += 1,
+                Ok(_) => return Err(e),
+                Err(lost) if is_session_error(&lost) => return Err(lost),
+                Err(_) => break e,
+            }
         };
-        if is_session_error(&e) {
-            // It is not known how far the server has got.
-            self.set_guard(true);
+        if !Box::pin(self.put_old_back(state)).await {
+            if self.guards_existing() {
+                self.keep_part(state);
+            }
             return Err(e);
-        }
-        // The file system may have asked again after a lost connection, although it was done.
-        match self.was_renamed(state).await {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            // The error may tell where the old file is.
-            Err(CoreError::Cancelled) if cancel.is_cancelled() => return Err(e),
-            Err(e) => return Err(e),
         }
         if !self.can_write_directly(&e) {
             return Err(e);
@@ -2634,8 +3283,9 @@ impl Upload<'_> {
         }
         match remote(or_cancel(cancel, fs.stat(&self.target)).await) {
             Ok(now) => {
+                let is_moved = matches!(state.old, OldVersion::Moved(_));
                 let is_old = self.replaced.as_ref().is_some_and(|old| {
-                    (old.size, old.modified) == (now.size, now.modified)
+                    !is_moved && (old.size, old.modified) == (now.size, now.modified)
                 });
                 Ok(now.size == state.version.size && !is_old)
             }
@@ -2658,12 +3308,16 @@ impl Upload<'_> {
     /// be told. An FTP server creates or empties it before the data connection is ready, and after
     /// a lost connection the command may have been repeated, so that only the repeated one was
     /// refused, e.g. because the old session still has the file open.
-    async fn is_untouched(&self) -> bool {
+    async fn is_untouched(&self, state: &UploadState) -> bool {
         let fs = self.job.fs;
         if allows_remote_filepart(fs.protocol()) && fs.repeat_policy() == RepeatPolicy::Never {
             return true;
         }
-        match (remote(fs.stat(&self.target).await), &self.replaced) {
+        let old = match &state.old {
+            OldVersion::Moved(_) => None,
+            _ => self.replaced.as_ref(),
+        };
+        match (remote(fs.stat(&self.target).await), old) {
             (Ok(now), Some(old)) => {
                 now.size > 0 && (now.size, now.modified) == (old.size, old.modified)
             }
@@ -2725,6 +3379,11 @@ impl Upload<'_> {
         if let Some(flag) = &self.job.hooks.guarded_target {
             flag.store(damaged, Ordering::SeqCst);
         }
+    }
+
+    fn is_guard_set(&self) -> bool {
+        let guard = self.job.hooks.guarded_target.as_ref();
+        guard.is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
     /// What is left to do once the target is complete.
@@ -2804,6 +3463,15 @@ impl Upload<'_> {
     }
 
     async fn clean_up(&self, state: &mut UploadState, error: &CoreError) {
+        self.clean_up_content(state, error).await;
+        let is_moved = matches!(state.old, OldVersion::Moved(_));
+        if is_moved && !state.attempts.committed && !self.job.is_offline(&state.attempts, error) {
+            let limit = Duration::from_secs(15);
+            let _ = tokio::time::timeout(limit, Box::pin(self.put_old_back(state))).await;
+        }
+    }
+
+    async fn clean_up_content(&self, state: &mut UploadState, error: &CoreError) {
         let (job, fs) = (self.job, self.job.fs);
         // Who has cancelled it does not want to wait. What stays there is remembered.
         let limit = Duration::from_secs(if job.cancel.is_cancelled() { 5 } else { 15 });
@@ -2844,6 +3512,27 @@ impl Upload<'_> {
             if state.ascii || (job.cancel.is_cancelled() && state.attempts.reached == 0) {
                 let _ = tokio::time::timeout(limit, fs.remove_file(&path)).await;
                 record.remove();
+            }
+        } else if job.cancel.is_cancelled()
+            && (state.whole || self.goes_on)
+            && matches!(state.old, OldVersion::Moved(_))
+        {
+            // The old version gets its place back, and nobody would be told that this did not happen.
+            let reached = state.attempts.reached;
+            let deleted = tokio::time::timeout(limit, async {
+                let now = remote(fs.lstat(&path).await)?;
+                // More than was sent is not from this transfer.
+                if !now.is_file() || now.size > reached {
+                    return Err(has_changed_target(&path));
+                }
+                fs.remove_file(&path).await
+            })
+            .await;
+            match deleted {
+                Ok(Ok(())) => self.target_finished(state),
+                Ok(Err(e)) if is_missing(&e) => self.target_finished(state),
+                Ok(Err(e)) => warn!(path = %path, error = %e, "Cannot delete the incomplete file"),
+                Err(_) => warn!(path = %path, "The incomplete file was not deleted in time"),
             }
         } else if state.whole
             && job.hooks.guarded_target.is_none()
@@ -4955,6 +5644,20 @@ pub(crate) mod hooked {
         pub stalls_after: Option<usize>,
         /// `stat` does not follow symbolic links, as that of FTP.
         pub stat_shows_links: bool,
+        pub home: Option<String>,
+        /// The server copies files, and links as such.
+        pub copies: bool,
+        /// `rename` keeps to it that nothing is to be replaced.
+        pub refuses_existing: bool,
+    }
+
+    /// Names and contents of the files in a directory, which does not have to exist.
+    pub(crate) async fn in_dir(fs: &MemFs, dir: &str) -> Vec<(String, Vec<u8>)> {
+        let entries = match fs.list_dir(dir).await {
+            Err(CoreError::NotFound(_)) => Vec::new(),
+            entries => entries.unwrap(),
+        };
+        entries.into_iter().map(|e| (e.name, fs.data(&e.full_path).unwrap())).collect()
     }
 
     struct Stalling<S> {
@@ -5018,6 +5721,9 @@ pub(crate) mod hooked {
                 hook: Box::new(hook),
                 stalls_after: None,
                 stat_shows_links: false,
+                home: None,
+                copies: false,
+                refuses_existing: false,
             }
         }
 
@@ -5071,6 +5777,25 @@ pub(crate) mod hooked {
         async fn pwd(&self) -> CoreResult<String> {
             self.fs.pwd().await
         }
+        async fn home_dir(&self) -> CoreResult<Option<String>> {
+            (self.hook)("home_dir", "").await?;
+            Ok(self.home.clone())
+        }
+        async fn copy_remote(&self, from: &str, to: &str) -> CoreResult<()> {
+            (self.hook)("copy_remote", from).await?;
+            if !self.copies {
+                return Err(CoreError::UnsupportedCapability("remote_copy".into()));
+            }
+            let source = self.fs.lstat(from).await?;
+            match &source.symlink_target {
+                Some(target) => self.fs.link(to, target),
+                None => {
+                    self.fs.file(to, &self.fs.data(from).unwrap());
+                    self.fs.set_mode(to, self.fs.mode(from));
+                }
+            }
+            Ok(())
+        }
         async fn cd(&self, path: &str) -> CoreResult<String> {
             (self.hook)("cd", path).await?;
             self.fs.cd(path).await
@@ -5107,6 +5832,9 @@ pub(crate) mod hooked {
         }
         async fn rename(&self, from: &str, to: &str, overwrite: bool) -> CoreResult<()> {
             (self.hook)("rename", from).await?;
+            if self.refuses_existing && !overwrite && self.fs.lstat(to).await.is_ok() {
+                return Err(CoreError::AlreadyExists(to.into()));
+            }
             self.fs.rename(from, to, overwrite).await
         }
         async fn open_read(
@@ -8947,6 +9675,834 @@ mod tests {
                     TransferDirection::Download => std::fs::read(&local).ok(),
                 };
                 assert_eq!(target.unwrap(), b"new", "{case}");
+            }
+        }
+    }
+
+    use super::hooked::in_dir;
+
+    const TRASH: &str = "/trash";
+
+    fn recycling() -> TransferHooks {
+        TransferHooks {
+            recycle_overwritten: RecycleBin::new(TRASH),
+            ..Default::default()
+        }
+    }
+
+    /// Contents of the recycle bin, sorted.
+    async fn recycled(fs: &MemFs) -> Vec<Vec<u8>> {
+        let mut contents: Vec<_> =
+            in_dir(fs, TRASH).await.into_iter().map(|(_, content)| content).collect();
+        contents.sort();
+        contents
+    }
+
+    async fn upload_recycling(
+        fs: &dyn RemoteFileSystem,
+        src: &Path,
+        remote: &str,
+        hooks: TransferHooks,
+    ) -> CoreResult<FileTransferOutcome> {
+        let opts = TransferOptions::default();
+        run_file(fs, TransferDirection::Upload, src, remote, &opts, hooks, |_| {}).await.0
+    }
+
+    #[tokio::test]
+    async fn overwritten_versions_get_to_the_recycle_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        // Directly, and by a temporary file.
+        for (protocol, size) in
+            [(Protocol::Sftp, 5_000), (Protocol::Sftp, 200_000), (Protocol::Ftp, 200_000)]
+        {
+            let case = format!("{protocol:?} {size}");
+            let mut fs = MemFs::new();
+            fs.protocol = protocol;
+            // Nothing is there yet.
+            std::fs::write(&src, pattern(size, 1)).unwrap();
+            upload_recycling(&fs, &src, "/a.bin", recycling()).await.unwrap();
+            assert!(!fs.exists(TRASH), "{case}");
+            fs.set_mode("/a.bin", 0o640);
+            for version in [2, 3] {
+                std::fs::write(&src, pattern(size, version)).unwrap();
+                upload_recycling(&fs, &src, "/a.bin", recycling()).await.unwrap();
+                assert!(fs.data("/a.bin").unwrap() == pattern(size, version), "{case}");
+                assert_eq!(fs.mode("/a.bin"), 0o640, "{case}");
+            }
+            let mut expected = vec![pattern(size, 1), pattern(size, 2)];
+            expected.sort();
+            assert!(recycled(&fs).await == expected, "{case}");
+            for (name, _) in in_dir(&fs, TRASH).await {
+                assert!(name.starts_with("a-") && name.ends_with(".bin"), "{name}");
+                assert_eq!(fs.mode(&format!("{TRASH}/{name}")), 0o640);
+            }
+            assert!(!fs.exists("/a.bin.filepart"));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_not_an_old_version_does_not_get_to_the_recycle_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        let up = TransferDirection::Upload;
+        let with = |overwrite| TransferOptions {
+            overwrite,
+            ..Default::default()
+        };
+        for (overwrite, target, old, expected) in [
+            (OverwritePolicy::Resume, "/a.txt", &b"new"[..], &b"new content"[..]),
+            (OverwritePolicy::Skip, "/a.txt", b"old", b"old"),
+            (OverwritePolicy::Overwrite, "/trash/a.txt", b"old", b"new content"),
+        ] {
+            let fs = MemFs::new();
+            fs.dir(TRASH);
+            fs.file(target, old);
+            let opts = with(overwrite);
+            run_file(&fs, up, &src, target, &opts, recycling(), |_| {}).await.0.unwrap();
+            assert_eq!(fs.data(target).unwrap(), expected);
+            let is_inside = usize::from(target.starts_with(TRASH));
+            assert_eq!(in_dir(&fs, TRASH).await.len(), is_inside, "{overwrite:?}");
+        }
+
+        // The file cannot be uploaded over a directory, which must not be moved because of that.
+        let fs = MemFs::new();
+        fs.dir("/a.txt");
+        fs.file("/a.txt/theirs", b"old");
+        let _ = upload_recycling(&fs, &src, "/a.txt", recycling()).await;
+        assert!(fs.exists("/a.txt/theirs") && !fs.exists(TRASH));
+    }
+
+    #[tokio::test]
+    async fn old_version_is_recycled_once_however_often_the_connection_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        for (protocol, size) in
+            [(Protocol::Sftp, 90_000), (Protocol::Sftp, 400_000), (Protocol::Ftp, 400_000)]
+        {
+            for lost_answers in 0..=2 {
+                let case = format!("{protocol:?} {size} {lost_answers}");
+                std::fs::write(&src, pattern(size, 1)).unwrap();
+                let mut server = MemFs::new();
+                server.protocol = protocol;
+                server.file("/a.bin", b"old");
+                server.set_mode("/a.bin", 0o640);
+                let server = Arc::new(server);
+                let (fs, _) = reconnecting(&server).await;
+                server.drop_connections(&[size / 3, size / 3], &[]);
+                // Those of moving the old version, and of the temporary file.
+                server.drop_answers_to_rename(lost_answers);
+                upload_recycling(&fs, &src, "/a.bin", recycling()).await.unwrap();
+                assert!(server.data("/a.bin").unwrap() == pattern(size, 1), "{case}");
+                assert_eq!(server.mode("/a.bin"), 0o640, "{case}");
+                assert_eq!(recycled(&server).await, [b"old"], "{case}");
+                assert!(!server.exists("/a.bin.filepart"), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn old_version_comes_back_when_the_new_one_cannot_take_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        let refusals = [
+            // The new file cannot be created, and the temporary one cannot be renamed.
+            (5_000, "open_write", "/a.bin"),
+            (200_000, "rename", "/a.bin.filepart"),
+        ];
+        for (size, operation, path) in refusals {
+            std::fs::write(&src, pattern(size, 1)).unwrap();
+            let fs = HookedFs::failing(operation, path, CoreError::PermissionDenied);
+            fs.fs.file("/a.bin", b"old");
+            fs.fs.set_mode("/a.bin", 0o640);
+            let result = upload_recycling(&fs, &src, "/a.bin", recycling()).await;
+            assert!(matches!(result, Err(CoreError::PermissionDenied(_))), "{result:?}");
+            assert_eq!(fs.fs.data("/a.bin").unwrap(), b"old");
+            assert_eq!(fs.fs.mode("/a.bin"), 0o640);
+            assert!(recycled(&fs.fs).await.is_empty());
+            assert!(!was_left_incomplete(&fs, TransferDirection::Upload, &src, "/a.bin"));
+
+            // The next one succeeds.
+            upload_recycling(&fs.fs, &src, "/a.bin", recycling()).await.unwrap();
+            assert!(fs.fs.data("/a.bin").unwrap() == pattern(size, 1));
+            assert_eq!(recycled(&fs.fs).await, [b"old"]);
+        }
+
+        // The server refuses in the middle, so that the incomplete file is deleted.
+        std::fs::write(&src, pattern(50_000, 1)).unwrap();
+        let fs = MemFs::new();
+        fs.file("/a.bin", b"old");
+        fs.refuse_writes_after(20_000, std::io::ErrorKind::Other);
+        assert!(upload_recycling(&fs, &src, "/a.bin", recycling()).await.is_err());
+        assert_eq!(fs.data("/a.bin").unwrap(), b"old");
+        assert!(recycled(&fs).await.is_empty());
+
+        // FTP keeps what has arrived, so the error tells where the old version is.
+        let mut fs = MemFs::new();
+        fs.protocol = Protocol::Ftp;
+        fs.file("/a.bin", b"old");
+        fs.refuse_writes_after(20_000, std::io::ErrorKind::Other);
+        let error = upload_recycling(&fs, &src, "/a.bin", recycling()).await.unwrap_err();
+        let (name, old) = in_dir(&fs, TRASH).await.pop().unwrap();
+        assert_eq!(old, b"old");
+        assert!(error.to_string().contains(&format!("'{TRASH}/{name}'")), "{error}");
+    }
+
+    #[tokio::test]
+    async fn file_whose_old_version_cannot_be_recycled_is_not_overwritten() {
+        type Refusal = fn(String) -> CoreError;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        let errors: [Refusal; 4] = [
+            CoreError::PermissionDenied,
+            CoreError::ConnectionLost,
+            CoreError::NotFound,
+            |text| std::io::Error::other(text).into(),
+        ];
+        for size in [5_000, 200_000] {
+            std::fs::write(&src, pattern(size, 1)).unwrap();
+            for error in errors {
+                for (operation, path) in [("rename", "/a.bin"), ("mkdir", TRASH), ("lstat", "/a.bin")] {
+                    let fs = HookedFs::failing(operation, path, error);
+                    fs.fs.file("/a.bin", b"old");
+                    let result = upload_recycling(&fs, &src, "/a.bin", recycling()).await;
+                    if (operation, matches!(error("".into()), CoreError::NotFound(_))) == ("lstat", true) {
+                        // Then there is nothing to be recycled.
+                        continue;
+                    }
+                    assert!(result.is_err(), "{operation} {size}");
+                    assert_eq!(fs.fs.data("/a.bin").unwrap(), b"old", "{operation} {size}");
+                    let writes = fs.fs.take_writes();
+                    assert!(writes.iter().all(|(path, _)| path != "/a.bin"), "{writes:?}");
+                    // Trying it again is all right.
+                    upload_recycling(&fs.fs, &src, "/a.bin", recycling()).await.unwrap();
+                    assert!(fs.fs.data("/a.bin").unwrap() == pattern(size, 1));
+                    assert_eq!(recycled(&fs.fs).await, [b"old"]);
+                }
+            }
+        }
+
+        // The server does not even tell whether there is one.
+        let mut fs = HookedFs::failing("stat", "/a.bin", CoreError::PermissionDenied);
+        fs.fs.protocol = Protocol::Ftp;
+        fs.fs.file("/a.bin", b"old");
+        assert!(upload_recycling(&fs, &src, "/a.bin", recycling()).await.is_err());
+        assert_eq!(fs.fs.data("/a.bin").unwrap(), b"old");
+        // The home directory is not known.
+        let hooks = TransferHooks {
+            recycle_overwritten: RecycleBin::new("trash"),
+            ..Default::default()
+        };
+        assert!(upload_recycling(&fs.fs, &src, "/a.bin", hooks).await.is_err());
+        assert_eq!(fs.fs.data("/a.bin").unwrap(), b"old");
+        // The source cannot be read.
+        assert!(upload_recycling(&fs.fs, dir.path(), "/a.bin", recycling()).await.is_err());
+        assert_eq!(fs.fs.data("/a.bin").unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn file_behind_a_link_is_copied_to_the_recycle_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        for (protocol, copies) in
+            [(Protocol::Sftp, true), (Protocol::Sftp, false), (Protocol::Ftp, false)]
+        {
+            let mut fs = HookedFs::without_hooks();
+            fs.fs.protocol = protocol;
+            fs.copies = copies;
+            fs.stat_shows_links = protocol == Protocol::Ftp;
+            fs.fs.dir("/real");
+            fs.fs.file("/real/a.bin", b"old");
+            fs.fs.link("/real/next.bin", "a.bin");
+            fs.fs.link("/a.bin", "real/next.bin");
+            std::fs::write(&src, pattern(200_000, 1)).unwrap();
+            upload_recycling(&fs, &src, "/a.bin", recycling()).await.unwrap();
+            assert!(fs.fs.is_link("/a.bin") && fs.fs.is_link("/real/next.bin"));
+            assert!(fs.fs.data("/real/a.bin").unwrap() == pattern(200_000, 1));
+            assert_eq!(recycled(&fs.fs).await, [b"old"], "{protocol:?} {copies}");
+            let name = in_dir(&fs.fs, TRASH).await.pop().unwrap().0;
+            assert!(!fs.fs.is_link(&format!("{TRASH}/{name}")));
+        }
+
+        // Without the copy, what the link leads to is left alone.
+        let fs = HookedFs::failing("open_read", "/real.bin", CoreError::PermissionDenied);
+        fs.fs.file("/real.bin", b"old");
+        fs.fs.link("/a.bin", "real.bin");
+        assert!(upload_recycling(&fs, &src, "/a.bin", recycling()).await.is_err());
+        assert_eq!(fs.fs.data("/real.bin").unwrap(), b"old");
+        assert!(fs.fs.is_link("/a.bin"));
+    }
+
+    async fn upload_edited_recycling(
+        fs: &dyn RemoteFileSystem,
+        src: &Path,
+    ) -> (CoreResult<FileTransferOutcome>, bool) {
+        let opts = TransferOptions {
+            resume: ResumeSupport::On,
+            ..Default::default()
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let hooks = TransferHooks {
+            guarded_target: Some(Arc::clone(&flag)),
+            ..recycling()
+        };
+        let up = TransferDirection::Upload;
+        let (result, _) = run_file(fs, up, src, "/a.txt", &opts, hooks, |_| {}).await;
+        (result, flag.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn guarded_target_is_recycled_without_losing_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        let owners: &[(&str, Account)] = &[("/a.txt", Some(("www", "www")))];
+        for chown in [Chown::Works, Chown::Refused, Chown::Ignored] {
+            for protocol in [Protocol::Sftp, Protocol::Ftp] {
+                let mut inner = HookedFs::without_hooks();
+                inner.fs.protocol = protocol;
+                let fs = OwnedFs::new(inner, owners, chown);
+                let mem = &fs.inner.fs;
+                mem.file("/a.txt", b"old");
+                mem.set_mode("/a.txt", 0o640);
+                let (result, damaged) = upload_edited_recycling(&fs, &src).await;
+                result.unwrap();
+                assert!(!damaged && !mem.exists(EDITED_PART));
+                assert_eq!(mem.data("/a.txt").unwrap(), b"new content");
+                assert_eq!(mem.mode("/a.txt"), 0o640);
+                let owner = fs.lstat("/a.txt").await.unwrap().owner;
+                assert_eq!(owner.as_deref(), Some("www"), "{protocol:?}");
+                assert_eq!(recycled(mem).await, [b"old"], "{protocol:?}");
+            }
+        }
+
+        // The file itself cannot be moved, but it can be written.
+        let fs = HookedFs::failing("rename", "/a.txt", CoreError::PermissionDenied);
+        fs.fs.file("/a.txt", b"old");
+        let (result, damaged) = upload_edited_recycling(&fs, &src).await;
+        result.unwrap();
+        assert!(!damaged && !fs.fs.exists(EDITED_PART));
+        assert_eq!(fs.fs.data("/a.txt").unwrap(), b"new content");
+        assert_eq!(recycled(&fs.fs).await, [b"old"]);
+    }
+
+    #[tokio::test]
+    async fn guarded_target_survives_what_fails_while_it_is_recycled() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        // The temporary file cannot get its name, so the old version comes back, is copied and
+        // written directly.
+        let fs = HookedFs::failing("rename", EDITED_PART, CoreError::PermissionDenied);
+        fs.fs.file("/a.txt", b"old");
+        let (result, damaged) = upload_edited_recycling(&fs, &src).await;
+        result.unwrap();
+        assert!(!damaged && !fs.fs.exists(EDITED_PART));
+        assert_eq!(fs.fs.data("/a.txt").unwrap(), b"new content");
+        assert_eq!(recycled(&fs.fs).await, [b"old"]);
+
+        // It cannot come back either.
+        let fs = HookedFs::new(|operation, path| {
+            let is_refused = operation == "rename" && path != "/a.txt";
+            Box::pin(std::future::ready(match is_refused {
+                true => Err(CoreError::PermissionDenied("simulated".into())),
+                false => Ok(()),
+            }))
+        });
+        fs.fs.file("/a.txt", b"old");
+        let (result, damaged) = upload_edited_recycling(&fs, &src).await;
+        let error = result.unwrap_err().to_string();
+        let (name, old) = in_dir(&fs.fs, TRASH).await.pop().unwrap();
+        assert_eq!(old, b"old");
+        assert!(error.contains(&name) && error.contains("'/a.txt.filepart'"), "{error}");
+        assert!(damaged);
+        assert_eq!(fs.fs.data(EDITED_PART).unwrap(), b"new content");
+
+        // Nothing can be put into the bin.
+        let fs = HookedFs::failing("mkdir", TRASH, CoreError::PermissionDenied);
+        fs.fs.file("/a.txt", b"old");
+        let (result, damaged) = upload_edited_recycling(&fs, &src).await;
+        assert!(result.is_err() && !damaged);
+        assert_eq!(fs.fs.data("/a.txt").unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn incomplete_file_of_an_interrupted_upload_is_not_an_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        for (number, remembers) in [true, false].into_iter().enumerate() {
+            for written in [0, 30_000] {
+                let src = dir.path().join(format!("{number}-{written}.bin"));
+                std::fs::write(&src, pattern(90_000, 1)).unwrap();
+                let remote = format!("/{number}-{written}.bin");
+                let mut fs = MemFs::new();
+                fs.protocol = Protocol::Ftp;
+                fs.file(&remote, b"old");
+                fs.set_mode(&remote, 0o640);
+                let (rest_hooks, _) = going_on();
+                let hooks = || TransferHooks {
+                    rest: rest_hooks.rest.clone().filter(|_| remembers),
+                    ..recycling()
+                };
+                fs.lose_connection_after(Some(written), None);
+                let error = upload_recycling(&fs, &src, &remote, hooks()).await.unwrap_err();
+                assert!(matches!(error, CoreError::ConnectionLost(_)), "{error}");
+                fs.lose_connection_after(None, None);
+                upload_recycling(&fs, &src, &remote, hooks()).await.unwrap();
+                assert!(fs.data(&remote).unwrap() == pattern(90_000, 1));
+                assert_eq!(recycled(&fs).await, [b"old"], "{remembers} {written}");
+                if remembers {
+                    assert_eq!(fs.mode(&remote), 0o640);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_puts_the_old_version_back() {
+        for protocol in [Protocol::Sftp, Protocol::Ftp, Protocol::Scp] {
+            cancel_while_writing(protocol).await;
+        }
+    }
+
+    async fn cancel_while_writing(protocol: Protocol) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        std::fs::write(&src, pattern(90_000, 1)).unwrap();
+        let mut fs = MemFs::new();
+        fs.protocol = protocol;
+        if protocol == Protocol::Scp {
+            fs.capabilities = FsCapabilities::RENAME | FsCapabilities::CHMOD;
+        }
+        fs.file("/a.bin", b"old");
+        fs.set_mode("/a.bin", 0o640);
+        let opts = TransferOptions {
+            speed_limit_bps: Some(20_000),
+            ..Default::default()
+        };
+        let (rest_hooks, _) = going_on();
+        let hooks = TransferHooks {
+            rest: rest_hooks.rest,
+            ..recycling()
+        };
+        let cancel = CancellationToken::new();
+        let upload = TransferEngine::upload_file_with_hooks(
+            &fs, &src, "/a.bin", &opts, Uuid::new_v4(), None, cancel.clone(), hooks.clone(),
+        );
+        let cancelling = async {
+            while fs.data("/a.bin").is_none_or(|data| data == b"old" || data.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(recycled(&fs).await, [b"old"]);
+            cancel.cancel();
+        };
+        let limit = Duration::from_secs(20);
+        let (result, ()) =
+            tokio::time::timeout(limit, async { tokio::join!(upload, cancelling) }).await.unwrap();
+        assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
+        assert_eq!(fs.data("/a.bin").unwrap(), b"old", "{protocol:?}");
+        assert!(recycled(&fs).await.is_empty(), "{protocol:?}");
+        assert_eq!(fs.mode("/a.bin"), 0o640);
+
+        // The next run is all right.
+        upload_recycling(&fs, &src, "/a.bin", hooks).await.unwrap();
+        assert!(fs.data("/a.bin").unwrap() == pattern(90_000, 1));
+        assert_eq!(fs.mode("/a.bin"), 0o640);
+        assert_eq!(recycled(&fs).await, [b"old"], "{protocol:?}");
+    }
+
+    #[tokio::test]
+    async fn resuming_recycles_what_is_not_the_beginning_of_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        let source = pattern(400_000, 1);
+        std::fs::write(&src, &source).unwrap();
+        let beginning = source[..300_000].to_vec();
+        // Its start and its end are the same.
+        let mut altered = beginning.clone();
+        altered[150_000] ^= 1;
+        let without_resume = FsCapabilities::RENAME | FsCapabilities::CHMOD;
+        let with_resume = MemFs::new().capabilities;
+        for (protocol, capabilities, resume) in [
+            (Protocol::Sftp, with_resume, ResumeSupport::On),
+            (Protocol::Sftp, with_resume, ResumeSupport::Off),
+            (Protocol::Ftp, with_resume, ResumeSupport::On),
+            (Protocol::Scp, without_resume, ResumeSupport::On),
+        ] {
+            for (old, is_beginning) in [
+                (&b""[..], true),
+                (&beginning[..], true),
+                (&altered[..], false),
+                (b"something else", false),
+            ] {
+                let case = format!("{protocol:?} {resume:?} {}", old.len());
+                let mut fs = MemFs::new();
+                (fs.protocol, fs.capabilities) = (protocol, capabilities);
+                fs.file("/a.bin", old);
+                let opts = TransferOptions {
+                    overwrite: OverwritePolicy::Resume,
+                    resume,
+                    ..Default::default()
+                };
+                let up = TransferDirection::Upload;
+                run_file(&fs, up, &src, "/a.bin", &opts, recycling(), |_| {}).await.0.unwrap();
+                let appended = fs.take_writes() == [("/a.bin".to_string(), old.len() as u64)];
+                let binned = recycled(&fs).await;
+                if appended && !old.is_empty() {
+                    // Nothing of what was there is lost.
+                    assert!(binned.is_empty() && fs.data("/a.bin").unwrap().starts_with(old), "{case}");
+                    continue;
+                }
+                assert!(fs.data("/a.bin").unwrap() == source, "{case}");
+                assert_eq!(binned.is_empty(), is_beginning, "{case}");
+                assert!(is_beginning || binned == [old], "{case}");
+            }
+        }
+    }
+
+    /// Server where another program creates the target when this operation is asked for with the
+    /// temporary file, as many times.
+    fn with_newcomer(operation: &'static str, times: usize) -> HookedFs {
+        let disk: Arc<std::sync::Mutex<Option<MemFs>>> = Arc::default();
+        let (hook_disk, left) = (Arc::clone(&disk), AtomicU64::new(times as u64));
+        let mut fs = HookedFs::new(move |op, path| {
+            if op == operation && path == PART && left.load(Ordering::SeqCst) > 0 {
+                left.fetch_sub(1, Ordering::SeqCst);
+                let content = format!("theirs {}", left.load(Ordering::SeqCst));
+                hook_disk.lock().unwrap().as_ref().unwrap().file("/big.bin", content.as_bytes());
+            }
+            Box::pin(std::future::ready(Ok(())))
+        });
+        fs.refuses_existing = true;
+        *disk.lock().unwrap() = Some(fs.fs.connection());
+        fs
+    }
+
+    #[tokio::test]
+    async fn file_that_appears_during_an_upload_is_recycled() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        std::fs::write(&src, pattern(200_000, 1)).unwrap();
+        let up = TransferDirection::Upload;
+        for is_guarded in [false, true] {
+            for has_old in [false, true] {
+                for (operation, times) in [("open_write", 1), ("rename", 1), ("rename", 2)] {
+                    let case = format!("{operation} {times} {has_old} {is_guarded}");
+                    let fs = with_newcomer(operation, times);
+                    let mut expected: Vec<Vec<u8>> =
+                        (0..times).map(|left| format!("theirs {left}").into_bytes()).collect();
+                    if has_old {
+                        fs.fs.file("/big.bin", b"old");
+                        // It was overwritten by the other program before it could be recycled.
+                        if operation == "rename" {
+                            expected.insert(0, b"old".to_vec());
+                        }
+                    }
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let hooks = TransferHooks {
+                        guarded_target: is_guarded.then(|| Arc::clone(&flag)),
+                        ..recycling()
+                    };
+                    let opts = TransferOptions::default();
+                    run_file(&fs, up, &src, "/big.bin", &opts, hooks, |_| {}).await.0.unwrap();
+                    assert!(fs.fs.data("/big.bin").unwrap() == pattern(200_000, 1), "{case}");
+                    assert_eq!(recycled(&fs.fs).await, expected, "{case}");
+                    assert!(!flag.load(Ordering::SeqCst) && !fs.fs.exists(PART), "{case}");
+                }
+            }
+        }
+
+        // Not without an end, and then the last one stays.
+        let fs = with_newcomer("rename", 100);
+        assert!(upload_recycling(&fs, &src, "/big.bin", recycling()).await.is_err());
+        assert!(fs.fs.data("/big.bin").unwrap().starts_with(b"theirs"));
+        assert_eq!(recycled(&fs.fs).await.len(), MAX_NEWCOMERS);
+
+        // Without the bin, it is replaced as before.
+        let fs = with_newcomer("open_write", 1);
+        upload_recycling(&fs, &src, "/big.bin", TransferHooks::default()).await.unwrap();
+        assert!(fs.fs.data("/big.bin").unwrap() == pattern(200_000, 1));
+    }
+
+    /// Hooks of a transfer that was begun by an earlier run, with what is asked.
+    fn after_restart(
+        choice: OverwriteChoice,
+    ) -> (TransferHooks, Arc<std::sync::Mutex<Vec<OverwriteQuery>>>) {
+        let (hooks, asked) = asks_once(choice);
+        let hooks = TransferHooks {
+            rest: Some(TransferRest::of_earlier_run()),
+            on_file_error: FileErrorPolicy::GoOn,
+            ..hooks
+        };
+        (hooks, asked)
+    }
+
+    fn asking() -> TransferOptions {
+        TransferOptions {
+            overwrite: OverwritePolicy::Ask,
+            ..Default::default()
+        }
+    }
+
+    /// Puts a file on both sides of a transfer.
+    fn put_both(
+        fs: &MemFs,
+        direction: TransferDirection,
+        (local, remote): (&Path, &str),
+        (source, source_time): (&[u8], u64),
+        (target, target_time): (&[u8], u64),
+    ) {
+        let (here, there) = match direction {
+            TransferDirection::Upload => ((source, source_time), (target, target_time)),
+            TransferDirection::Download => ((target, target_time), (source, source_time)),
+        };
+        std::fs::write(local, here.0).unwrap();
+        set_mtime(local, here.1);
+        fs.file(remote, there.0);
+        fs.touch(remote, UNIX_EPOCH + Duration::from_secs(there.1));
+    }
+
+    /// Contents of the source and of the target.
+    fn both(
+        fs: &MemFs,
+        direction: TransferDirection,
+        (local, remote): (&Path, &str),
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let (here, there) = (std::fs::read(local).ok(), fs.data(remote));
+        match direction {
+            TransferDirection::Upload => (here, there),
+            TransferDirection::Download => (there, here),
+        }
+    }
+
+    const EARLY: u64 = 1_600_000_000;
+
+    #[tokio::test]
+    async fn file_that_has_arrived_before_a_restart_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (&*dir.path().join("a"), "/a");
+        for direction in BOTH_WAYS {
+            for offset in [0, 3600] {
+                let fs = MemFs::new();
+                // Only the sizes and the times are compared, so the contents may differ here.
+                let remote_early = |time: u64| match direction {
+                    TransferDirection::Upload => (EARLY, time),
+                    TransferDirection::Download => (time, EARLY),
+                };
+                let (source_time, target_time) = remote_early(EARLY - offset);
+                put_both(&fs, direction, paths, (b"mine", source_time), (b"same", target_time));
+                let (hooks, asked) = after_restart(OverwriteChoice::Skip);
+                let hooks = TransferHooks {
+                    time_offset_secs: offset as i64,
+                    ..hooks
+                };
+                let run = |opts: TransferOptions, hooks: TransferHooks, moves| {
+                    let fs = &fs;
+                    async move {
+                        let (local, remote) = paths;
+                        transfer_one(fs, direction, moves, local, remote, &opts, hooks).await
+                    }
+                };
+                let result = run(asking(), hooks.clone(), false).await;
+                assert_eq!(result.unwrap(), FileTransferOutcome::Skipped);
+                assert!(asked.lock().unwrap().is_empty() && fs.take_writes().is_empty());
+
+                // The time means nothing when it is not kept, and it is not enough to delete a file.
+                let without_time = TransferOptions {
+                    preserve_timestamp: false,
+                    ..asking()
+                };
+                run(without_time, hooks.clone(), false).await.unwrap();
+                run(asking(), hooks.clone(), true).await.unwrap();
+                assert_eq!(asked.lock().unwrap().len(), 2, "{direction:?}");
+                let expected = (Some(b"mine".to_vec()), Some(b"same".to_vec()));
+                assert_eq!(both(&fs, direction, paths), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn file_begun_before_a_restart_is_completed_without_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (&*dir.path().join("a"), "/a");
+        for direction in BOTH_WAYS {
+            for size in [0, 9, 1000, 90_000, 300_000] {
+                let source = pattern(size, 1);
+                for done in [0, size / 3, size] {
+                    for moves in [false, true] {
+                        let case = format!("{direction:?} {done} of {size}, moves {moves}");
+                        let fs = MemFs::new();
+                        let target = &source[..done];
+                        put_both(&fs, direction, paths, (&source, EARLY), (target, EARLY + 100));
+                        let (hooks, asked) = after_restart(OverwriteChoice::Cancel);
+                        let (local, remote) = paths;
+                        let opts = asking();
+                        transfer_one(&fs, direction, moves, local, remote, &opts, hooks)
+                            .await
+                            .unwrap();
+                        assert!(asked.lock().unwrap().is_empty());
+                        if done == size {
+                            assert!(fs.take_writes().is_empty(), "{case}");
+                        }
+                        let (old, new) = both(&fs, direction, paths);
+                        assert!(new.unwrap() == source, "{case}");
+                        assert_eq!(old.is_none(), moves, "{case}");
+                        let time = UNIX_EPOCH + Duration::from_secs(EARLY);
+                        let modified = match direction {
+                            TransferDirection::Upload => fs.stat("/a").await.unwrap().modified,
+                            _ => std::fs::metadata(local).unwrap().modified().ok(),
+                        };
+                        assert_eq!(modified, Some(time), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_content_is_asked_about_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (&*dir.path().join("a"), "/a");
+        let source = pattern(400_000, 1);
+        // Only a byte in the middle differs, or a line end.
+        let mut old = source.clone();
+        old[200_000] ^= 1;
+        let mut with_cr = source.clone();
+        with_cr[200_000] = b'\r';
+        let mut longer = source.clone();
+        longer.push(1);
+        for direction in BOTH_WAYS {
+            for target in [&old, &with_cr, &longer, &old[..300_000].to_vec()] {
+                for moves in [false, true] {
+                    let fs = MemFs::new();
+                    // With the same time it would be done, but not if it is moved.
+                    let time = if moves { EARLY } else { EARLY + 100 };
+                    put_both(&fs, direction, paths, (&source, EARLY), (target, time));
+                    let (local, remote) = paths;
+                    let rest = TransferRest::of_earlier_run();
+                    for (choice, expected) in [
+                        (OverwriteChoice::Skip, (Some(&source), Some(target))),
+                        // Also when it is tried again.
+                        (OverwriteChoice::Overwrite, (Some(&source).filter(|_| !moves), Some(&source))),
+                    ] {
+                        let (hooks, asked) = after_restart(choice);
+                        let hooks = TransferHooks {
+                            rest: Some(rest.clone()),
+                            ..hooks
+                        };
+                        let opts = asking();
+                        transfer_one(&fs, direction, moves, local, remote, &opts, hooks)
+                            .await
+                            .unwrap();
+                        assert_eq!(asked.lock().unwrap().len(), 1, "{direction:?} {moves}");
+                        let (from, to) = both(&fs, direction, paths);
+                        assert!((from.as_ref(), to.as_ref()) == expected, "{direction:?} {moves}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn converted_file_begun_before_a_restart_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.txt");
+        let opts = TransferOptions {
+            mode: TransferMode::Ascii,
+            ..asking()
+        };
+        let lines = b"one line\r\n".repeat(1000);
+        let converted = b"one line\n".repeat(1000);
+        for done in [0, 1000, converted.len()] {
+            std::fs::write(&local, &lines).unwrap();
+            let fs = MemFs::new();
+            fs.file("/a.txt", &converted[..done]);
+            let (hooks, asked) = after_restart(OverwriteChoice::Cancel);
+            let up = TransferDirection::Upload;
+            transfer_one(&fs, up, true, &local, "/a.txt", &opts, hooks).await.unwrap();
+            assert!(asked.lock().unwrap().is_empty() && !local.exists());
+            assert!(fs.data("/a.txt").unwrap() == converted);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_name_given_before_a_restart_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.bin");
+        let source = pattern(1000, 1);
+        let opts = TransferOptions {
+            overwrite: OverwritePolicy::Rename,
+            ..Default::default()
+        };
+        for direction in BOTH_WAYS {
+            for done in [500, 1000] {
+                for moves in [false, true] {
+                    let fs = MemFs::new();
+                    let paths = (&*local, "/a.bin");
+                    put_both(&fs, direction, paths, (&source, EARLY), (b"theirs", EARLY));
+                    let new_local = dir.path().join("a (1).bin");
+                    let _ = std::fs::remove_file(&new_local);
+                    match direction {
+                        TransferDirection::Upload => fs.file("/a (1).bin", &source[..done]),
+                        _ => std::fs::write(&new_local, &source[..done]).unwrap(),
+                    }
+                    let (hooks, _) = after_restart(OverwriteChoice::Cancel);
+                    transfer_one(&fs, direction, moves, &local, "/a.bin", &opts, hooks)
+                        .await
+                        .unwrap();
+                    let new = both(&fs, direction, (&new_local, "/a (1).bin")).1;
+                    assert!(new.unwrap() == source, "{direction:?} {done} {moves}");
+                    let (from, to) = both(&fs, direction, paths);
+                    assert_eq!((from.is_none(), to.unwrap()), (moves, b"theirs".to_vec()));
+                    assert!(!fs.exists("/a (2).bin") && !dir.path().join("a (2).bin").exists());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_goes_on_after_a_restart() {
+        for direction in BOTH_WAYS {
+            for moves in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let local = dir.path().join("dir");
+                std::fs::create_dir(&local).unwrap();
+                let fs = MemFs::new();
+                fs.dir("/dir");
+                let content = |seed| pattern(90_000, seed);
+                let path = |name: &str| (local.join(name), format!("/dir/{name}"));
+                for (name, target, time) in [
+                    ("done", content(1), EARLY),
+                    ("half", content(2)[..40_000].to_vec(), EARLY + 100),
+                    ("theirs", b"other content".to_vec(), EARLY + 100),
+                ] {
+                    let source = match name {
+                        "done" => content(1),
+                        "half" => content(2),
+                        _ => content(3),
+                    };
+                    let (here, there) = path(name);
+                    put_both(&fs, direction, (&here, &there), (&source, EARLY), (&target, time));
+                }
+                let (hooks, asked) = after_restart(OverwriteChoice::Skip);
+                let fs = Arc::new(fs);
+                transfer_dir(fs.clone(), direction, moves, &local, "/dir", &asking(), hooks)
+                    .await
+                    .unwrap();
+                let case = format!("{direction:?} {moves}");
+                let asked: Vec<_> =
+                    asked.lock().unwrap().iter().map(|q| q.dest_path.clone()).collect();
+                assert!(asked.len() == 1 && asked[0].ends_with("theirs"), "{case} {asked:?}");
+                for (name, expected, is_gone) in [
+                    ("done", content(1), moves),
+                    ("half", content(2), moves),
+                    ("theirs", b"other content".to_vec(), false),
+                ] {
+                    let (here, there) = path(name);
+                    let (from, to) = both(&fs, direction, (&here, &there));
+                    assert!(to.unwrap() == expected, "{case} {name}");
+                    assert_eq!(from.is_none(), is_gone, "{case} {name}");
+                }
             }
         }
     }

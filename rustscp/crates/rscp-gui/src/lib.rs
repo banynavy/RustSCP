@@ -16,6 +16,7 @@ mod prefs_file;
 mod progress_dialog;
 mod relocate;
 mod site_dialogs;
+mod sync_profile_dialog;
 pub mod theme;
 mod transfer_report;
 

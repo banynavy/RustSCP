@@ -315,6 +315,10 @@ impl MultiEditorState {
         self.docs.get_mut(self.active_idx)?.begin_save(None)
     }
 
+    pub fn is_saving_any(&self) -> bool {
+        self.docs.iter().any(|doc| doc.saving.is_some())
+    }
+
     /// Whether the document of this save is still open.
     pub fn is_saving(&self, save_id: Uuid) -> bool {
         self.docs

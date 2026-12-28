@@ -9,6 +9,7 @@ use rscp_core::{
     TransferOptions, TransferProgress, TransferRest,
 };
 use rscp_core::sync::{ScannedDir, SyncItemStart, UndoneSyncItem};
+use rscp_storage::SavedQueue;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -95,8 +96,9 @@ impl std::fmt::Display for RelocateFailure {
 }
 
 /// Server and account behind a session. Stays equal when the session is opened again, and
-/// differs for any other server or user, even in the same tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// differs for any other server or user, even in the same tab. It is written to the disk with the
+/// transfers that are kept, so another field makes those of older versions unusable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerIdentity {
     pub protocol: Protocol,
     pub host: String,
@@ -173,6 +175,28 @@ impl std::fmt::Display for ServerIdentity {
         }
         Ok(())
     }
+}
+
+/// Directory of the server that keeps what is deleted there, as a session has it in its settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBin {
+    /// As the user has typed it.
+    pub dir: String,
+    /// `None` when `dir` is relative and the server does not tell the home directory.
+    pub path: Option<String>,
+    /// Whether files that the user deletes get there. Otherwise only the old versions of files that
+    /// are overwritten do, or nothing.
+    pub takes_deleted: bool,
+}
+
+/// What becomes of files that are deleted on the server, as the user was told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteDeletion {
+    ForGood,
+    /// They are moved to the recycle bin with this [`SessionBin::dir`]. What is in there is deleted
+    /// for good, and the bin itself or a directory that has it in it stays. If the session has
+    /// another bin by now, or none, nothing is deleted.
+    ToBin(String),
 }
 
 /// Why the tab has no session that a command could use.
@@ -422,6 +446,8 @@ pub enum SyncFailure {
     Stopped,
     /// The program has failed. It is not known how much was done.
     Aborted,
+    /// This directory of the computer does not exist. Nothing was compared.
+    NoLocalDir(PathBuf),
     Other(String),
 }
 
@@ -447,6 +473,9 @@ impl std::fmt::Display for SyncFailure {
             ),
             Self::Stopped => f.write_str("stopped"),
             Self::Aborted => f.write_str("ended unexpectedly, a part of it may have been done"),
+            Self::NoLocalDir(dir) => {
+                write!(f, "the local directory does not exist: {}", dir.display())
+            }
             Self::Other(e) => f.write_str(e),
         }
     }
@@ -587,6 +616,12 @@ pub struct AppPreferences {
     pub xml_log_path: String,
     #[serde(default)]
     pub queue_once_empty: QueueOnceEmptyAction,
+    /// Transfers of the queue that were not completed are kept on the disk.
+    #[serde(default = "default_true")]
+    pub save_queue: bool,
+    /// The system tells that transfers have ended while the user is in another program.
+    #[serde(default = "default_true")]
+    pub notify_when_done: bool,
     #[serde(default = "default_true")]
     pub col_show_size: bool,
     #[serde(default = "default_true")]
@@ -649,6 +684,8 @@ impl Default for AppPreferences {
             enable_xml_log: false,
             xml_log_path: String::new(),
             queue_once_empty: QueueOnceEmptyAction::StayIdle,
+            save_queue: true,
+            notify_when_done: true,
             col_show_size: true,
             col_show_changed: true,
             col_show_rights: true,
@@ -685,6 +722,8 @@ pub enum UiCommand {
     Connect {
         tab_id: Uuid,
         config: SessionConfig,
+        /// The saved site that `config` comes from.
+        site_id: Option<Uuid>,
     },
     /// Cancels everything that runs in the session, and closes it. Also an attempt to connect.
     Disconnect {
@@ -801,6 +840,12 @@ pub enum UiCommand {
         server: Option<ServerIdentity>,
         /// Full path of each item, and whether it is a directory.
         items: Vec<(String, bool)>,
+        deletion: RemoteDeletion,
+    },
+    /// Looks for the recycle bin of the session; answered by [`AppEvent::RecycleBinLookedUp`].
+    OpenRecycleBin {
+        tab_id: Uuid,
+        server: Option<ServerIdentity>,
     },
     /// Stops the work on the server with this id. It is still answered by `RemoteWorkEnded`.
     StopRemoteWork {
@@ -863,6 +908,8 @@ pub enum UiCommand {
     SyncPreview {
         id: Uuid,
         scope: SyncScope,
+        /// Set when the directories mean something only on this server.
+        server: Option<ServerIdentity>,
     },
     /// Always answered by [`AppEvent::SyncFinished`] or [`AppEvent::SyncFailed`] with the same id.
     /// Until then there can be [`AppEvent::SyncProgress`].
@@ -1026,6 +1073,18 @@ pub enum UiCommand {
     QueueCancelAll {
         tab_id: Uuid,
     },
+    /// Looks for transfers that earlier sessions have not completed, on any server. Answered by
+    /// [`AppEvent::SavedQueuesFound`] when there are some.
+    FindSavedQueues,
+    /// Goes on with the transfers in these files in the queue of the tab.
+    ResumeSavedQueues {
+        tab_id: Uuid,
+        server: ServerIdentity,
+        paths: Vec<PathBuf>,
+    },
+    DropSavedQueues {
+        paths: Vec<PathBuf>,
+    },
     ConfigureLogging {
         enable_file_log: bool,
         log_file_path: String,
@@ -1091,6 +1150,7 @@ pub enum AppEvent {
         host_display: String,
         username: String,
         security_info: Option<String>,
+        recycle_bin: Option<SessionBin>,
     },
     ConnectFailed {
         tab_id: Uuid,
@@ -1132,6 +1192,26 @@ pub enum AppEvent {
         refresh_local: bool,
         refresh_remote: bool,
     },
+    /// Transfers that earlier sessions have not completed, and their files. They are there also
+    /// without being asked for when a session was opened, and then only those of its server.
+    SavedQueuesFound {
+        session: Option<(Uuid, ServerIdentity)>,
+        queues: Vec<(PathBuf, SavedQueue)>,
+    },
+    /// Another window goes on with some of the transfers that this one was told to go on with.
+    SavedQueuesTaken,
+    /// Where the recycle bin is, and whether it was created already.
+    RecycleBinLookedUp {
+        tab_id: Uuid,
+        server: ServerIdentity,
+        path: String,
+        found: Result<bool, String>,
+    },
+    /// Work that no window shows and that has no id: local files are deleted or pasted, or files of
+    /// the server are copied to the clipboard.
+    OtherWorkBegun,
+    /// Comes once for every [`Self::OtherWorkBegun`], however the work has ended.
+    OtherWorkEnded,
     /// The command with this index has begun. `output` grows as long as it runs.
     CommandBegun {
         id: Uuid,

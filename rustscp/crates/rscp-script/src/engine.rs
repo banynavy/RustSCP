@@ -12,8 +12,8 @@ use rscp_core::{
     FilePermissions, FileTransferOutcome, FilenameCaseMode, FindOptions, FsCapabilities,
     HostKeyVerifier, ItemAction, ItemReport, KeepUpToDateWatcher, OverwriteChoice,
     OverwritePolicy, OverwritePromptFn, OverwriteQuery, Protocol, ProxyConfig,
-    ReconnectingFileSystem, RemainingTransfer, RemoteEntry, RemoteFileSystem, ResumeSupport,
-    SessionConfig, SyncActionKind, SyncChecklistItem, SyncCriterion, SyncDirection, SyncEngine,
+    ReconnectingFileSystem, RecycleBin, RemainingTransfer, RemoteEntry, RemoteFileSystem,
+    ResumeSupport, SessionConfig, SyncActionKind, SyncChecklistItem, SyncCriterion, SyncDirection, SyncEngine,
     SyncHooks, SyncOptions, SyncSummary, TimePrecision, TransferEngine, TransferHooks,
     TransferMode, TransferOptions, TransferProgress, TransferRest, TransferSummary, WatchLog,
 };
@@ -1023,6 +1023,10 @@ struct ScriptSession {
     fs: Arc<dyn RemoteFileSystem>,
     /// Directory for `cd` without parameters. The server is asked for it when it is not known.
     home: Option<String>,
+    /// Where deleted files go to, `None` when they are deleted for good.
+    delete_bin: Option<RecycleBin>,
+    /// Where the old versions of overwritten files go to.
+    overwrite_bin: Option<RecycleBin>,
 }
 
 struct RemoteItem {
@@ -1497,6 +1501,59 @@ impl ScriptEngine {
             .ok_or_else(|| CoreError::ConnectionLost("No active session; run `open` first".into()))
     }
 
+    fn active_session(&self) -> Option<&ScriptSession> {
+        self.sessions.get(self.active?)
+    }
+
+    fn delete_bin(&self) -> Option<RecycleBin> {
+        self.active_session()?.delete_bin.clone()
+    }
+
+    fn overwrite_bin(&self) -> Option<RecycleBin> {
+        self.active_session()?.overwrite_bin.clone()
+    }
+
+    /// The bin of the session, which comparisons leave out whatever is moved there.
+    fn any_bin(&self) -> Option<RecycleBin> {
+        self.delete_bin().or_else(|| self.overwrite_bin())
+    }
+
+    /// Deletes a file, or a directory with all that is in it: to the recycle bin of the session if
+    /// it has one, unless the path is in there already. The bin itself is not deleted.
+    async fn delete_remote(
+        &mut self,
+        fs: &dyn RemoteFileSystem,
+        path: &str,
+        is_dir: bool,
+    ) -> CoreResult<()> {
+        if let Some(bin) = self.delete_bin() {
+            match bin.is_exempt(fs, path).await {
+                Ok(false) => {
+                    let res = bin.take(fs, path).await;
+                    let error = failure_text(path, &res);
+                    let target = res.as_deref().unwrap_or(bin.dir());
+                    self.xml_log.record_move("mv", path, target, error.as_deref());
+                    return res.map(drop);
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    let res: CoreResult<()> = Err(e);
+                    let error = failure_text(path, &res);
+                    self.xml_log.record_rm(path, is_dir, error.as_deref());
+                    return res;
+                }
+            }
+        }
+        let res = if is_dir {
+            fs.remove_dir(path, true).await
+        } else {
+            fs.remove_file(path).await
+        };
+        let error = failure_text(path, &res);
+        self.xml_log.record_rm(path, is_dir, error.as_deref());
+        res
+    }
+
     /// Whether a command goes on with its other files when one fails. If the user is asked, then
     /// for a directory only after the rest of it is done.
     fn file_error_policy(&self) -> FileErrorPolicy {
@@ -1885,6 +1942,8 @@ impl ScriptEngine {
             name: cfg.name.clone(),
             fs,
             home,
+            delete_bin: RecycleBin::for_deleted(&cfg),
+            overwrite_bin: RecycleBin::for_overwritten(&cfg),
         });
         self.active = Some(self.sessions.len() - 1);
         self.print_active_session();
@@ -2457,16 +2516,22 @@ impl ScriptEngine {
                 return Err(CoreError::InvalidPath(format!("'{}' is not file!", item.name)));
             }
         }
+        // The bin itself is refused. It comes last, so that the others are moved also when that ends
+        // the command, as by `rm *` next to it.
+        let mut ordered = Vec::with_capacity(items.len());
+        let bin = self.delete_bin();
         for item in items {
+            let is_bin = match &bin {
+                Some(bin) => matches!(bin.is_in(fs.as_ref(), &item.path).await, Ok(true)),
+                None => false,
+            };
+            ordered.push((is_bin, item));
+        }
+        ordered.sort_by_key(|(is_bin, _)| *is_bin);
+        for (_, item) in ordered {
             loop {
                 // A link to a directory is deleted as a file, the directory stays.
-                let res = if item.is_dir() {
-                    fs.remove_dir(&item.path, true).await
-                } else {
-                    fs.remove_file(&item.path).await
-                };
-                let error = failure_text(&item.path, &res);
-                self.xml_log.record_rm(&item.path, item.is_dir(), error.as_deref());
+                let res = self.delete_remote(fs.as_ref(), &item.path, item.is_dir()).await;
                 if self.is_done(&item.path, &item.path, res).await? {
                     break;
                 }
@@ -2487,7 +2552,7 @@ impl ScriptEngine {
             loop {
                 let entry = fs.lstat(&path).await;
                 let is_dir = entry.as_ref().is_ok_and(RemoteEntry::is_dir);
-                let res = match entry {
+                let refused = match entry {
                     // Its files would be deleted from the directory the link points to.
                     Ok(entry) if entry.kind == EntryKind::Symlink => Err(CoreError::InvalidPath(
                         format!("'{param}' is a symbolic link; use rm to delete the link"),
@@ -2495,11 +2560,19 @@ impl ScriptEngine {
                     Ok(entry) if !entry.is_dir() => Err(CoreError::InvalidPath(format!(
                         "'{param}' is not a directory"
                     ))),
-                    Ok(_) => fs.remove_dir(&path, true).await,
+                    Ok(_) => Ok(()),
                     Err(e) => Err(e),
                 };
-                let error = failure_text(&path, &res);
-                self.xml_log.record_rm(&path, is_dir, error.as_deref());
+                // The original moves a directory to the recycle bin as well.
+                let res = match refused {
+                    Ok(()) => self.delete_remote(fs.as_ref(), &path, true).await,
+                    Err(e) => {
+                        let res = Err(e);
+                        let error = failure_text(&path, &res);
+                        self.xml_log.record_rm(&path, is_dir, error.as_deref());
+                        res
+                    }
+                };
                 if self.is_done(&path, &path, res).await? {
                     break;
                 }
@@ -2867,7 +2940,8 @@ impl ScriptEngine {
             false,
         )?;
 
-        let rules = self.overwrite_rules(&mut opts, flags);
+        let mut rules = self.overwrite_rules(&mut opts, flags);
+        rules.hooks.recycle_overwritten = self.overwrite_bin();
         let command = TransferCommand {
             fs,
             opts,
@@ -3052,6 +3126,7 @@ impl ScriptEngine {
             mask: transfer_options.mask.clone(),
             transfer_options,
             newer_only,
+            remote_bin: self.any_bin(),
             ..Default::default()
         };
 
@@ -3117,6 +3192,8 @@ impl ScriptEngine {
                 on_file_error: self.file_error_policy(),
                 rest: rest.take(),
                 report: Some(report_tx),
+                recycle_deleted: self.delete_bin(),
+                recycle_overwritten: self.overwrite_bin(),
                 ..Default::default()
             };
             let run = SyncEngine::run_checklist(
@@ -3203,12 +3280,25 @@ impl ScriptEngine {
             delete_extraneous,
             mask: transfer_options.mask.clone(),
             transfer_options,
+            remote_bin: self.any_bin(),
+            ..Default::default()
+        };
+        let hooks = SyncHooks {
+            recycle_deleted: self.delete_bin(),
+            recycle_overwritten: self.overwrite_bin(),
             ..Default::default()
         };
 
         let stopped = CancellationToken::new();
         let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel();
-        let watcher = KeepUpToDateWatcher::start(fs, local_dir, remote_dir, opts, Some(log_tx))?;
+        let watcher = KeepUpToDateWatcher::start_with_hooks(
+            fs,
+            local_dir,
+            remote_dir,
+            opts,
+            Some(log_tx),
+            hooks,
+        )?;
         *self.watch.0.lock().expect("watch lock") = Some(stopped.clone());
         self.print("Watching for changes, press Ctrl-C to abort...");
         let res = loop {
@@ -4137,6 +4227,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::future::Future;
+    use std::path::MAIN_SEPARATOR;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration as StdDuration;
@@ -4581,9 +4672,115 @@ mod tests {
             name: "test".into(),
             fs: fs.clone(),
             home: Some("/home".into()),
+            delete_bin: None,
+            overwrite_bin: None,
         });
         engine.active = Some(0);
         (engine, fs, dir)
+    }
+
+    #[tokio::test]
+    async fn open_remembers_the_recycle_bins_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("local://{}", dir.path().to_string_lossy().replace('\\', "/"));
+        let mut engine = new_engine();
+        for (settings, deleted, overwritten) in [
+            ("", false, false),
+            (" -rawsettings DeleteToRecycleBin=1 RecycleBinPath=/bin", true, false),
+            (" -rawsettings OverwrittenToRecycleBin=1 RecycleBinPath=/bin", false, true),
+            // Without a directory there is no bin.
+            (" -rawsettings DeleteToRecycleBin=1 OverwrittenToRecycleBin=1", false, false),
+        ] {
+            engine.execute_line(&format!("open {url}{settings}")).await.unwrap();
+            let bin = |is_on: bool| is_on.then(|| RecycleBin::new("/bin").unwrap());
+            assert_eq!(engine.delete_bin(), bin(deleted), "{settings}");
+            assert_eq!(engine.overwrite_bin(), bin(overwritten), "{settings}");
+        }
+    }
+
+    /// Engine of [`connected`] whose session has a recycle bin for both kinds.
+    fn with_bin(dir: &str) -> (ScriptEngine, Arc<MemFs>, tempfile::TempDir) {
+        let (mut engine, fs, local) = connected();
+        engine.sessions[0].delete_bin = RecycleBin::new(dir);
+        engine.sessions[0].overwrite_bin = RecycleBin::new(dir);
+        (engine, fs, local)
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_moved_to_the_recycle_bin_is_not_deleted() {
+        // A file is in the way of the bin.
+        let (mut engine, fs, _dir) = with_bin("/home/blocker");
+        fs.file("/home/blocker", "");
+        fs.file("/home/a.txt", "a");
+        fs.dir("/home/sub");
+        for line in ["rm a.txt", "rm sub", "rmdir sub"] {
+            run_error(&mut engine, line).await;
+        }
+        assert_eq!(fs.data("/home/a.txt").as_deref(), Some("a"));
+        assert!(fs.paths().contains(&"/home/sub".to_string()));
+    }
+
+    /// Names of what is in the directory `dir` of the server, without their times.
+    fn binned(fs: &MemFs, dir: &str) -> Vec<String> {
+        let prefix = format!("{dir}/");
+        let name = |path: &String| {
+            let name = path.strip_prefix(&prefix).filter(|name| !name.contains('/'))?;
+            let (stem, rest) = name.split_once('-')?;
+            let extension = rest.find('.').map_or("", |dot| &rest[dot..]);
+            Some(format!("{stem}{extension}"))
+        };
+        let mut names: Vec<String> = fs.paths().iter().filter_map(name).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn rm_and_rmdir_move_to_the_recycle_bin() {
+        let (mut engine, fs, _dir) = with_bin("/trash");
+        fs.file("/home/a.txt", "a");
+        fs.dir("/home/sub");
+        fs.file("/home/sub/b.txt", "b");
+        fs.dir("/home/empty");
+        for line in ["rm a.txt", "rm sub", "rmdir empty"] {
+            engine.execute_line(line).await.unwrap();
+        }
+        assert_eq!(binned(&fs, "/trash"), ["a.txt", "empty", "sub"]);
+        assert!(!fs.paths().iter().any(|path| path.starts_with("/home/")));
+        // What is in the bin is deleted for good.
+        engine.execute_line("rm /trash/*").await.unwrap();
+        assert!(binned(&fs, "/trash").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_bin_is_not_deleted_with_what_was_just_moved_into_it() {
+        let (mut engine, fs, _dir) = with_bin("/home/trash");
+        fs.file("/home/a.txt", "a");
+        fs.dir("/home/trash");
+        fs.file("/home/trash/old-1.txt", "old");
+        fs.file("/home/z.txt", "z");
+        for line in ["rm *", "rm /home/trash", "rmdir /home/trash", "rmdir /home"] {
+            let error = run_error(&mut engine, line).await;
+            assert!(error.contains("recycle bin '/home/trash'"), "{line}: {error}");
+            assert_eq!(binned(&fs, "/home/trash"), ["a.txt", "old.txt", "z.txt"], "{line}");
+        }
+        assert_eq!(fs.data("/home/trash/old-1.txt").as_deref(), Some("old"));
+    }
+
+    #[tokio::test]
+    async fn put_and_synchronize_keep_old_files_in_the_recycle_bin() {
+        let (mut engine, fs, local) = with_bin("/home/trash");
+        fs.file("/home/a.txt", "old");
+        std::fs::write(local.path().join("a.txt"), "new content").unwrap();
+        engine.execute_line("put a.txt").await.unwrap();
+        assert_eq!(fs.data("/home/a.txt").as_deref(), Some("new content"));
+        assert_eq!(binned(&fs, "/home/trash"), ["a.txt"]);
+
+        fs.file("/home/extra.txt", "extra");
+        // By size, so that the uploaded file does not count as changed again.
+        engine.execute_line("synchronize remote -delete -criteria=size").await.unwrap();
+        assert_eq!(binned(&fs, "/home/trash"), ["a.txt", "extra.txt"]);
+        // The bin itself is not compared.
+        assert!(!engine.output_lines().iter().any(|line| line.contains("trash")));
     }
 
     async fn run_error(engine: &mut ScriptEngine, line: &str) -> String {
@@ -5319,7 +5516,8 @@ mod tests {
         fs.dir("/home/secret");
         fs.file("/home/b.txt", "b");
         fs.set_broken(&["/home/secret", "/home/b.txt"]);
-        let failed = skipped(&mut engine, r"mget secret/* *.txt *.log got\").await;
+        let mget = format!("mget secret/* *.txt *.log got{MAIN_SEPARATOR}");
+        let failed = skipped(&mut engine, &mget).await;
         assert!(failed.len() == 2 && failed[0].contains("/home/secret"), "{failed:?}");
         assert!(failed[1].contains("/home/b.txt"), "{failed:?}");
         assert_eq!(engine.transferred, 2);
@@ -5963,6 +6161,8 @@ mod tests {
             name: "second".into(),
             fs: second,
             home: None,
+            delete_bin: None,
+            overwrite_bin: None,
         });
         engine.execute_line("session 2").await.unwrap();
         engine.execute_line("cd /second").await.unwrap();
@@ -6162,7 +6362,7 @@ mod tests {
         engine.execute_line("put a.* one.txt").await.unwrap();
         assert_eq!(fs.data("/home/one.txt").unwrap(), "a");
 
-        engine.execute_line(r"get dir/a.txt sub\copy.txt").await.unwrap();
+        engine.execute_line(&format!("get dir/a.txt sub{MAIN_SEPARATOR}copy.txt")).await.unwrap();
         assert!(dir.path().join("sub").join("copy.txt").is_file());
         assert!(run_error(&mut engine, "get dir/a.txt sub").await.contains("slash"));
         engine.execute_line("get dir renamed").await.unwrap();
@@ -6179,7 +6379,8 @@ mod tests {
 
         engine.execute_line("get -latest *.txt").await.unwrap();
         assert!(local("new.txt").exists() && !local("old.txt").exists());
-        engine.execute_line("get -filemask=*.log -delete new.txt x.log .\\").await.unwrap();
+        let get = format!("get -filemask=*.log -delete new.txt x.log .{MAIN_SEPARATOR}");
+        engine.execute_line(&get).await.unwrap();
         assert!(local("x.log").exists() && fs.data("/home/x.log").is_none());
         assert!(fs.data("/home/new.txt").is_some());
 

@@ -77,6 +77,7 @@ pub(super) async fn copy(
     if remote_paths.is_empty() {
         return;
     }
+    let _work = OtherWork::begin(ev_tx, ctx);
     let stage = {
         let clipboard = clipboard.clone();
         tokio::task::spawn_blocking(move || clipboard.stage())

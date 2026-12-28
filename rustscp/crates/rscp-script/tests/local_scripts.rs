@@ -3,7 +3,7 @@
 use rscp_core::AcceptAllHostKeyVerifier;
 use rscp_script::ScriptEngine;
 use rscp_storage::Vault;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::{Arc, Mutex};
 
 struct Fixture {
@@ -30,7 +30,7 @@ impl Fixture {
             Some(xml.clone()),
         );
         engine
-            .execute_line(&format!("lcd \"{}\\\"", local.display()))
+            .execute_line(&format!("lcd \"{}{MAIN_SEPARATOR}\"", local.display()))
             .await
             .unwrap();
         engine.open_target(&url(&remote)).await.unwrap();
@@ -117,7 +117,7 @@ async fn commands_work_with_local_paths() {
         assert!(f.remote.join("dest").join(name).exists(), "{name}");
     }
 
-    f.ok(r"get dest/*.txt dl\").await;
+    f.ok(&format!("get dest/*.txt dl{MAIN_SEPARATOR}")).await;
     assert_eq!(read(f.local.join("dl").join("b.txt")), "b.txt");
 
     // An existing file is never overwritten by mv and cp.

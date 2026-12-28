@@ -247,6 +247,11 @@ impl EditedFiles {
         entries.find(|e| e.manager.files().iter().any(|f| f.local_path == local_path))
     }
 
+    /// Whether any file is open in an external editor, as far as that is known.
+    pub fn has_files(&self) -> bool {
+        self.entries_of(None).iter().any(|e| !e.manager.files().is_empty())
+    }
+
     /// Changes that are not on the server, of the given tabs or of all of them.
     pub fn pending(&self, tabs: Option<&[Uuid]>) -> Vec<PendingEdit> {
         let entries = self.entries_of(tabs).into_iter();
